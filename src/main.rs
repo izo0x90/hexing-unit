@@ -1,0 +1,52 @@
+use std::fs::OpenOptions;
+use std::io::Result;
+
+use hexing_unit::buffered_file::{self, BufferedFile, BufferedFileView};
+
+fn utf_tst() {
+    // let buf = &[0x41u8, 0x41u8, 0x42u8];
+    let buf = &[0x41u8, 0x41u8, 0x42u8, 0xF0u8, 0x9Fu8, 0x98u8, 0x83u8];
+    // let buf = &[0x41u8, 0x41u8, 0x42u8, 0xF0u8, 0x9Fu8, 0x98u8];
+    // let buf = &[0x41u8, 0x41u8, 0x42u8, 0x01u8, 0xf6u8, 0x00u8];
+
+    // let s_lossy = String::from_utf8_lossy(&buf[..6]);
+    let s_lossy = String::from_utf8_lossy(buf);
+    println!("result: {}", s_lossy);
+
+    let s = match str::from_utf8(buf) {
+        Ok(v) => v,
+        Err(e) => panic!("Invalid UTF-8 sequence: {}", e),
+    };
+
+    println!("result: {}", s);
+
+    println!("{:p}-{:p}", s, s_lossy.as_ptr());
+}
+
+fn main() -> Result<()> {
+    // utf_tst();
+    const DEBUG_LINE_LEN: usize = 140;
+    let file = OpenOptions::new().read(true).open("text2.txt").unwrap();
+    let mut buff_file = BufferedFile::new(file, DEBUG_LINE_LEN * 10);
+    // buff_file.load_next();
+    let mut buff_view = BufferedFileView::new(buff_file, DEBUG_LINE_LEN);
+    buff_view.init();
+    // buff_view.init_at(Some(20));
+    // buff_view.render_hex();
+    // println!("HEX Str: {}", &buff_view.hex_buffer);
+    // buff_view.render_string();
+    // println!("UTF Str: {}", &buff_view.str_buffer);
+    buffered_file::debug_print(&mut buff_view, DEBUG_LINE_LEN / 10);
+
+    // println!("DEC: {}, HEX: {:02x}", buff_file.buffer[0], buff_file.buffer[0]);
+    // println!("Prev: {} {}", buff_file.load_prev(), 50_u64);
+    // println!("DEC: {}, HEX: {:02x}", buff_file.buffer[0], buff_file.buffer[0]);
+    // buff_view.render_hex(&buff_file);
+    // println!("HEX Str: {}", &buff_view.hex_buffer);
+
+    // let terminal = ratatui::init();
+    // let result = UIApp::default().run(terminal);
+    // ratatui::restore();
+    // result
+    Ok(())
+}
