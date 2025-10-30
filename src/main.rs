@@ -23,30 +23,49 @@ fn utf_tst() {
     println!("{:p}-{:p}", s, s_lossy.as_ptr());
 }
 
-fn main() -> Result<()> {
-    // utf_tst();
-    const DEBUG_LINE_LEN: usize = 140;
-    let file = OpenOptions::new().read(true).open("text2.txt").unwrap();
-    let mut buff_file = BufferedFile::new(file, DEBUG_LINE_LEN * 10);
+fn ui_test() {
+    // let terminal = ratatui::init();
+    // let result = UIApp::default().run(terminal);
+    // ratatui::restore();
+    // result
+}
+
+fn read_test() {
+    let file = OpenOptions::new()
+        .read(true)
+        .open("test_data/text4.txt")
+        .unwrap();
+    let mut buff_file = BufferedFile::new(file, 10);
+    // buff_file.load_offset_from_current(0).unwrap();
+    // buff_file.load_offset_from_current(-11).unwrap();
+    // buff_file.load_offset_from_current(2).unwrap();
+    // buff_file.load_offset_from_current(10).unwrap();
     // buff_file.load_next();
+    buff_file.load_offset_from_current(13).unwrap();
+    buff_file.load_offset_absolute(0).unwrap();
+}
+
+fn view_test() {
+    const DEBUG_LINE_LEN: usize = 140;
+    let file = OpenOptions::new()
+        .read(true)
+        .open("test_data/text3.txt")
+        .unwrap();
+    let mut buff_file = BufferedFile::new(file, DEBUG_LINE_LEN * 10);
     let mut buff_view = BufferedFileView::new(buff_file, DEBUG_LINE_LEN);
     buff_view.init();
-    // buff_view.init_at(Some(20));
-    // buff_view.render_hex();
-    // println!("HEX Str: {}", &buff_view.hex_buffer);
-    // buff_view.render_string();
-    // println!("UTF Str: {}", &buff_view.str_buffer);
-    buffered_file::debug_print(&mut buff_view, DEBUG_LINE_LEN / 10);
+    buff_view.split_to_lines(DEBUG_LINE_LEN / 10);
 
     // println!("DEC: {}, HEX: {:02x}", buff_file.buffer[0], buff_file.buffer[0]);
     // println!("Prev: {} {}", buff_file.load_prev(), 50_u64);
     // println!("DEC: {}, HEX: {:02x}", buff_file.buffer[0], buff_file.buffer[0]);
     // buff_view.render_hex(&buff_file);
     // println!("HEX Str: {}", &buff_view.hex_buffer);
+}
 
-    // let terminal = ratatui::init();
-    // let result = UIApp::default().run(terminal);
-    // ratatui::restore();
-    // result
+fn main() -> Result<()> {
+    // utf_tst();
+    read_test();
+
     Ok(())
 }

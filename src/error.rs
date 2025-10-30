@@ -3,4 +3,21 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug)]
 pub enum Error {
     FileReadFailed(std::io::Error),
+    NoFileDataLoaded,
+    DebugBuffRangeErr,
 }
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", self)
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(original_error: std::io::Error) -> Self {
+        Error::FileReadFailed(original_error)
+    }
+}
+
+// TODO: (Hristo) implement fn source method so backtracing works properly
+impl std::error::Error for Error {}
