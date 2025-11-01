@@ -4,6 +4,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     FileReadFailed(std::io::Error),
     NoFileDataLoaded,
+    OverflowDevBadAtMath(std::num::TryFromIntError),
     DebugBuffRangeErr,
 }
 
@@ -16,6 +17,12 @@ impl std::fmt::Display for Error {
 impl From<std::io::Error> for Error {
     fn from(original_error: std::io::Error) -> Self {
         Error::FileReadFailed(original_error)
+    }
+}
+
+impl From<std::num::TryFromIntError> for Error {
+    fn from(original_error: std::num::TryFromIntError) -> Self {
+        Error::OverflowDevBadAtMath(original_error)
     }
 }
 

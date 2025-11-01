@@ -2,7 +2,7 @@ use std::cmp::min;
 use std::collections::HashMap;
 use std::convert::TryInto;
 use std::fmt::Write;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 
 use crate::{Error, Result};
@@ -83,7 +83,7 @@ impl BufferedFile {
         )
     }
 
-    pub fn truncate(&mut self) -> Result<()> {
+    pub fn reset(&mut self) -> Result<()> {
         self.file.rewind()?;
         self.size = 0;
         self.buffer_start_offset_in_file = 0;
@@ -102,11 +102,11 @@ impl BufferedFile {
     }
 
     pub fn load_offset_absolute(&mut self, offset: u64) -> Result<ReadMeta> {
-        println!("Before {:?}", &self.buffer[..self.size]);
-        let buffer_capacity = self.buffer.capacity() as u64;
+        let buffer_capacity_usize = self.buffer.capacity();
+        let buffer_capacity = buffer_capacity_usize as u64;
         // TODO: (Hristo) make these settable params on struct
         let b_view_size = buffer_capacity / 2;
-        let f_view_size = buffer_capacity - b_view_size;
+        // let f_view_size = buffer_capacity - b_view_size;
 
         // TODO: (Hristo) review these paths
 
@@ -119,19 +119,12 @@ impl BufferedFile {
         let file_len = self.file.metadata()?.len();
         let buff_absolute_start = self.buffer_start_offset_in_file;
         let buff_absolute_end = buff_absolute_start + buffer_capacity;
-
-        let absolute_offset_start_no_backbuffering = offset;
         let absolute_offset_start = min(
-            absolute_offset_start_no_backbuffering.saturating_sub(b_view_size),
+            offset.saturating_sub(b_view_size),
             file_len - buffer_capacity,
         );
         let absolute_offset_end = absolute_offset_start + buffer_capacity;
-
         let buff_range = buff_absolute_start..buff_absolute_end;
-
-        println!("buff - start:{buff_absolute_start} - end{buff_absolute_end}");
-        println!("abs offset - start:{absolute_offset_start} - end{absolute_offset_end}");
-
         let mut offset_in_file = absolute_offset_start;
         let mut new_data_start = 0;
         let mut new_data_end = self.buffer.capacity();
@@ -139,77 +132,75 @@ impl BufferedFile {
 
         if self.has_data {
             if buff_range.contains(&absolute_offset_start) {
-                println!("Overlap at new start offset");
                 let overlap_start = buffer_capacity - (buff_absolute_end - absolute_offset_start);
                 let overlap_end = buffer_capacity;
                 overlap_size = overlap_end - overlap_start;
                 let overlap_dest_start = 0;
-
                 offset_in_file = buff_absolute_end;
-                new_data_start = overlap_size.try_into().unwrap();
-
-                println!("overlap - star:{overlap_start} - end:{overlap_end}- size:{overlap_size}");
+                new_data_start = overlap_size.try_into()?;
                 self.copy_range_u64(overlap_start, overlap_end, overlap_dest_start)?;
-                println!("After copy {:?}", &self.buffer);
             } else if buff_range.contains(&absolute_offset_end) {
-                println!("Overlap at new end offset");
                 let overlap_start = 0;
                 let overlap_end = absolute_offset_end - buff_absolute_start;
                 overlap_size = overlap_end - overlap_start;
                 let overlap_dest_start = buffer_capacity - overlap_size;
-
-                new_data_end = overlap_dest_start.try_into().unwrap();
-                println!("overlap - star:{overlap_start} - end:{overlap_end}- size:{overlap_size}");
+                new_data_end = overlap_dest_start.try_into()?;
                 self.copy_range_u64(overlap_start, overlap_end, overlap_dest_start)?;
-                println!("After copy {:?}", &self.buffer);
             }
         }
 
         let new_data_range = &mut self.buffer[new_data_start..new_data_end];
 
-        self.file.seek(SeekFrom::Start(offset_in_file))?;
-        let bytesread = self.file.read(new_data_range)?;
-        let overlap_size_usize: usize = overlap_size.try_into().unwrap();
-        let new_size = bytesread + overlap_size_usize;
-        let new_buffer_start_offset_in_file = absolute_offset_start;
+        let mut bytes_read: usize = 0;
+        if !new_data_range.is_empty() {
+            self.file.seek(SeekFrom::Start(offset_in_file))?;
+            bytes_read = self.file.read(new_data_range)?;
+        }
 
-        println!(
-            "b.read:{bytesread} - o.copied:{overlap_size_usize} - {:?} - {}",
-            new_data_range, self.size
-        );
+        let overlap_size_usize: usize = overlap_size.try_into()?;
+        let new_size = bytes_read + overlap_size_usize;
+        let new_buffer_start_offset_in_file = absolute_offset_start;
 
         self.update_after_read(new_size, new_buffer_start_offset_in_file);
 
-        let doble_check_new_offset_in_file =
-            (self.file.stream_position().unwrap() + overlap_size) - buffer_capacity;
-        assert!(doble_check_new_offset_in_file == absolute_offset_start);
-        assert!(self.size == self.buffer.capacity());
-        println!("Final off:{b_view_size}");
-        println!("Post {:?}", &self.buffer[..self.size]);
-        println!("Post whole buff {:?}", &self.buffer);
+        if cfg!(debug_assertions) {
+            let doble_check_new_offset_in_file = if bytes_read > 0 {
+                (self.file.stream_position()? + overlap_size) - buffer_capacity
+            } else {
+                self.file.stream_position()? - buffer_capacity
+            };
+            debug_assert!(doble_check_new_offset_in_file == absolute_offset_start);
+            debug_assert!(self.size == self.buffer.capacity());
+        }
+
+        let offset_in_buffer: usize = std::cmp::min(
+            (offset - absolute_offset_start).try_into()?,
+            buffer_capacity_usize - 1,
+        );
 
         Ok(ReadMeta {
             bytes_read: self.size,
-            buff_offset: b_view_size.try_into().unwrap(),
+            buff_offset: offset_in_buffer,
         })
     }
 
-    fn load_at(&mut self, offset: u64) -> Result<usize> {
-        self.file.seek(SeekFrom::Start(offset))?;
-        self.load_next()
-    }
-
-    pub fn load_next(&mut self) -> Result<usize> {
+    pub fn load_next(&mut self) -> Result<ReadMeta> {
         let file_offset_before_read = self.file.stream_position()?;
-        let bytesread = self.file.read(&mut self.buffer)?;
-        self.update_after_read(bytesread, file_offset_before_read);
-        Ok(bytesread)
+        let bytes_read = self.file.read(&mut self.buffer)?;
+        self.update_after_read(bytes_read, file_offset_before_read);
+        Ok(ReadMeta {
+            bytes_read,
+            buff_offset: 0,
+        })
     }
 
-    // fn load_prev(&mut self) -> Result<usize> {
-    //     let prev_offset = min(0, self.offset - self.buffer.len() as u64);
-    //     self.load_at(prev_offset)
-    // }
+    pub fn load_prev(&mut self) -> Result<ReadMeta> {
+        let prev_offset = min(
+            0,
+            self.buffer_start_offset_in_file - self.buffer.len() as u64,
+        );
+        self.load_offset_absolute(prev_offset)
+    }
 }
 
 pub struct BufferedFileView {
@@ -223,24 +214,21 @@ pub struct BufferedFileView {
 impl BufferedFileView {
     const HEX_CHAR_BYTES_PER_BYTE: usize = 2;
 
-    pub fn new(buff_file: BufferedFile, size: usize) -> BufferedFileView {
-        BufferedFileView {
+    pub fn new(buff_file: BufferedFile, size: usize) -> Result<BufferedFileView> {
+        BufferedFileView::new_at(buff_file, size, 0)
+    }
+
+    pub fn new_at(mut buff_file: BufferedFile, size: usize, at: u64) -> Result<BufferedFileView> {
+        let load_meta = buff_file.load_offset_absolute(at)?;
+        Ok(BufferedFileView {
             buff_file,
-            start: 0,
+            start: load_meta.buff_offset,
             size,
             hex_buffer: String::with_capacity(size * Self::HEX_CHAR_BYTES_PER_BYTE),
             str_buffer: String::with_capacity(0),
-        }
+        })
     }
 
-    pub fn init(&mut self) {
-        // TODO: FIX
-        self.buff_file.load_next().unwrap();
-    }
-
-    // pub fn init_at(&mut self, at: u64) {
-    //     self.buff_file.load_at(load_at);
-    // }
     #[inline]
     fn data_end(&self) -> usize {
         let total_file_buff_end = self.start + self.buff_file.size;
@@ -462,10 +450,10 @@ pub fn debug_print(view: &mut BufferedFileView, line_len_chr: usize) {
 }
 
 fn debug_read_whole_file(buff_file: &mut BufferedFile) {
-    let mut bytesread: usize = 1;
-    while bytesread > 0 {
-        bytesread = buff_file.load_next().unwrap();
-        // println!("{:?}, {}, {bytesread}", &buff_file.buffer[..buff_file.size], buff_file.offset);
+    let mut bytes_read: usize = 1;
+    while bytes_read > 0 {
+        bytes_read = buff_file.load_next().unwrap().bytes_read;
+        // println!("{:?}, {}, {bytes_read}", &buff_file.buffer[..buff_file.size], buff_file.offset);
         //
         let s = match str::from_utf8(&buff_file.buffer[..buff_file.size]) {
             Ok(v) => v,

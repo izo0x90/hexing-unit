@@ -41,8 +41,11 @@ fn read_test() {
     // buff_file.load_offset_from_current(2).unwrap();
     // buff_file.load_offset_from_current(10).unwrap();
     // buff_file.load_next();
-    buff_file.load_offset_from_current(13).unwrap();
-    buff_file.load_offset_absolute(0).unwrap();
+    // buff_file.load_offset_from_current(13).unwrap();
+    // buff_file.load_offset_absolute(0).unwrap();
+    buff_file.load_offset_absolute(300).unwrap();
+    println!("____________________");
+    buff_file.load_offset_from_current(-1).unwrap();
 }
 
 fn view_test() {
@@ -52,8 +55,7 @@ fn view_test() {
         .open("test_data/text3.txt")
         .unwrap();
     let mut buff_file = BufferedFile::new(file, DEBUG_LINE_LEN * 10);
-    let mut buff_view = BufferedFileView::new(buff_file, DEBUG_LINE_LEN);
-    buff_view.init();
+    let mut buff_view = BufferedFileView::new(buff_file, DEBUG_LINE_LEN).unwrap();
     buff_view.split_to_lines(DEBUG_LINE_LEN / 10);
 
     // println!("DEC: {}, HEX: {:02x}", buff_file.buffer[0], buff_file.buffer[0]);
@@ -65,7 +67,8 @@ fn view_test() {
 
 fn main() -> Result<()> {
     // utf_tst();
-    read_test();
+    // read_test();
+    view_test();
 
     Ok(())
 }
