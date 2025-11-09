@@ -7,6 +7,8 @@ use std::io::{Read, Seek, SeekFrom};
 
 use crate::{Error, Result};
 
+// TODO: (Hristo) Figure out what actually needs to be pub for this to be used as stand alone crate
+
 #[derive(Debug)]
 pub struct BufferedFile {
     file: File,
@@ -203,15 +205,29 @@ impl BufferedFile {
     }
 }
 
+fn get_special_char_replacement(chr_byte: u8) -> Option<&'static [u8]> {
+    match chr_byte {
+        b'\n' => Some("\u{2424}".as_bytes()),
+        b'\r' => Some("\u{240D}".as_bytes()),
+        b'\t' => Some("\u{21E5}".as_bytes()),
+        b' ' => Some("\u{2423}".as_bytes()),
+        _ => None,
+    }
+}
+
 pub struct BufferedFileView {
-    buff_file: BufferedFile,
+    pub buff_file: BufferedFile,
     start: usize,
     size: usize,
     pub hex_buffer: String,
     pub str_buffer: String,
+    pub str_esc_buffer: String,
+    str_scratchpad: Vec<u8>,
+    str_escaped_byteoffsets: Vec<usize>,
 }
 
 impl BufferedFileView {
+    const MAX_CHAR_BYTES: usize = 4;
     const HEX_CHAR_BYTES_PER_BYTE: usize = 2;
 
     pub fn new(buff_file: BufferedFile, size: usize) -> Result<BufferedFileView> {
@@ -226,6 +242,9 @@ impl BufferedFileView {
             size,
             hex_buffer: String::with_capacity(size * Self::HEX_CHAR_BYTES_PER_BYTE),
             str_buffer: String::with_capacity(0),
+            str_esc_buffer: String::with_capacity(0),
+            str_scratchpad: Vec::with_capacity(size * Self::MAX_CHAR_BYTES),
+            str_escaped_byteoffsets: Vec::with_capacity(size * Self::MAX_CHAR_BYTES),
         })
     }
 
@@ -262,10 +281,6 @@ impl BufferedFileView {
         Ok(())
     }
 
-    // ------------++++-------
-    // 11111111111111110000000000000000000
-    //             ^         ^
-
     pub fn render_hex(&mut self) {
         self.hex_buffer.clear();
         for &byte in &self.buff_file.buffer[self.start..self.data_end()] {
@@ -273,14 +288,35 @@ impl BufferedFileView {
         }
     }
 
+    // 01   234 56789
+    // --...---.
+    // 0123456789
     pub fn render_string(&mut self) {
+        self.str_scratchpad.clear();
+        self.str_escaped_byteoffsets.clear();
+        let mut total_shift = 0;
+        for (idx, byte) in self.buff_file.buffer[self.start..self.start + self.size]
+            .iter()
+            .enumerate()
+        {
+            self.str_escaped_byteoffsets.push(idx + total_shift);
+            match get_special_char_replacement(*byte) {
+                Some(bytes) => {
+                    self.str_scratchpad.extend(bytes);
+                    total_shift += bytes.len() - 1;
+                }
+                None => self.str_scratchpad.push(*byte),
+            };
+        }
+        self.str_escaped_byteoffsets.push(self.str_scratchpad.len());
         self.str_buffer =
             String::from_utf8_lossy(&self.buff_file.buffer[self.start..self.start + self.size])
                 .into_owned();
+        self.str_esc_buffer = String::from_utf8_lossy(&self.str_scratchpad).into_owned();
         println!("len:{}", &self.str_buffer.len());
     }
 
-    pub fn split_to_lines(&mut self, line_len_bytes: usize) {
+    pub fn split_to_lines(&mut self, line_len_bytes: usize) -> (Vec<&str>, Vec<&str>) {
         self.render_hex();
         self.render_string();
 
@@ -293,7 +329,10 @@ impl BufferedFileView {
         let mut line_idx = 0;
         let mut prev_extra_bytes = 0;
 
-        println!("{}", &self.str_buffer);
+        // if cfg!(debug_assertions) {
+        //     println!("{}", &self.str_buffer);
+        //     println!("{}", &self.str_esc_buffer);
+        // }
 
         for (char_byte_idx, char) in self.str_buffer.char_indices() {
             let curr_line_len = (char_byte_idx - prev_offset) + prev_extra_bytes;
@@ -312,7 +351,11 @@ impl BufferedFileView {
                     char_byte_idx
                 };
 
-                lines.push(&self.str_buffer[prev_offset..line_end]);
+                // lines.push(&self.str_buffer[prev_offset..line_end]);
+                lines.push(
+                    &self.str_esc_buffer[self.str_escaped_byteoffsets[prev_offset]
+                        ..self.str_escaped_byteoffsets[line_end]],
+                );
 
                 if curr_line_len > line_len_bytes {
                     prev_extra_bytes = curr_line_len - line_len_bytes;
@@ -320,18 +363,23 @@ impl BufferedFileView {
                     prev_extra_bytes = 0;
                 }
 
-                println!(
-                    "For `{char}` > `{}`: |{}| - len({}), extra({prev_extra_bytes}, char_len({}))",
-                    &lines[line_idx],
-                    &hex_lines[line_idx],
-                    &curr_line_len,
-                    curr_line_len - prev_extra_bytes
-                );
-
+                // if cfg!(debug_assertions) {
+                //     println!(
+                //         // "For `{}` > |{}|: `{}` - len({}), extra_bytes_prev_line({prev_extra_bytes}, char_len({}))",
+                //         "`{line_idx}` |{}|: `{}` - len({}), extra_bytes_prev_line({prev_extra_bytes}, char_len({}))",
+                //         &hex_lines[line_idx],
+                //         &lines[line_idx],
+                //         &curr_line_len,
+                //         curr_line_len - prev_extra_bytes
+                //     );
+                // }
+                //
                 line_idx += 1;
                 prev_offset = char_byte_idx;
             }
         }
+
+        (lines, hex_lines)
     }
 }
 
@@ -397,6 +445,16 @@ pub fn split_to_lines(view: &mut BufferedFileView, line_len_bytes: usize) {
             line_idx += 1;
             prev_offset = char_byte_idx;
         }
+    }
+}
+
+pub fn debug_print_lines(lines: &[&str], hex_lines: &[&str]) {
+    for (idx, _) in lines.iter().enumerate() {
+        println!(
+            // "For `{}` > |{}|: `{}` - len({}), extra_bytes_prev_line({prev_extra_bytes}, char_len({}))",
+            "`{idx}` |{}|: `{}`",
+            &hex_lines[idx], &lines[idx],
+        );
     }
 }
 

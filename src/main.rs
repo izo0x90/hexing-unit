@@ -2,6 +2,7 @@ use std::fs::OpenOptions;
 use std::io::Result;
 
 use hexing_unit::buffered_file::{self, BufferedFile, BufferedFileView};
+use hexing_unit::ui;
 
 fn utf_tst() {
     // let buf = &[0x41u8, 0x41u8, 0x42u8];
@@ -23,11 +24,18 @@ fn utf_tst() {
     println!("{:p}-{:p}", s, s_lossy.as_ptr());
 }
 
-fn ui_test() {
-    // let terminal = ratatui::init();
-    // let result = UIApp::default().run(terminal);
-    // ratatui::restore();
-    // result
+fn ui_test() -> Result<()> {
+    let terminal = ratatui::init();
+    const DEBUG_LINE_LEN: usize = 140;
+    let file_path = std::path::PathBuf::from("test_data/text3.txt");
+    let file = OpenOptions::new().read(true).open(&file_path).unwrap();
+    let mut buff_file = BufferedFile::new(file, DEBUG_LINE_LEN * 10);
+    let mut buff_view = BufferedFileView::new(buff_file, DEBUG_LINE_LEN).unwrap();
+    let result = ui::UIApp::new(buff_view, file_path)
+        .load_theme("./assets/shades_of_purple.vim")?
+        .run(terminal);
+    ratatui::restore();
+    Ok(())
 }
 
 fn read_test() {
@@ -44,7 +52,9 @@ fn read_test() {
     // buff_file.load_offset_from_current(13).unwrap();
     // buff_file.load_offset_absolute(0).unwrap();
     buff_file.load_offset_absolute(300).unwrap();
-    println!("____________________");
+    println!(
+        "----------------------------------------------------------------------------------------------------"
+    );
     buff_file.load_offset_from_current(-1).unwrap();
 }
 
@@ -56,7 +66,20 @@ fn view_test() {
         .unwrap();
     let mut buff_file = BufferedFile::new(file, DEBUG_LINE_LEN * 10);
     let mut buff_view = BufferedFileView::new(buff_file, DEBUG_LINE_LEN).unwrap();
-    buff_view.split_to_lines(DEBUG_LINE_LEN / 10);
+    buff_view.slide_view(DEBUG_LINE_LEN as i64);
+    let (lines, hex_lines) = buff_view.split_to_lines(DEBUG_LINE_LEN / 10);
+    println!(
+        "----------------------------------------------------------------------------------------------------"
+    );
+    println!("{:?}", lines);
+    println!(
+        "----------------------------------------------------------------------------------------------------"
+    );
+    hexing_unit::buffered_file::debug_print_lines(&lines, &hex_lines);
+    println!(
+        "----------------------------------------------------------------------------------------------------"
+    );
+    println!("{}", String::from_utf8_lossy(&buff_view.buff_file.buffer));
 
     // println!("DEC: {}, HEX: {:02x}", buff_file.buffer[0], buff_file.buffer[0]);
     // println!("Prev: {} {}", buff_file.load_prev(), 50_u64);
@@ -68,7 +91,8 @@ fn view_test() {
 fn main() -> Result<()> {
     // utf_tst();
     // read_test();
-    view_test();
+    // view_test();
+    ui_test();
 
     Ok(())
 }
