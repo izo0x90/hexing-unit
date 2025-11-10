@@ -227,6 +227,7 @@ pub struct BufferedFileView {
 }
 
 impl BufferedFileView {
+    // TODO: (Hristo) Extract shared constants to module
     const MAX_CHAR_BYTES: usize = 4;
     const HEX_CHAR_BYTES_PER_BYTE: usize = 2;
 
