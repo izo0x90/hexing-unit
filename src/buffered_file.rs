@@ -323,6 +323,7 @@ impl BufferedFileView {
 
         let line_count = self.size.div_ceil(line_len_bytes);
         let buffer_len = self.str_buffer.len();
+        let hex_buffer_len = self.hex_buffer.len();
 
         let mut lines: Vec<&str> = Vec::with_capacity(line_count);
         let mut hex_lines: Vec<&str> = Vec::with_capacity(line_count);
@@ -341,9 +342,10 @@ impl BufferedFileView {
             if curr_line_len >= line_len_bytes || char_byte_idx >= (buffer_len - 1) {
                 let hex_offset = prev_offset - prev_extra_bytes;
 
+                // println!("{hex_offset} {} {} {}", self.hex_buffer.len(), buffer_len, char_byte_idx);
                 hex_lines.push(
                     &self.hex_buffer[hex_offset * Self::HEX_CHAR_BYTES_PER_BYTE
-                        ..(hex_offset + line_len_bytes) * Self::HEX_CHAR_BYTES_PER_BYTE],
+                        ..min(hex_buffer_len, ((hex_offset + line_len_bytes) * Self::HEX_CHAR_BYTES_PER_BYTE))],
                 );
 
                 let line_end = if curr_line_len < line_len_bytes {
@@ -374,7 +376,7 @@ impl BufferedFileView {
                 //         curr_line_len - prev_extra_bytes
                 //     );
                 // }
-                //
+
                 line_idx += 1;
                 prev_offset = char_byte_idx;
             }

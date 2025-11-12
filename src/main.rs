@@ -67,7 +67,8 @@ fn view_test() {
     let mut buff_file = BufferedFile::new(file, DEBUG_LINE_LEN * 10);
     let mut buff_view = BufferedFileView::new(buff_file, DEBUG_LINE_LEN).unwrap();
     buff_view.slide_view(DEBUG_LINE_LEN as i64);
-    let (lines, hex_lines) = buff_view.split_to_lines(DEBUG_LINE_LEN / 10);
+    // let (lines, hex_lines) = buff_view.split_to_lines(DEBUG_LINE_LEN / 10);
+    let (lines, hex_lines) = buff_view.split_to_lines(108);
     println!(
         "----------------------------------------------------------------------------------------------------"
     );
