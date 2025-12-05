@@ -336,6 +336,7 @@ impl BufferedFileView {
         //     println!("{}", &self.str_esc_buffer);
         // }
 
+        // TODO: (Hristo) Pad fill char for bytes that get "compressed" by multibyte unicode chars
         for (char_byte_idx, char) in self.str_buffer.char_indices() {
             let curr_line_len = (char_byte_idx - prev_offset) + prev_extra_bytes;
 

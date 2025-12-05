@@ -258,7 +258,7 @@ impl<'a> MainView<'a> {
         let total_width = area.width;
         let total_height = area.height;
 
-        // TODO: (Hristo) Add functionality to only display ascii string view and by long fillchar
+        // TODO: (Hristo) Add functionality to only display ascii string view aka "basic view" and by long fillchar
         // for rest. This way more of string can display per line
 
         let all_data_size = total_width.saturating_sub(ADDRESS_WIDTH_CHAR);
@@ -271,6 +271,7 @@ impl<'a> MainView<'a> {
         let mut hex_separator_count = hex_section_count.saturating_sub(1);
         let mut hex_section_rem = potential_hex_data_col_size % HEX_VIEW_SECTION_WIDTH_CHAR;
 
+        // TODO: Is there a simpler way to calculate layout for hex vs str.
         while hex_section_rem < hex_separator_count * HEX_VIEW_SEPARATOR_WIDTH_CHAR {
             hex_section_count -= 1;
             hex_separator_count -= 1;
