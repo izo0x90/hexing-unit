@@ -2,7 +2,13 @@ use std::{collections::HashMap, io::Result};
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{
-    buffer::Buffer, layout::{Constraint, Layout, Rect}, style::Stylize, symbols::border, text::{Line, Text}, widgets::{Block, BorderType, Borders, Padding, Paragraph, Row, Table, Widget}, DefaultTerminal, Frame
+    DefaultTerminal, Frame,
+    buffer::Buffer,
+    layout::{Constraint, Layout, Rect},
+    style::Stylize,
+    symbols::border,
+    text::{Line, Text},
+    widgets::{Block, BorderType, Borders, Padding, Paragraph, Row, Table, Widget},
 };
 
 use crate::buffered_file::BufferedFileView;
@@ -116,13 +122,14 @@ pub struct MainView<'a> {
 }
 
 struct DataTableSection {
+    total_length_bytes: usize,
     total_length: u16,
-    length: u16,
+    section_length: u16,
     count: u16,
 }
 
 struct DataTableSections {
-    hex_view: DataTableSection
+    hex_view: DataTableSection,
 }
 
 struct LayoutSections {
@@ -131,7 +138,7 @@ struct LayoutSections {
     hex_view: Rect,
     str_view: Rect,
     footer: Rect,
-    data_tables: DataTableSections
+    data_tables: DataTableSections,
 }
 
 impl UIApp {
@@ -215,10 +222,9 @@ impl UIApp {
 impl<'a> MainView<'a> {
     fn new(frame: &mut Frame, app: &'a mut UIApp) -> Self {
         let layout = Self::calculate_layouts(frame.area());
-        // TODO: (Hristo) Load contents based on actual line width in bytes
-        // let (hex_lines, str_lines) = app.file_view.split_to_lines(layout.data_tables.hex_view.total_length as usize);
-        let (str_lines, hex_lines) = app.file_view.split_to_lines(layout.data_tables.hex_view.total_length as usize);
-        // let (str_lines, hex_lines) = app.file_view.split_to_lines(14);
+        let (str_lines, hex_lines) = app
+            .file_view
+            .split_to_lines(layout.data_tables.hex_view.total_length_bytes);
         MainView {
             file_path: app.file_path.clone(),
             hex_lines,
@@ -236,14 +242,15 @@ impl<'a> MainView<'a> {
         const ADDRESS_SEPARATOR_WIDTH_CHAR: u16 = 1;
         const ADDRESS_SECTION_WIDTH_CHAR: u16 = 4;
         const ADDRESS_SECTION_COUNT: u16 = 2;
-        const ADDRESS_WIDTH_CHAR: u16 = (
-            ADDRESS_SECTION_WIDTH_CHAR * ADDRESS_SECTION_COUNT * CHARS_PER_HEX_BYTE
-        ) + ADDRESS_SEPARATOR_WIDTH_CHAR * (ADDRESS_SECTION_COUNT - 1);
+        const ADDRESS_WIDTH_CHAR: u16 =
+            (ADDRESS_SECTION_WIDTH_CHAR * ADDRESS_SECTION_COUNT * CHARS_PER_HEX_BYTE)
+                + ADDRESS_SEPARATOR_WIDTH_CHAR * (ADDRESS_SECTION_COUNT - 1);
 
         const BORDER_CHARS_COUNT: u16 = 2;
 
         const HEX_VIEW_SEPARATOR_WIDTH_CHAR: u16 = 1;
-        const HEX_VIEW_SECTION_WIDTH_CHAR: u16 = 4;
+        const HEX_VIEW_SECTION_WIDTH_BYTES: u16 = 2;
+        const HEX_VIEW_SECTION_WIDTH_CHAR: u16 = HEX_VIEW_SECTION_WIDTH_BYTES * CHARS_PER_HEX_BYTE;
 
         // TODO: (Hristo) when this config is extracted this should be a load time check
         assert!(HEX_VIEW_SECTION_WIDTH_CHAR.is_multiple_of(2));
@@ -254,33 +261,41 @@ impl<'a> MainView<'a> {
         // TODO: (Hristo) Add functionality to only display ascii string view and by long fillchar
         // for rest. This way more of string can display per line
 
-        let data_col_size = total_width.saturating_sub(ADDRESS_WIDTH_CHAR) / 9;
+        let all_data_size = total_width.saturating_sub(ADDRESS_WIDTH_CHAR);
 
-        let hex_data_col_size = (data_col_size * 8).saturating_sub(BORDER_CHARS_COUNT);
+        let data_col_size = all_data_size / 3;
 
-        let mut hex_section_count = hex_data_col_size / HEX_VIEW_SECTION_WIDTH_CHAR;
+        let potential_hex_data_col_size = (data_col_size * 2).saturating_sub(BORDER_CHARS_COUNT);
+
+        let mut hex_section_count = potential_hex_data_col_size / HEX_VIEW_SECTION_WIDTH_CHAR;
         let mut hex_separator_count = hex_section_count.saturating_sub(1);
-        let mut hex_section_rem = hex_data_col_size % HEX_VIEW_SECTION_WIDTH_CHAR;
+        let mut hex_section_rem = potential_hex_data_col_size % HEX_VIEW_SECTION_WIDTH_CHAR;
 
         while hex_section_rem < hex_separator_count * HEX_VIEW_SEPARATOR_WIDTH_CHAR {
             hex_section_count -= 1;
             hex_separator_count -= 1;
-            hex_section_rem += HEX_VIEW_SECTION_WIDTH_CHAR;
+            hex_section_rem += HEX_VIEW_SECTION_WIDTH_CHAR + 1;
         }
 
         //TODO: (Hristo) How can this be expression be simplified algebraically
-        let potential_partial_char_hex_secions =
-        ((hex_section_count * HEX_VIEW_SEPARATOR_WIDTH_CHAR) % (MAX_BYTES_PER_UTF8_CHAR * CHARS_PER_HEX_BYTE))
-        / HEX_VIEW_SECTION_WIDTH_CHAR;
+        // let potential_partial_char_hex_secions =
+        // ((hex_section_count * HEX_VIEW_SEPARATOR_WIDTH_CHAR) % (MAX_BYTES_PER_UTF8_CHAR * CHARS_PER_HEX_BYTE))
+        // / HEX_VIEW_SECTION_WIDTH_CHAR;
+        //
+        // hex_section_count -= potential_partial_char_hex_secions;
+        // hex_separator_count = hex_section_count - 1;
 
-        hex_section_count -= potential_partial_char_hex_secions;
-
-        let str_data_col_size = (hex_section_count * HEX_VIEW_SECTION_WIDTH_CHAR) / 8;
+        let hex_data_col_size = hex_section_count * HEX_VIEW_SECTION_WIDTH_CHAR;
+        let str_data_col_size = hex_data_col_size / 2;
+        let hex_data_and_decoration_col_size = hex_data_col_size
+            + (hex_separator_count * HEX_VIEW_SEPARATOR_WIDTH_CHAR)
+            + BORDER_CHARS_COUNT;
 
         println!(
-            "HELLLLLLLLLLO: {total_width}, {ADDRESS_WIDTH_CHAR}, {data_col_size}, {}, {}",
-            data_col_size * 2,
-            data_col_size * 3
+            "Total W: {total_width}, Addr W: {ADDRESS_WIDTH_CHAR}, Initial Data W: {all_data_size}, Hex W: {}, Str W: {}, Leftover W: {}",
+            hex_data_col_size,
+            str_data_col_size,
+            all_data_size - (hex_data_and_decoration_col_size + str_data_col_size)
         );
 
         let root_layout = Layout::default()
@@ -296,7 +311,7 @@ impl<'a> MainView<'a> {
             .direction(ratatui::layout::Direction::Horizontal)
             .constraints(vec![
                 Constraint::Length(ADDRESS_WIDTH_CHAR),
-                Constraint::Length(hex_data_col_size + BORDER_CHARS_COUNT),
+                Constraint::Length(hex_data_and_decoration_col_size),
                 Constraint::Length(str_data_col_size),
             ])
             .split(root_layout[1]);
@@ -310,10 +325,12 @@ impl<'a> MainView<'a> {
             data_tables: DataTableSections {
                 hex_view: DataTableSection {
                     count: hex_section_count,
-                    length: HEX_VIEW_SECTION_WIDTH_CHAR,
-                    total_length: hex_section_count * HEX_VIEW_SECTION_WIDTH_CHAR,
-                }
-            }
+                    section_length: HEX_VIEW_SECTION_WIDTH_CHAR,
+                    total_length: hex_data_col_size,
+                    total_length_bytes: hex_data_col_size.saturating_div(CHARS_PER_HEX_BYTE)
+                        as usize,
+                },
+            },
         }
     }
 }
@@ -377,13 +394,18 @@ impl<'a> Widget for &MainView<'a> {
 
         let address_half_width_char = (self.layout.address.width - 1) / 2;
 
-        println!("ADDW{address_half_width_char}-{}", self.layout.address.width);
-
-        Table::new(rows, [Constraint::Length(address_half_width_char), Constraint::Length(1), Constraint::Length(address_half_width_char)])
-            .column_spacing(0)
-            // .header(Row::new(vec!["Address"]))
-            .block(address_block)
-            .render(self.layout.address, buf);
+        Table::new(
+            rows,
+            [
+                Constraint::Length(address_half_width_char),
+                Constraint::Length(1),
+                Constraint::Length(address_half_width_char),
+            ],
+        )
+        .column_spacing(0)
+        // .header(Row::new(vec!["Address"]))
+        .block(address_block)
+        .render(self.layout.address, buf);
 
         // HEX DATA
         let hex_block = Block::bordered()
@@ -398,24 +420,32 @@ impl<'a> Widget for &MainView<'a> {
         // }
 
         let mut rows: Vec<Row> = Vec::new();
-        let mut col_sizes: Vec<u16> = Vec::with_capacity(self.layout.data_tables.hex_view.count as usize * 2);
+        let mut col_sizes: Vec<u16> =
+            Vec::with_capacity(self.layout.data_tables.hex_view.count as usize * 2);
 
-        let mut fux_data: String =  cycling_chars.take(
-            (self.layout.data_tables.hex_view.count * self.layout.data_tables.hex_view.length) as usize
-            ).collect();
+        let mut fux_data: String = cycling_chars
+            .take(
+                (self.layout.data_tables.hex_view.count
+                    * self.layout.data_tables.hex_view.section_length) as usize,
+            )
+            .collect();
         fux_data.pop();
         fux_data.push('E');
 
-        println!("{fux_data}");
+        // println!("{fux_data}");
         let separator = "-";
 
+        // TODO: (Hristo) Fix allocations everywhere we build tables
         // for _ in 0..self.layout.hex_view.height {
         for line in &self.hex_lines {
-            let mut sliced_row_data: Vec<&str> = Vec::with_capacity(self.layout.data_tables.hex_view.count as usize);
+            let mut sliced_row_data: Vec<&str> =
+                Vec::with_capacity(self.layout.data_tables.hex_view.count as usize);
             let mut section_slice_start_byte_idx = 0;
 
             for (char_count, (byte_index, _)) in line.char_indices().enumerate() {
-                if char_count > 0 && (char_count % self.layout.data_tables.hex_view.length as usize) == 0{
+                if char_count > 0
+                    && (char_count % self.layout.data_tables.hex_view.section_length as usize) == 0
+                {
                     sliced_row_data.push(&line[section_slice_start_byte_idx..byte_index]);
                     sliced_row_data.push(separator);
                     section_slice_start_byte_idx = byte_index;
@@ -423,26 +453,28 @@ impl<'a> Widget for &MainView<'a> {
             }
             sliced_row_data.push(&line[section_slice_start_byte_idx..]);
 
+            // println!("sections {}, data in chars {}", sliced_row_data.len(), line.len());
+
             let row = Row::new(sliced_row_data);
             rows.push(row);
         }
 
         for _ in 0..self.layout.data_tables.hex_view.count {
-            col_sizes.push(self.layout.data_tables.hex_view.length);
+            col_sizes.push(self.layout.data_tables.hex_view.section_length);
             col_sizes.push(1);
         }
         col_sizes.pop();
 
         Table::new(
             rows,
-            col_sizes, 
-            // [self.layout.hex_view.width], 
-                  // [
-                  //     // + 1 is for padding.
-                  //     Constraint::Length(self.longest_item_lens.0 + 1),
-                  //     Constraint::Min(self.longest_item_lens.1 + 1),
-                  //     Constraint::Min(self.longest_item_lens.2),
-                  // ],
+            col_sizes,
+            // [self.layout.hex_view.width],
+            // [
+            //     // + 1 is for padding.
+            //     Constraint::Length(self.longest_item_lens.0 + 1),
+            //     Constraint::Min(self.longest_item_lens.1 + 1),
+            //     Constraint::Min(self.longest_item_lens.2),
+            // ],
         )
         .column_spacing(0)
         .block(hex_block)
@@ -451,10 +483,14 @@ impl<'a> Widget for &MainView<'a> {
         // STR DATA
         let mut rows: Vec<Row> = Vec::new();
 
-        let fux_data: String = std::iter::repeat_n('S', self.layout.str_view.width as usize).collect();
-
-        for _ in 0..self.layout.str_view.height {
-            let row = Row::new(vec![fux_data.as_str()]);
+        // let fux_data: String = std::iter::repeat_n('S', self.layout.str_view.width as usize).collect();
+        // for _ in 0..self.layout.str_view.height {
+        //     let row = Row::new(vec![fux_data.as_str()]);
+        //     rows.push(row);
+        // }
+        //
+        for line in &self.str_lines {
+            let row = Row::new(vec![*line]);
             rows.push(row);
         }
 
@@ -474,7 +510,6 @@ impl<'a> Widget for &MainView<'a> {
         //     .centered()
         //     .block(block)
         //     .render(area, buf);
-
     }
 }
 

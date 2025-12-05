@@ -345,7 +345,10 @@ impl BufferedFileView {
                 // println!("{hex_offset} {} {} {}", self.hex_buffer.len(), buffer_len, char_byte_idx);
                 hex_lines.push(
                     &self.hex_buffer[hex_offset * Self::HEX_CHAR_BYTES_PER_BYTE
-                        ..min(hex_buffer_len, ((hex_offset + line_len_bytes) * Self::HEX_CHAR_BYTES_PER_BYTE))],
+                        ..min(
+                            hex_buffer_len,
+                            ((hex_offset + line_len_bytes) * Self::HEX_CHAR_BYTES_PER_BYTE),
+                        )],
                 );
 
                 let line_end = if curr_line_len < line_len_bytes {
