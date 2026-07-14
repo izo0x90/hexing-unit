@@ -1,6 +1,6 @@
 use crate::buffered_file::ByteCategory;
 use crossterm::event::{KeyCode, KeyModifiers};
-use ratatui::style::{Color, Style, Stylize};
+use ratatui::style::{Color, Style};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};
@@ -8,6 +8,7 @@ use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
+    Welcome,
     Hex,
     PlainText,
 }
@@ -251,6 +252,68 @@ impl KeyBindings {
             "ScrollToBottom" => Some(AppAction::ScrollToBottom),
             "ToggleViewMode" => Some(AppAction::ToggleViewMode),
             _ => None,
+        }
+    }
+
+    /// Returns the human-readable shortcut string bound to an action,
+    /// formatted strictly in standard Vimrc notation (e.g., "<C-d>", "<S-g>", "q").
+    pub fn get_shortcut_string(&self, action: AppAction) -> String {
+        for (key, act) in &self.mappings {
+            if *act == action {
+                return Self::format_shortcut_vim(key.0, key.1);
+            }
+        }
+        "Unbound".to_string()
+    }
+
+    /// Formats KeyCodes and modifiers back into standard Vim notation.
+    fn format_shortcut_vim(code: KeyCode, mods: KeyModifiers) -> String {
+        let has_ctrl = mods.contains(KeyModifiers::CONTROL);
+        let has_shift = mods.contains(KeyModifiers::SHIFT);
+
+        if has_ctrl {
+            if let KeyCode::Char(c) = code {
+                return format!("<C-{}>", c);
+            }
+        }
+
+        if has_shift {
+            if let KeyCode::Char(c) = code {
+                return format!("<S-{}>", c.to_ascii_lowercase());
+            }
+        }
+
+        match code {
+            KeyCode::Char(c) => c.to_string(),
+            KeyCode::Esc => "Esc".to_string(),
+            KeyCode::Enter => "Enter".to_string(),
+            KeyCode::Tab => "Tab".to_string(),
+            KeyCode::Backspace => "Backspace".to_string(),
+            KeyCode::Left => "Left".to_string(),
+            KeyCode::Right => "Right".to_string(),
+            KeyCode::Up => "Up".to_string(),
+            KeyCode::Down => "Down".to_string(),
+            KeyCode::PageUp => "PgUp".to_string(),
+            KeyCode::PageDown => "PgDn".to_string(),
+            _ => "?".to_string(),
+        }
+    }
+}
+
+impl AppAction {
+    /// Returns the brief, context-free functional description of this action.
+    pub fn description(&self) -> &'static str {
+        match self {
+            AppAction::Quit => "Exit Viewer",
+            AppAction::MoveCursorLeft => "Move Cursor Left",
+            AppAction::MoveCursorRight => "Move Cursor Right",
+            AppAction::MoveCursorUp => "Move Cursor Up",
+            AppAction::MoveCursorDown => "Move Cursor Down",
+            AppAction::ScrollDownPage => "Scroll Down Half Page",
+            AppAction::ScrollUpPage => "Scroll Up Half Page",
+            AppAction::ScrollToTop => "Jump to Top of File",
+            AppAction::ScrollToBottom => "Jump to Bottom of File",
+            AppAction::ToggleViewMode => "Toggle Hex / Plain Text",
         }
     }
 }

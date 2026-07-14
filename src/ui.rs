@@ -1,6 +1,6 @@
 use std::io::Result;
 
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{self, Event, KeyEvent, KeyEventKind};
 use ratatui::{
     DefaultTerminal, Frame,
     buffer::Buffer,
@@ -12,6 +12,7 @@ use ratatui::{
 };
 
 use crate::buffered_file::BufferedFileView;
+use crate::welcome::WelcomeComponent;
 
 // Layout Constants & Dimension Metrics
 pub mod layout_consts {
@@ -19,7 +20,7 @@ pub mod layout_consts {
     pub const BORDER_CHARS_COUNT: u16 = 2;
 
     pub const ADDRESS_SEPARATOR_WIDTH_CHAR: u16 = 1;
-    pub const ADDRESS_SECTION_WIDTH_CHAR: u16 = 4;
+    pub const ADDRESS_SECTION_WIDTH_CHAR: u16 = 8;
     pub const ADDRESS_SECTION_COUNT: u16 = 2;
     pub const ADDRESS_WIDTH_CHAR: u16 =
         (ADDRESS_SECTION_WIDTH_CHAR * ADDRESS_SECTION_COUNT * CHARS_PER_HEX_BYTE)
@@ -55,7 +56,7 @@ pub trait Component {
     fn handle_key_event(
         &mut self,
         key_event: KeyEvent,
-        file_view: &mut BufferedFileView,
+        file_view: Option<&mut BufferedFileView>,
         bindings: &KeyBindings,
         ctx: &mut AppContext,
     ) -> crate::Result<bool>;
@@ -98,10 +99,14 @@ impl Component for HexViewComponent {
     fn handle_key_event(
         &mut self,
         key_event: KeyEvent,
-        file_view: &mut BufferedFileView,
+        file_view: Option<&mut BufferedFileView>,
         bindings: &KeyBindings,
         ctx: &mut AppContext,
     ) -> crate::Result<bool> {
+        let file_view = match file_view {
+            Some(fv) => fv,
+            None => return Ok(false),
+        };
         let code = key_event.code;
         let mods = key_event.modifiers;
         let file_size_val = file_view.file_size().unwrap_or(0);
@@ -161,16 +166,18 @@ impl Component for HexViewComponent {
                     *ctx.is_dirty = true;
                 }
                 AppAction::ScrollToBottom => {
-                    let file_end = file_size_val.saturating_sub(1);
+                    let page_size = (ctx.rows * ctx.cols) as u64;
+                    let target_view_start = file_size_val.saturating_sub(page_size);
                     let current_offset = file_view.buffer_offset() + file_view.start as u64;
-                    file_view.slide_view(file_end as i64 - current_offset as i64)?;
-                    self.cursor_offset = file_end;
+                    file_view.slide_view(target_view_start as i64 - current_offset as i64)?;
+                    self.cursor_offset = file_size_val.saturating_sub(1);
                     *ctx.is_dirty = true;
                 }
                 AppAction::ToggleViewMode => {
                     *ctx.active_view = match *ctx.active_view {
                         ViewMode::Hex => ViewMode::PlainText,
                         ViewMode::PlainText => ViewMode::Hex,
+                        ViewMode::Welcome => ViewMode::Welcome,
                     };
                     *ctx.is_dirty = true;
                 }
@@ -189,7 +196,7 @@ impl Component for PlainTextViewComponent {
     fn handle_key_event(
         &mut self,
         key_event: KeyEvent,
-        _file_view: &mut BufferedFileView,
+        _file_view: Option<&mut BufferedFileView>,
         bindings: &KeyBindings,
         _ctx: &mut AppContext,
     ) -> crate::Result<bool> {
@@ -211,12 +218,13 @@ impl Component for PlainTextViewComponent {
 
 pub struct UIApp {
     exit: bool,
-    file_view: BufferedFileView,
-    file_path: std::path::PathBuf,
+    file_view: Option<BufferedFileView>,
+    file_path: Option<std::path::PathBuf>,
     theme: Theme,
     pub bindings: KeyBindings,
 
     pub active_view: ViewMode,
+    pub welcome_component: WelcomeComponent,
     pub hex_component: HexViewComponent,
     pub plain_text_component: PlainTextViewComponent,
 
@@ -246,14 +254,20 @@ struct LayoutSections {
 }
 
 impl UIApp {
-    pub fn new(file_view: BufferedFileView, file_path: std::path::PathBuf) -> UIApp {
+    pub fn new(file_view: Option<BufferedFileView>, file_path: Option<std::path::PathBuf>) -> UIApp {
+        let active_view = if file_view.is_some() {
+            ViewMode::Hex
+        } else {
+            ViewMode::Welcome
+        };
         Self {
             exit: false,
             file_view,
             file_path,
             theme: Theme::default(),
             bindings: KeyBindings::default(),
-            active_view: ViewMode::Hex,
+            active_view,
+            welcome_component: WelcomeComponent::new(),
             hex_component: HexViewComponent::default(),
             plain_text_component: PlainTextViewComponent,
             is_dirty: true,
@@ -274,12 +288,27 @@ impl UIApp {
         let mut last_event: Option<Event> = None;
         while !self.exit {
             terminal.draw(|frame| self.render_view(frame, last_event))?;
-            last_event = self.handle_events()?;
+            
+            if self.active_view == ViewMode::Welcome {
+                if crossterm::event::poll(std::time::Duration::from_millis(30))? {
+                    last_event = self.handle_events()?;
+                } else {
+                    self.welcome_component.tick_animation();
+                    last_event = None;
+                }
+            } else {
+                last_event = self.handle_events()?;
+            }
         }
         Ok(())
     }
 
     fn render_view(&mut self, frame: &mut Frame, _event_option: Option<Event>) {
+        if self.active_view == ViewMode::Welcome {
+            self.welcome_component.render(frame, &self.theme, &self.bindings);
+            return;
+        }
+
         let current_area = frame.area();
 
         // 1. Detect layout resizing
@@ -295,17 +324,17 @@ impl UIApp {
                 let cols = layout.bytes_per_line;
                 let rows = layout.visible_rows;
 
-                self.file_view.resize(cols, rows);
+                self.file_view.as_mut().unwrap().resize(cols, rows);
 
-                let (str_slices, hex_slices) = self.file_view.split_to_lines(cols);
+                let (str_slices, hex_slices) = self.file_view.as_mut().unwrap().split_to_lines(cols);
                 self.cached_hex_lines = hex_slices.iter().map(|s| s.to_string()).collect();
                 self.cached_str_lines = str_slices.iter().map(|s| s.to_string()).collect();
 
                 self.cached_address_rows = (0..rows)
                     .map(|r| {
-                        let start = self.file_view.row_start_offset(r, cols);
+                        let start = self.file_view.as_ref().unwrap().row_start_offset(r, cols);
                         let end = start + (cols as u64).saturating_sub(1);
-                        format!("{:08x}-{:08x}", start, end)
+                        format!("{:016x}-{:016x}", start, end)
                     })
                     .collect();
             }
@@ -321,9 +350,8 @@ impl UIApp {
 
     fn handle_events(&mut self) -> Result<Option<Event>> {
         match event::read()? {
-            // it's important to check that the event is a key press event as
-            // crossterm also emits key release and repeat events on Windows.
             Event::Key(key_event) if key_event.kind == KeyEventKind::Press => {
+                // TODO: (Hristo) Implement a multi-key state accumulator to support complex multi-key Vim combinations (e.g., 'gg', 'dw', '3j').
                 let cols = self
                     .cached_layout
                     .as_ref()
@@ -345,15 +373,21 @@ impl UIApp {
                 };
 
                 let consumed = match active_view_copy {
+                    ViewMode::Welcome => self
+                        .welcome_component
+                        .handle_key_event(key_event, self.file_view.as_mut(), &self.bindings, &mut ctx)
+                        .map_err(|e| {
+                            std::io::Error::new(std::io::ErrorKind::Other, e.to_string())
+                        })?,
                     ViewMode::Hex => self
                         .hex_component
-                        .handle_key_event(key_event, &mut self.file_view, &self.bindings, &mut ctx)
+                        .handle_key_event(key_event, self.file_view.as_mut(), &self.bindings, &mut ctx)
                         .map_err(|e| {
                             std::io::Error::new(std::io::ErrorKind::Other, e.to_string())
                         })?,
                     ViewMode::PlainText => self
                         .plain_text_component
-                        .handle_key_event(key_event, &mut self.file_view, &self.bindings, &mut ctx)
+                        .handle_key_event(key_event, self.file_view.as_mut(), &self.bindings, &mut ctx)
                         .map_err(|e| {
                             std::io::Error::new(std::io::ErrorKind::Other, e.to_string())
                         })?,
@@ -362,10 +396,8 @@ impl UIApp {
                 if consumed {
                     Ok(None)
                 } else {
-                    // Global fallback (q to Quit)
-                    if key_event.code == KeyCode::Char('q')
-                        && key_event.modifiers == KeyModifiers::NONE
-                    {
+                    let action = self.bindings.mappings.get(&(key_event.code, key_event.modifiers));
+                    if action == Some(&AppAction::Quit) {
                         self.exit = true;
                         Ok(None)
                     } else {
@@ -395,21 +427,7 @@ impl<'a> MainView<'a> {
     }
 
     fn calculate_layouts(area: Rect) -> LayoutSections {
-        // TODO: (Hristo) Extract shared constants to module
-        const CHARS_PER_HEX_BYTE: u16 = 2;
-
-        const ADDRESS_SEPARATOR_WIDTH_CHAR: u16 = 1;
-        const ADDRESS_SECTION_WIDTH_CHAR: u16 = 4;
-        const ADDRESS_SECTION_COUNT: u16 = 2;
-        const ADDRESS_WIDTH_CHAR: u16 =
-            (ADDRESS_SECTION_WIDTH_CHAR * ADDRESS_SECTION_COUNT * CHARS_PER_HEX_BYTE)
-                + ADDRESS_SEPARATOR_WIDTH_CHAR * (ADDRESS_SECTION_COUNT - 1);
-
-        const BORDER_CHARS_COUNT: u16 = 2;
-
-        const HEX_VIEW_SEPARATOR_WIDTH_CHAR: u16 = 1;
-        const HEX_VIEW_SECTION_WIDTH_BYTES: u16 = 2;
-        const HEX_VIEW_SECTION_WIDTH_CHAR: u16 = HEX_VIEW_SECTION_WIDTH_BYTES * CHARS_PER_HEX_BYTE;
+        use layout_consts::*;
 
         // TODO: (Hristo) when this config is extracted this should be a load time check
         assert!(HEX_VIEW_SECTION_WIDTH_CHAR.is_multiple_of(2));
@@ -493,8 +511,10 @@ impl<'a> MainView<'a> {
 impl<'a> Widget for &MainView<'a> {
     fn render(self, _area: Rect, buf: &mut Buffer) {
         let cursor_offset = self.app.hex_component.cursor_offset;
+        let file_view = self.app.file_view.as_ref().unwrap();
+        let file_path = self.app.file_path.as_ref().unwrap();
         // Title Bar
-        let title = Line::from(format!("{}", self.app.file_path.display()).bold());
+        let title = Line::from(format!("{}", file_path.display()).bold());
         title
             .centered()
             .style(self.app.theme.title)
@@ -502,13 +522,13 @@ impl<'a> Widget for &MainView<'a> {
 
         // Responsive Status/Footer Line
         let footer_width = self.layout.footer.width as usize;
-        let file_size_val = self.app.file_view.file_size().unwrap_or(0);
+        let file_size_val = file_view.file_size().unwrap_or(0);
 
-        let view_start = self.app.file_view.buffer_offset() + self.app.file_view.start as u64;
-        let view_end = self.app.file_view.buffer_offset() + self.app.file_view.data_end() as u64;
-        let buf_start = self.app.file_view.buffer_offset();
-        let buf_loaded = self.app.file_view.buffer_loaded_size() as u64;
-        let buf_capacity = self.app.file_view.buffer_capacity() as u64;
+        let view_start = file_view.buffer_offset() + file_view.start as u64;
+        let view_end = file_view.buffer_offset() + file_view.data_end() as u64;
+        let buf_start = file_view.buffer_offset();
+        let buf_loaded = file_view.buffer_loaded_size() as u64;
+        let buf_capacity = file_view.buffer_capacity() as u64;
 
         let percentage = if file_size_val > 0 {
             (view_end as f64 / file_size_val as f64 * 100.0).min(100.0) as u32
@@ -516,8 +536,14 @@ impl<'a> Widget for &MainView<'a> {
             0
         };
 
-        let left_block = " QUIT ";
-        let left_sub = " <q> │ ";
+        let quit_key_raw = self.app.bindings.get_shortcut_string(AppAction::Quit);
+        let quit_key = if quit_key_raw.starts_with('<') {
+            quit_key_raw
+        } else {
+            format!("<{}>", quit_key_raw)
+        };
+        let left_block = format!(" {} ", AppAction::Quit.description().to_uppercase());
+        let left_sub = format!(" {} │ ", quit_key);
 
         let right_str = if footer_width >= 95 {
             format!(
@@ -600,7 +626,7 @@ impl<'a> Widget for &MainView<'a> {
             }
             let y = addr_inner.y + r as u16;
             let cols = self.layout.bytes_per_line;
-            let row_start_offset = self.app.file_view.row_start_offset(r, cols);
+            let row_start_offset = self.app.file_view.as_ref().unwrap().row_start_offset(r, cols);
 
             // 1. Draw Address (Dynamic, no magic offsets!)
             let addr_str = &self.app.cached_address_rows[r];
@@ -693,6 +719,8 @@ impl<'a> Widget for &MainView<'a> {
                 let is_continuation = self
                     .app
                     .file_view
+                    .as_ref()
+                    .unwrap()
                     .str_continuation_mask
                     .get(global_char_idx)
                     .copied()
@@ -748,3 +776,5 @@ impl<'a> Widget for &MainView<'a> {
 impl Widget for &UIApp {
     fn render(self, _area: Rect, _buf: &mut Buffer) {}
 }
+
+

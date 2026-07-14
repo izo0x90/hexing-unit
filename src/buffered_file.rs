@@ -406,11 +406,12 @@ impl BufferedFileView {
             || (new_end_of_view > file_buff_size_i64 && !self.buff_file.is_at_bottom()?))
             && !self.buff_file.is_fully_loaded()?
         {
-            let read_meta = self.buff_file.load_offset_from_current(by_bytes)?;
+            let read_meta = self.buff_file.load_offset_from_current(self.start as i64 + by_bytes)?;
             self.start = read_meta.buff_offset;
         } else {
             if by_bytes >= 0 {
-                self.start = self.start.saturating_add(by_bytes as usize);
+                let limit = self.buff_file.size.saturating_sub(self.size);
+                self.start = std::cmp::min(self.start.saturating_add(by_bytes as usize), limit);
             } else {
                 self.start = self.start.saturating_sub(by_bytes.unsigned_abs() as usize);
             }
@@ -646,6 +647,7 @@ pub fn debug_print(view: &mut BufferedFileView, line_len_chr: usize) {
     );
 }
 
+#[allow(dead_code)]
 fn debug_read_whole_file(buff_file: &mut BufferedFile) {
     let mut bytes_read: usize = 1;
     while bytes_read > 0 {
@@ -868,6 +870,51 @@ mod tests {
 
         assert_eq!(lines_owned[0], "🌟››");
         assert_eq!(lines_owned[1], "›");
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_slide_view_large_jump_coordination() {
+        let content = b"abcdefghijklmnopqrstuvwxyz0123456789";
+        let path = create_temp_test_file("hexing_test_slide_large_jump.txt", content);
+        let file = OpenOptions::new().read(true).open(&path).unwrap();
+
+        // 1. Setup a file larger than buffer capacity
+        let bf = BufferedFile::new(file, 10);
+        let mut view = BufferedFileView::new(bf, 4).unwrap();
+        assert_eq!(view.start, 0);
+        assert_eq!(view.active_bytes(), b"abcd");
+
+        // 2. Scroll within buffer: viewport start becomes non-zero
+        view.slide_view(2).unwrap();
+        assert_eq!(view.start, 2);
+        assert_eq!(view.active_bytes(), b"cdef");
+
+        // 3. Perform a large jump (like a G keypress) forcing boundary reload
+        view.slide_view(23).unwrap();
+        
+        // Assert that the view is perfectly aligned with file bytes 25..29 ("z012")!
+        assert_eq!(view.active_bytes(), b"z012");
+        
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_slide_view_at_bottom_clamp_safety() {
+        let content = b"abcdefghij";
+        let path = create_temp_test_file("hexing_test_bottom_clamp.txt", content);
+        let file = OpenOptions::new().read(true).open(&path).unwrap();
+
+        let bf = BufferedFile::new(file, 10);
+        let mut view = BufferedFileView::new(bf, 4).unwrap();
+
+        // Scroll past the bottom of the loaded data block
+        view.slide_view(20).unwrap();
+        
+        // Assert that the view start is safely clamped and does not exceed buffer size
+        assert!(view.start < view.buff_file.size);
+        assert_eq!(view.active_bytes(), b"ghij");
 
         let _ = std::fs::remove_file(path);
     }

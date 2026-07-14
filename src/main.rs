@@ -21,7 +21,7 @@ const DEFAULT_LINE_LEN: usize = 140; // Number of columns for hex parsing
 struct Args {
     /// Path to the file to open
     #[arg(value_name = "FILE")]
-    file_path: PathBuf,
+    file_path: Option<PathBuf>,
 
     /// Set a custom buffer capacity (e.g., "512MB", "10KB", or raw bytes "104857600")
     #[arg(short, long, value_name = "SIZE")]
@@ -75,7 +75,16 @@ fn run_tui(file_path: PathBuf, capacity: usize) -> std::io::Result<()> {
     let buff_file = BufferedFile::new(file, capacity);
     let buff_view = BufferedFileView::new(buff_file, DEFAULT_LINE_LEN)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
-    let result = ui::UIApp::new(buff_view, file_path)
+    let result = ui::UIApp::new(Some(buff_view), Some(file_path))
+        .load_theme("./assets/shades_of_purple.vim")?
+        .run(terminal);
+    ratatui::restore();
+    result
+}
+
+fn run_tui_welcome() -> std::io::Result<()> {
+    let terminal = ratatui::init();
+    let result = ui::UIApp::new(None, None)
         .load_theme("./assets/shades_of_purple.vim")?
         .run(terminal);
     ratatui::restore();
@@ -109,7 +118,7 @@ fn ui_test() -> std::io::Result<()> {
     let file = OpenOptions::new().read(true).open(&file_path).unwrap();
     let mut buff_file = BufferedFile::new(file, DEBUG_LINE_LEN * 10);
     let mut buff_view = BufferedFileView::new(buff_file, DEBUG_LINE_LEN).unwrap();
-    let result = ui::UIApp::new(buff_view, file_path)
+    let result = ui::UIApp::new(Some(buff_view), Some(file_path))
         .load_theme("./assets/shades_of_purple.vim")?
         .run(terminal);
     ratatui::restore();
@@ -170,27 +179,36 @@ fn view_test() {
 fn main() -> std::io::Result<()> {
     let args = Args::parse();
 
-    // 1. Validate file exists and read its size
-    let file_metadata = std::fs::metadata(&args.file_path)?;
-    let file_len = file_metadata.len();
+    if let Some(file_path) = args.file_path {
+        // 1. Validate file exists and read its size
+        let file_metadata = std::fs::metadata(&file_path)?;
+        let file_len = file_metadata.len();
 
-    // 2. Resolve target buffer capacity
-    let capacity_bytes = if let Some(ref custom_size) = args.buffer_size {
-        parse_buffer_size(custom_size).unwrap_or(FALLBACK_FREE_MEM_LIMIT)
+        // 2. Resolve target buffer capacity
+        let capacity_bytes = if let Some(ref custom_size) = args.buffer_size {
+            parse_buffer_size(custom_size).unwrap_or(FALLBACK_FREE_MEM_LIMIT)
+        } else {
+            let free_mem = get_free_system_memory().unwrap_or(FALLBACK_FREE_MEM_LIMIT);
+            let target_size = (free_mem as f64 * DEFAULT_FREE_MEM_PERCENTAGE) as u64;
+            std::cmp::max(MIN_SENSIBLE_BUFFER_SIZE, target_size)
+        };
+
+        // Use the smaller of: resolved capacity or the entire file size
+        let final_capacity = std::cmp::min(file_len, capacity_bytes) as usize;
+
+        // 3. Dispatch based on CLI flag
+        if args.cli {
+            run_cli_stub(file_path, final_capacity)?;
+        } else {
+            run_tui(file_path, final_capacity)?;
+        }
     } else {
-        let free_mem = get_free_system_memory().unwrap_or(FALLBACK_FREE_MEM_LIMIT);
-        let target_size = (free_mem as f64 * DEFAULT_FREE_MEM_PERCENTAGE) as u64;
-        std::cmp::max(MIN_SENSIBLE_BUFFER_SIZE, target_size)
-    };
-
-    // Use the smaller of: resolved capacity or the entire file size
-    let final_capacity = std::cmp::min(file_len, capacity_bytes) as usize;
-
-    // 3. Dispatch based on CLI flag
-    if args.cli {
-        run_cli_stub(args.file_path, final_capacity)?;
-    } else {
-        run_tui(args.file_path, final_capacity)?;
+        if args.cli {
+            eprintln!("Error: CLI hex dump mode requires a file path argument.");
+            std::process::exit(1);
+        } else {
+            run_tui_welcome()?;
+        }
     }
 
     Ok(())
