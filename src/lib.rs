@@ -1,4 +1,5 @@
 pub mod buffered_file;
+pub mod config;
 pub mod error;
 pub mod ui;
 

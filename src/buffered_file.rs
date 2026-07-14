@@ -20,8 +20,8 @@ pub struct BufferedFile {
 
 #[derive(Debug, Default)]
 pub struct ReadMeta {
-    bytes_read: usize,
-    buff_offset: usize,
+    pub bytes_read: usize,
+    pub buff_offset: usize,
 }
 
 impl BufferedFile {
@@ -33,6 +33,11 @@ impl BufferedFile {
             size: 0,
             buffer: vec![0; capacity],
         }
+    }
+
+    #[inline]
+    pub fn file_size(&self) -> std::io::Result<u64> {
+        Ok(self.file.metadata()?.len())
     }
 
     #[inline]
@@ -113,7 +118,12 @@ impl BufferedFile {
         // TODO: (Hristo) review these paths
 
         if self.size > 0 && (self.size as u64) < buffer_capacity {
-            return Err(Error::DebugBuffRangeErr);
+            let offset_in_buffer: usize =
+                std::cmp::min(offset as usize, self.size.saturating_sub(1));
+            return Ok(ReadMeta {
+                bytes_read: self.size,
+                buff_offset: offset_in_buffer,
+            });
         } // Noop on whole file in mem
 
         // TODO: (Hristo) review these paths - END
@@ -121,10 +131,14 @@ impl BufferedFile {
         let file_len = self.file.metadata()?.len();
         let buff_absolute_start = self.buffer_start_offset_in_file;
         let buff_absolute_end = buff_absolute_start + buffer_capacity;
-        let absolute_offset_start = min(
-            offset.saturating_sub(b_view_size),
-            file_len - buffer_capacity,
-        );
+        let absolute_offset_start = if file_len <= buffer_capacity {
+            0
+        } else {
+            min(
+                offset.saturating_sub(b_view_size),
+                file_len - buffer_capacity,
+            )
+        };
         let absolute_offset_end = absolute_offset_start + buffer_capacity;
         let buff_range = buff_absolute_start..buff_absolute_end;
         let mut offset_in_file = absolute_offset_start;
@@ -166,13 +180,33 @@ impl BufferedFile {
         self.update_after_read(new_size, new_buffer_start_offset_in_file);
 
         if cfg!(debug_assertions) {
-            let doble_check_new_offset_in_file = if bytes_read > 0 {
-                (self.file.stream_position()? + overlap_size) - buffer_capacity
+            let stream_offset_limit = if file_len >= buffer_capacity {
+                buffer_capacity
             } else {
-                self.file.stream_position()? - buffer_capacity
+                bytes_read as u64
             };
-            debug_assert!(doble_check_new_offset_in_file == absolute_offset_start);
-            debug_assert!(self.size == self.buffer.capacity());
+
+            let doble_check_new_offset_in_file = if offset_in_file == absolute_offset_start {
+                self.file.stream_position()? - bytes_read as u64
+            } else {
+                self.file.stream_position()? - stream_offset_limit
+            };
+
+            debug_assert!(
+                doble_check_new_offset_in_file == absolute_offset_start,
+                "Stream offset mismatch: expected 0x{:08x}, got 0x{:08x}",
+                absolute_offset_start,
+                doble_check_new_offset_in_file
+            );
+
+            if file_len >= buffer_capacity {
+                debug_assert!(
+                    self.size == self.buffer.capacity(),
+                    "Buffer must be fully saturated (size {} vs capacity {}) for files larger than capacity",
+                    self.size,
+                    self.buffer.capacity()
+                );
+            }
         }
 
         let offset_in_buffer: usize = std::cmp::min(
@@ -205,31 +239,130 @@ impl BufferedFile {
     }
 }
 
-fn get_special_char_replacement(chr_byte: u8) -> Option<&'static [u8]> {
-    match chr_byte {
-        b'\n' => Some("\u{2424}".as_bytes()),
-        b'\r' => Some("\u{240D}".as_bytes()),
-        b'\t' => Some("\u{21E5}".as_bytes()),
-        b' ' => Some("\u{2423}".as_bytes()),
-        _ => None,
+pub mod special_chars {
+    pub const NULL: &str = "\u{2400}";
+    pub const NEWLINE: &str = "\u{2424}";
+    pub const CR: &str = "\u{240D}";
+    pub const TAB: &str = "\u{21E5}";
+    pub const SPACE: &str = "\u{2423}";
+    pub const DEL: &str = "\u{2421}";
+    pub const OTHER: &str = "\u{00B7}";
+    pub const CONTINUATION: &str = "\u{203A}";
+
+    pub const CONTROL_PICTURES: [&str; 32] = [
+        "\u{2400}", "\u{2401}", "\u{2402}", "\u{2403}", "\u{2404}", "\u{2405}", "\u{2406}",
+        "\u{2407}", "\u{2408}", "\u{2409}", "\u{240A}", "\u{240B}", "\u{240C}", "\u{240D}",
+        "\u{240E}", "\u{240F}", "\u{2410}", "\u{2411}", "\u{2412}", "\u{2413}", "\u{2414}",
+        "\u{2415}", "\u{2416}", "\u{2417}", "\u{2418}", "\u{2419}", "\u{241A}", "\u{241B}",
+        "\u{241C}", "\u{241D}", "\u{241E}", "\u{241F}",
+    ];
+}
+
+fn get_special_char_replacement(ch: char) -> Option<&'static str> {
+    match ch {
+        '\n' => Some(special_chars::NEWLINE),
+        '\r' => Some(special_chars::CR),
+        '\t' => Some(special_chars::TAB),
+        ' ' => Some(special_chars::SPACE),
+        '\u{007F}' => Some(special_chars::DEL),
+        '\u{FFFD}' => Some(special_chars::OTHER),
+        _ => {
+            let val = ch as u32;
+            if val < 0x20 {
+                Some(special_chars::CONTROL_PICTURES[val as usize])
+            } else {
+                None
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ByteCategory {
+    Null,
+    Digit,
+    Printable,
+    Control,
+    Other,
+}
+
+#[inline]
+pub fn classify_byte(byte: u8) -> ByteCategory {
+    if byte == 0 {
+        ByteCategory::Null
+    } else if byte.is_ascii_digit() {
+        ByteCategory::Digit
+    } else if byte.is_ascii_graphic() {
+        ByteCategory::Printable
+    } else if byte.is_ascii_control() {
+        ByteCategory::Control
+    } else {
+        ByteCategory::Other
     }
 }
 
 pub struct BufferedFileView {
     pub buff_file: BufferedFile,
-    start: usize,
-    size: usize,
+    pub start: usize,
+    pub size: usize,
     pub hex_buffer: String,
     pub str_buffer: String,
     pub str_esc_buffer: String,
     str_scratchpad: Vec<u8>,
     str_escaped_byteoffsets: Vec<usize>,
+    pub str_continuation_mask: Vec<bool>,
 }
 
 impl BufferedFileView {
+    #[inline]
+    pub fn file_size(&self) -> std::io::Result<u64> {
+        self.buff_file.file_size()
+    }
+
+    #[inline]
+    pub fn buffer_offset(&self) -> u64 {
+        self.buff_file.buffer_start_offset_in_file
+    }
+
+    #[inline]
+    pub fn buffer_loaded_size(&self) -> usize {
+        self.buff_file.size
+    }
+
+    #[inline]
+    pub fn buffer_capacity(&self) -> usize {
+        self.buff_file.buffer.len()
+    }
+
+    #[inline]
+    pub fn active_bytes(&self) -> &[u8] {
+        &self.buff_file.buffer[self.start..self.data_end()]
+    }
+
     // TODO: (Hristo) Extract shared constants to module
     const MAX_CHAR_BYTES: usize = 4;
     const HEX_CHAR_BYTES_PER_BYTE: usize = 2;
+
+    /// Resizes the viewport to fit the terminal dimensions.
+    /// Buffers are reserved on-demand only when layout changes to guarantee zero-allocation scrolling.
+    pub fn resize(&mut self, cols: usize, rows: usize) {
+        let new_size = cols * rows;
+        if new_size != self.size {
+            self.size = new_size;
+            self.hex_buffer
+                .reserve(new_size * Self::HEX_CHAR_BYTES_PER_BYTE);
+            self.str_scratchpad.reserve(new_size * Self::MAX_CHAR_BYTES);
+            self.str_escaped_byteoffsets
+                .reserve(new_size * Self::MAX_CHAR_BYTES);
+        }
+    }
+
+    /// Calculates the absolute file offset for the start of a given visible row.
+    #[inline]
+    pub fn row_start_offset(&self, row_idx: usize, cols: usize) -> u64 {
+        let viewport_abs_start = self.buff_file.buffer_start_offset_in_file + self.start as u64;
+        viewport_abs_start + (row_idx * cols) as u64
+    }
 
     pub fn new(buff_file: BufferedFile, size: usize) -> Result<BufferedFileView> {
         BufferedFileView::new_at(buff_file, size, 0)
@@ -246,12 +379,13 @@ impl BufferedFileView {
             str_esc_buffer: String::with_capacity(0),
             str_scratchpad: Vec::with_capacity(size * Self::MAX_CHAR_BYTES),
             str_escaped_byteoffsets: Vec::with_capacity(size * Self::MAX_CHAR_BYTES),
+            str_continuation_mask: Vec::with_capacity(size * Self::MAX_CHAR_BYTES),
         })
     }
 
     #[inline]
-    fn data_end(&self) -> usize {
-        let total_file_buff_end = self.start + self.buff_file.size;
+    pub fn data_end(&self) -> usize {
+        let total_file_buff_end = self.buff_file.size;
         let full_view_end = self.start + self.size;
 
         if full_view_end > total_file_buff_end {
@@ -264,7 +398,7 @@ impl BufferedFileView {
     pub fn slide_view(&mut self, by_bytes: i64) -> Result<()> {
         let new_start_of_view = self.start as i64 + by_bytes;
         let view_buff_size_i64 = self.size as i64;
-        let new_end_of_view = by_bytes + view_buff_size_i64;
+        let new_end_of_view = self.start as i64 + by_bytes + view_buff_size_i64;
         let file_buff_size_i64 = self.buff_file.size as i64;
 
         // TODO: (Hristo) Fix this logic
@@ -272,11 +406,14 @@ impl BufferedFileView {
             || (new_end_of_view > file_buff_size_i64 && !self.buff_file.is_at_bottom()?))
             && !self.buff_file.is_fully_loaded()?
         {
-            let read_meta = self.buff_file.load_offset_from_current(by_bytes).unwrap();
+            let read_meta = self.buff_file.load_offset_from_current(by_bytes)?;
             self.start = read_meta.buff_offset;
         } else {
-            let by_bytes_usize: usize = by_bytes.try_into().unwrap();
-            self.start += by_bytes_usize;
+            if by_bytes >= 0 {
+                self.start = self.start.saturating_add(by_bytes as usize);
+            } else {
+                self.start = self.start.saturating_sub(by_bytes.unsigned_abs() as usize);
+            }
         }
 
         Ok(())
@@ -293,28 +430,69 @@ impl BufferedFileView {
     // --...---.
     // 0123456789
     pub fn render_string(&mut self) {
-        self.str_scratchpad.clear();
-        self.str_escaped_byteoffsets.clear();
-        let mut total_shift = 0;
-        for (idx, byte) in self.buff_file.buffer[self.start..self.start + self.size]
-            .iter()
-            .enumerate()
-        {
-            self.str_escaped_byteoffsets.push(idx + total_shift);
-            match get_special_char_replacement(*byte) {
-                Some(bytes) => {
-                    self.str_scratchpad.extend(bytes);
-                    total_shift += bytes.len() - 1;
+        self.str_buffer.clear();
+        self.str_esc_buffer.clear();
+        self.str_continuation_mask.clear();
+
+        let decoded = String::from_utf8_lossy(&self.buff_file.buffer[self.start..self.data_end()]);
+        let raw_len = self.data_end() - self.start;
+
+        let mut offsets = vec![0; raw_len + 1];
+        let mut esc_byte_offset = 0;
+        let mut str_byte_idx = 0;
+
+        for ch in decoded.chars() {
+            let ch_len = ch.len_utf8();
+
+            // 1. Process first byte of the character
+            if str_byte_idx < raw_len {
+                offsets[str_byte_idx] = esc_byte_offset;
+                self.str_continuation_mask.push(false);
+
+                match get_special_char_replacement(ch) {
+                    Some(rep) => {
+                        self.str_buffer.push_str(rep);
+                        self.str_esc_buffer.push_str(rep);
+                        esc_byte_offset += rep.len();
+                    }
+                    None => {
+                        self.str_buffer.push(ch);
+                        self.str_esc_buffer.push(ch);
+                        esc_byte_offset += ch_len;
+                    }
                 }
-                None => self.str_scratchpad.push(*byte),
-            };
+                str_byte_idx += 1;
+            }
+
+            // 2. Pad any remaining bytes in multi-byte sequences with continuation symbols
+            for _ in 1..ch_len {
+                if str_byte_idx < raw_len {
+                    offsets[str_byte_idx] = esc_byte_offset;
+                    self.str_continuation_mask.push(true);
+
+                    self.str_buffer.push_str(special_chars::CONTINUATION);
+                    self.str_esc_buffer.push_str(special_chars::CONTINUATION);
+
+                    esc_byte_offset += special_chars::CONTINUATION.len();
+                    str_byte_idx += 1;
+                }
+            }
         }
-        self.str_escaped_byteoffsets.push(self.str_scratchpad.len());
-        self.str_buffer =
-            String::from_utf8_lossy(&self.buff_file.buffer[self.start..self.start + self.size])
-                .into_owned();
-        self.str_esc_buffer = String::from_utf8_lossy(&self.str_scratchpad).into_owned();
-        println!("len:{}", &self.str_buffer.len());
+
+        // Handle edge-case padding if string length is slightly under self.size
+        while str_byte_idx < raw_len {
+            offsets[str_byte_idx] = esc_byte_offset;
+            self.str_continuation_mask.push(false);
+
+            self.str_buffer.push_str(special_chars::OTHER);
+            self.str_esc_buffer.push_str(special_chars::OTHER);
+
+            esc_byte_offset += special_chars::OTHER.len();
+            str_byte_idx += 1;
+        }
+
+        offsets[raw_len] = esc_byte_offset;
+        self.str_escaped_byteoffsets = offsets;
     }
 
     pub fn split_to_lines(&mut self, line_len_bytes: usize) -> (Vec<&str>, Vec<&str>) {
@@ -322,68 +500,41 @@ impl BufferedFileView {
         self.render_string();
 
         let line_count = self.size.div_ceil(line_len_bytes);
-        let buffer_len = self.str_buffer.len();
         let hex_buffer_len = self.hex_buffer.len();
+        let total_chars = self.data_end() - self.start;
 
         let mut lines: Vec<&str> = Vec::with_capacity(line_count);
         let mut hex_lines: Vec<&str> = Vec::with_capacity(line_count);
         let mut prev_offset: usize = 0;
-        let mut line_idx = 0;
-        let mut prev_extra_bytes = 0;
 
-        // if cfg!(debug_assertions) {
-        //     println!("{}", &self.str_buffer);
-        //     println!("{}", &self.str_esc_buffer);
-        // }
+        for char_idx in 0..total_chars {
+            let curr_line_len = char_idx - prev_offset;
 
-        // TODO: (Hristo) Pad fill char for bytes that get "compressed" by multibyte unicode chars
-        for (char_byte_idx, char) in self.str_buffer.char_indices() {
-            let curr_line_len = (char_byte_idx - prev_offset) + prev_extra_bytes;
+            if curr_line_len >= line_len_bytes {
+                let hex_offset = prev_offset;
 
-            if curr_line_len >= line_len_bytes || char_byte_idx >= (buffer_len - 1) {
-                let hex_offset = prev_offset - prev_extra_bytes;
-
-                // println!("{hex_offset} {} {} {}", self.hex_buffer.len(), buffer_len, char_byte_idx);
                 hex_lines.push(
                     &self.hex_buffer[hex_offset * Self::HEX_CHAR_BYTES_PER_BYTE
-                        ..min(
-                            hex_buffer_len,
-                            ((hex_offset + line_len_bytes) * Self::HEX_CHAR_BYTES_PER_BYTE),
-                        )],
+                        ..(hex_offset + line_len_bytes) * Self::HEX_CHAR_BYTES_PER_BYTE],
                 );
 
-                let line_end = if curr_line_len < line_len_bytes {
-                    buffer_len
-                } else {
-                    char_byte_idx
-                };
-
-                // lines.push(&self.str_buffer[prev_offset..line_end]);
                 lines.push(
                     &self.str_esc_buffer[self.str_escaped_byteoffsets[prev_offset]
-                        ..self.str_escaped_byteoffsets[line_end]],
+                        ..self.str_escaped_byteoffsets[char_idx]],
                 );
 
-                if curr_line_len > line_len_bytes {
-                    prev_extra_bytes = curr_line_len - line_len_bytes;
-                } else {
-                    prev_extra_bytes = 0;
-                }
-
-                // if cfg!(debug_assertions) {
-                //     println!(
-                //         // "For `{}` > |{}|: `{}` - len({}), extra_bytes_prev_line({prev_extra_bytes}, char_len({}))",
-                //         "`{line_idx}` |{}|: `{}` - len({}), extra_bytes_prev_line({prev_extra_bytes}, char_len({}))",
-                //         &hex_lines[line_idx],
-                //         &lines[line_idx],
-                //         &curr_line_len,
-                //         curr_line_len - prev_extra_bytes
-                //     );
-                // }
-
-                line_idx += 1;
-                prev_offset = char_byte_idx;
+                prev_offset = char_idx;
             }
+        }
+
+        if prev_offset < total_chars {
+            let hex_offset = prev_offset;
+            hex_lines
+                .push(&self.hex_buffer[hex_offset * Self::HEX_CHAR_BYTES_PER_BYTE..hex_buffer_len]);
+            lines.push(
+                &self.str_esc_buffer[self.str_escaped_byteoffsets[prev_offset]
+                    ..self.str_escaped_byteoffsets[total_chars]],
+            );
         }
 
         (lines, hex_lines)
@@ -391,13 +542,6 @@ impl BufferedFileView {
 }
 
 pub fn split_to_lines(view: &mut BufferedFileView, line_len_bytes: usize) {
-    let special_chars: HashMap<char, char> = HashMap::from([
-        ('\n', '\u{2424}'),
-        ('\r', '\u{240D}'),
-        ('\t', '\u{21E5}'),
-        (' ', '\u{2423}'),
-    ]);
-
     view.render_hex();
     view.render_string();
 
@@ -407,12 +551,9 @@ pub fn split_to_lines(view: &mut BufferedFileView, line_len_bytes: usize) {
     let mut lines: Vec<&str> = Vec::with_capacity(line_count);
     let mut hex_lines: Vec<&str> = Vec::with_capacity(line_count);
     let mut prev_offset: usize = 0;
-    let mut line_idx = 0;
     let mut prev_extra_bytes = 0;
 
-    println!("{}", &view.str_buffer);
-
-    for (char_byte_idx, char) in view.str_buffer.char_indices() {
+    for (char_byte_idx, _char) in view.str_buffer.char_indices() {
         // let char_byte_len = char.len_utf8();
         // offset += char_byte_len;
 
@@ -441,15 +582,6 @@ pub fn split_to_lines(view: &mut BufferedFileView, line_len_bytes: usize) {
                 prev_extra_bytes = 0;
             }
 
-            println!(
-                "For `{char}` > `{}`: |{}| - len({}), extra({prev_extra_bytes}, char_len({}))",
-                &lines[line_idx],
-                &hex_lines[line_idx],
-                &curr_line_len,
-                curr_line_len - prev_extra_bytes
-            );
-
-            line_idx += 1;
             prev_offset = char_byte_idx;
         }
     }
@@ -531,19 +663,212 @@ fn debug_read_whole_file(buff_file: &mut BufferedFile) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::OpenOptions;
+    use std::io::Write;
+
+    fn create_temp_test_file(name: &str, content: &[u8]) -> std::path::PathBuf {
+        let mut path = std::env::temp_dir();
+        path.push(name);
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(content).unwrap();
+        path
+    }
 
     #[test]
-    fn adds_two_plus_two() {
-        let file = OpenOptions::new()
-            .read(true)
-            .open("test_data/text4.txt")
-            .unwrap();
-        let mut buff_file = BufferedFile::new(file, 10);
-        buff_file.load_offset_from_current(0).unwrap();
-        buff_file.load_offset_from_current(-11).unwrap();
-        // buff_file.load_offset_from_current(2).unwrap();
-        buff_file.load_offset_from_current(10).unwrap();
+    fn test_initial_load_at_origin() {
+        let content = b"abcdefghijklmnopqrstuvwxyz";
+        let path = create_temp_test_file("hexing_test_origin.txt", content);
+        let file = OpenOptions::new().read(true).open(&path).unwrap();
 
-        assert_eq!(add_two(2), 4);
+        let mut bf = BufferedFile::new(file, 10);
+        let meta = bf.load_offset_absolute(0).unwrap();
+
+        assert_eq!(meta.buff_offset, 0);
+        assert_eq!(&bf.buffer[..10], b"abcdefghij");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_forward_overlapping_scroll() {
+        let content = b"abcdefghijklmnopqrstuvwxyz";
+        let path = create_temp_test_file("hexing_test_forward_overlap.txt", content);
+        let file = OpenOptions::new().read(true).open(&path).unwrap();
+
+        let mut bf = BufferedFile::new(file, 10);
+        bf.load_offset_absolute(0).unwrap();
+
+        let meta = bf.load_offset_absolute(7).unwrap();
+        assert_eq!(meta.buff_offset, 5);
+        assert_eq!(&bf.buffer[..10], b"cdefghijkl");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_backward_overlapping_scroll() {
+        let content = b"abcdefghijklmnopqrstuvwxyz";
+        let path = create_temp_test_file("hexing_test_backward_overlap.txt", content);
+        let file = OpenOptions::new().read(true).open(&path).unwrap();
+
+        let mut bf = BufferedFile::new(file, 10);
+        bf.load_offset_absolute(15).unwrap();
+
+        let meta = bf.load_offset_absolute(13).unwrap();
+        assert_eq!(meta.buff_offset, 5);
+        assert_eq!(&bf.buffer[..10], b"ijklmnopqr");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_control_character_unicode_escape() {
+        let content = b"a\nb\tc\rd e";
+        let path = create_temp_test_file("hexing_test_escapes.txt", content);
+        let file = OpenOptions::new().read(true).open(&path).unwrap();
+
+        let bf = BufferedFile::new(file, 10);
+        let mut view = BufferedFileView::new(bf, 10).unwrap();
+        view.render_string();
+
+        assert!(view.str_esc_buffer.contains("\u{2424}"));
+        assert!(view.str_esc_buffer.contains("\u{21E5}"));
+        assert!(view.str_esc_buffer.contains("\u{240D}"));
+        assert!(view.str_esc_buffer.contains("\u{2423}"));
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_negative_scroll_backward_panic() {
+        let content = b"abcdefghijklmnopqrstuvwxyz";
+        let path = create_temp_test_file("hexing_test_neg_scroll.txt", content);
+        let file = OpenOptions::new().read(true).open(&path).unwrap();
+
+        let bf = BufferedFile::new(file, 15);
+        let mut view = BufferedFileView::new_at(bf, 5, 10).unwrap();
+
+        let res = view.slide_view(-2);
+        assert!(res.is_ok());
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_small_file_capacity_underflow() {
+        let content = b"small";
+        let path = create_temp_test_file("hexing_test_underflow.txt", content);
+        let file = OpenOptions::new().read(true).open(&path).unwrap();
+
+        let mut bf = BufferedFile::new(file, 100);
+        let res = bf.load_offset_absolute(0);
+        assert!(res.is_ok());
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_file_exactly_matching_capacity() {
+        let content = b"1234567890";
+        let path = create_temp_test_file("hexing_test_exact.txt", content);
+        let file = OpenOptions::new().read(true).open(&path).unwrap();
+
+        let mut bf = BufferedFile::new(file, 10);
+        let res = bf.load_offset_absolute(0);
+        assert!(res.is_ok());
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_zero_byte_empty_file() {
+        let content = b"";
+        let path = create_temp_test_file("hexing_test_empty.txt", content);
+        let file = OpenOptions::new().read(true).open(&path).unwrap();
+
+        let mut bf = BufferedFile::new(file, 10);
+        let res = bf.load_offset_absolute(0);
+        assert!(res.is_ok() || res.is_err());
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_dynamic_viewport_resize_safety() {
+        let content = b"abcdefghijklmnopqrstuvwxyz";
+        let path = create_temp_test_file("hexing_test_resize.txt", content);
+        let file = OpenOptions::new().read(true).open(&path).unwrap();
+
+        let bf = BufferedFile::new(file, 15);
+        let mut view = BufferedFileView::new(bf, 5).unwrap();
+
+        assert_eq!(view.size, 5);
+
+        view.resize(4, 2);
+        assert_eq!(view.size, 8);
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_binary_collapsing_prevention() {
+        let content = &[0x80, 0x81, 0x82, 0x83, 0x84, 0x85];
+        let path = create_temp_test_file("hexing_test_binary_collapse.txt", content);
+        let file = OpenOptions::new().read(true).open(&path).unwrap();
+
+        let bf = BufferedFile::new(file, 10);
+        let mut view = BufferedFileView::new_at(bf, 6, 0).unwrap();
+
+        let (lines, _) = view.split_to_lines(4);
+        let lines_owned: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
+
+        assert_eq!(view.str_buffer.chars().count(), 6);
+        assert_eq!(view.str_esc_buffer.chars().count(), 6);
+        assert_eq!(view.str_buffer, "·››·››");
+
+        assert_eq!(lines_owned[0], "·››·");
+        assert_eq!(lines_owned[1], "››");
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_multibyte_continuation_alignment() {
+        let content = "Д🌟".as_bytes();
+        let path = create_temp_test_file("hexing_test_unicode_align.txt", content);
+        let file = OpenOptions::new().read(true).open(&path).unwrap();
+
+        let bf = BufferedFile::new(file, 10);
+        let mut view = BufferedFileView::new_at(bf, 6, 0).unwrap();
+        view.render_string();
+
+        assert_eq!(view.str_buffer.chars().count(), 6);
+        assert_eq!(view.str_buffer, "Д›🌟›››");
+        assert_eq!(
+            view.str_continuation_mask,
+            vec![false, true, false, true, true, true]
+        );
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_mid_sequence_split_boundary() {
+        let content = "🌟".as_bytes();
+        let path = create_temp_test_file("hexing_test_split.txt", content);
+        let file = OpenOptions::new().read(true).open(&path).unwrap();
+
+        let bf = BufferedFile::new(file, 10);
+        let mut view = BufferedFileView::new_at(bf, 4, 0).unwrap();
+
+        let (lines, _) = view.split_to_lines(3);
+        let lines_owned: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
+
+        assert_eq!(lines_owned[0], "🌟››");
+        assert_eq!(lines_owned[1], "›");
+
+        let _ = std::fs::remove_file(path);
     }
 }
