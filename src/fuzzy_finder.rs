@@ -1,6 +1,5 @@
 use crate::buffered_file::{BufferedFileView, classify_byte, special_chars};
 use crate::config::{PickerConfig, Theme};
-use crossterm::event::KeyEvent;
 use fff_search::{SharedFilePicker, SharedFrecency};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -36,8 +35,9 @@ impl FuzzyFinderComponent {
         };
         let shared_picker = SharedFilePicker::default();
         let shared_frecency = SharedFrecency::default();
-        fff_search::FilePicker::new_with_shared_state(shared_picker.clone(), shared_frecency, opts)
-            .unwrap();
+        let file_picker = fff_search::FilePicker::new_with_shared_state(shared_picker.clone(), shared_frecency, opts)
+            .ok()
+            .map(|_| shared_picker);
 
         let mut s = Self {
             query: String::new(),
@@ -47,7 +47,7 @@ impl FuzzyFinderComponent {
             preview_mode: PreviewMode::default(),
             preview_path: None,
             preview_view: None,
-            file_picker: Some(shared_picker),
+            file_picker,
             selected_file: None,
         };
         s.update_search();
@@ -362,26 +362,10 @@ impl FuzzyFinderComponent {
 }
 
 impl crate::ui::Component for FuzzyFinderComponent {
-    fn handle_key_event(
-        &mut self,
-        key_event: KeyEvent,
-        file_view: Option<&mut BufferedFileView>,
-        bindings: &crate::config::KeyBindings,
-        ctx: &mut crate::ui::AppContext,
-    ) -> crate::Result<bool> {
-        let seq = vec![(key_event.code, key_event.modifiers)];
-        match bindings.resolve_sequence(*ctx.input_mode, &seq) {
-            crate::config::SequenceResult::Complete(action) => {
-                self.handle_action(&action, file_view, ctx)
-            }
-            _ => Ok(false),
-        }
-    }
-
     fn handle_action(
         &mut self,
         action: &crate::config::AppAction,
-        file_view: Option<&mut BufferedFileView>,
+        _file_view: Option<&mut BufferedFileView>,
         ctx: &mut crate::ui::AppContext,
     ) -> crate::Result<bool> {
         match action {
@@ -390,7 +374,7 @@ impl crate::ui::Component for FuzzyFinderComponent {
                 self.cursor = 0;
                 self.update_search();
                 self.update_preview(ctx.cols);
-                *ctx.is_dirty = true;
+                ctx.emit(crate::ui::AppSignal::MarkDirty);
                 Ok(true)
             }
             crate::config::AppAction::Backspace => {
@@ -398,7 +382,7 @@ impl crate::ui::Component for FuzzyFinderComponent {
                 self.cursor = 0;
                 self.update_search();
                 self.update_preview(ctx.cols);
-                *ctx.is_dirty = true;
+                ctx.emit(crate::ui::AppSignal::MarkDirty);
                 Ok(true)
             }
             crate::config::AppAction::MoveCursorUp => {
@@ -412,7 +396,7 @@ impl crate::ui::Component for FuzzyFinderComponent {
                         self.update_preview(ctx.cols);
                     }
                 }
-                *ctx.is_dirty = true;
+                ctx.emit(crate::ui::AppSignal::MarkDirty);
                 Ok(true)
             }
             crate::config::AppAction::MoveCursorDown => {
@@ -423,31 +407,21 @@ impl crate::ui::Component for FuzzyFinderComponent {
                         self.update_preview(ctx.cols);
                     }
                 }
-                *ctx.is_dirty = true;
+                ctx.emit(crate::ui::AppSignal::MarkDirty);
                 Ok(true)
             }
             crate::config::AppAction::ConfirmSelection => {
                 if !self.results.is_empty() && self.cursor < self.results.len() {
-                    let path = &self.results[self.cursor];
-                    self.selected_file = Some(PathBuf::from(path));
-                    self.active = false;
+                    let path = PathBuf::from(&self.results[self.cursor]);
+                    ctx.emit(crate::ui::AppSignal::LoadFile(path));
                 }
-                *ctx.active_view = if file_view.is_some() {
-                    crate::config::ViewMode::Hex
-                } else {
-                    crate::config::ViewMode::Welcome
-                };
-                *ctx.is_dirty = true;
+                // Symmetrical pop off the layer stack!
+                ctx.emit(crate::ui::AppSignal::PopLayer);
                 Ok(true)
             }
             crate::config::AppAction::DismissFinder => {
-                self.active = false;
-                *ctx.active_view = if file_view.is_some() {
-                    crate::config::ViewMode::Hex
-                } else {
-                    crate::config::ViewMode::Welcome
-                };
-                *ctx.is_dirty = true;
+                // Symmetrical pop off the layer stack!
+                ctx.emit(crate::ui::AppSignal::PopLayer);
                 Ok(true)
             }
             _ => Ok(false),
@@ -488,10 +462,8 @@ mod tests {
 
     #[test]
     fn test_fuzzy_finder_key_handling() {
-        use crate::config::{KeyBindings, ViewMode};
-        use crate::ui::AppContext;
-        use crate::ui::Component;
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use crate::config::AppAction;
+        use crate::ui::{AppContext, Component, AppSignal};
 
         let root = std::env::temp_dir();
         let config = PickerConfig::default();
@@ -503,34 +475,18 @@ mod tests {
             "file3.txt".to_string(),
         ];
 
-        let bindings = KeyBindings::default();
-        let mut exit = false;
-        let mut is_dirty = false;
-        let mut active_view = ViewMode::FuzzyFinder;
-        let mut input_mode = crate::config::InputMode::Insert;
-        let mut ctx = AppContext {
-            exit: &mut exit,
-            is_dirty: &mut is_dirty,
-            active_view: &mut active_view,
-            input_mode: &mut input_mode,
-            cols: 80,
-            rows: 24,
-        };
+        let mut signals = Vec::new();
 
         // Test printable character entry
-        let key_a = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE);
-        let handled = finder
-            .handle_key_event(key_a, None, &bindings, &mut ctx)
-            .unwrap();
+        let action_a = AppAction::TypeChar('a');
+        let handled = finder.handle_action(&action_a, None, &mut AppContext { cols: 80, rows: 24, signals: &mut signals }).unwrap();
         assert!(handled);
         assert_eq!(finder.query, "a");
         assert_eq!(finder.cursor, 0); // Reset cursor on query change
 
         // Test backspace
-        let key_back = KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE);
-        let handled = finder
-            .handle_key_event(key_back, None, &bindings, &mut ctx)
-            .unwrap();
+        let action_back = AppAction::Backspace;
+        let handled = finder.handle_action(&action_back, None, &mut AppContext { cols: 80, rows: 24, signals: &mut signals }).unwrap();
         assert!(handled);
         assert_eq!(finder.query, "");
 
@@ -543,77 +499,47 @@ mod tests {
         finder.cursor = 0;
 
         // Test navigation Down
-        let key_down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
-        let handled = finder
-            .handle_key_event(key_down, None, &bindings, &mut ctx)
-            .unwrap();
+        let action_down = AppAction::MoveCursorDown;
+        let handled = finder.handle_action(&action_down, None, &mut AppContext { cols: 80, rows: 24, signals: &mut signals }).unwrap();
         assert!(handled);
         assert_eq!(finder.cursor, 1);
-
-        // Test navigation Ctrl-N
-        let key_ctrl_n = KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL);
-        let handled = finder
-            .handle_key_event(key_ctrl_n, None, &bindings, &mut ctx)
-            .unwrap();
-        assert!(handled);
-        assert_eq!(finder.cursor, 2);
 
         // Test navigation Up
-        let key_up = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
-        let handled = finder
-            .handle_key_event(key_up, None, &bindings, &mut ctx)
-            .unwrap();
-        assert!(handled);
-        assert_eq!(finder.cursor, 1);
-
-        // Test navigation Ctrl-P
-        let key_ctrl_p = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL);
-        let handled = finder
-            .handle_key_event(key_ctrl_p, None, &bindings, &mut ctx)
-            .unwrap();
+        let action_up = AppAction::MoveCursorUp;
+        let handled = finder.handle_action(&action_up, None, &mut AppContext { cols: 80, rows: 24, signals: &mut signals }).unwrap();
         assert!(handled);
         assert_eq!(finder.cursor, 0);
 
         // Test boundary clamping (Up when cursor is 0)
-        let handled = finder
-            .handle_key_event(key_up, None, &bindings, &mut ctx)
-            .unwrap();
+        let handled = finder.handle_action(&action_up, None, &mut AppContext { cols: 80, rows: 24, signals: &mut signals }).unwrap();
         assert!(handled);
         assert_eq!(finder.cursor, 0);
 
         // Test boundary clamping (Down beyond list end)
-        let key_down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
-        finder
-            .handle_key_event(key_down, None, &bindings, &mut ctx)
-            .unwrap(); // to 1
-        finder
-            .handle_key_event(key_down, None, &bindings, &mut ctx)
-            .unwrap(); // to 2
-        let handled = finder
-            .handle_key_event(key_down, None, &bindings, &mut ctx)
-            .unwrap(); // clamped to 2
+        finder.handle_action(&action_down, None, &mut AppContext { cols: 80, rows: 24, signals: &mut signals }).unwrap(); // to 1
+        finder.handle_action(&action_down, None, &mut AppContext { cols: 80, rows: 24, signals: &mut signals }).unwrap(); // to 2
+        let handled = finder.handle_action(&action_down, None, &mut AppContext { cols: 80, rows: 24, signals: &mut signals }).unwrap(); // clamped to 2
         assert!(handled);
         assert_eq!(finder.cursor, 2);
 
         // Test ESC/Dismiss key routing state changes
-        let key_esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
-        let handled = finder
-            .handle_key_event(key_esc, None, &bindings, &mut ctx)
-            .unwrap();
+        let action_esc = AppAction::DismissFinder;
+        let handled = finder.handle_action(&action_esc, None, &mut AppContext { cols: 80, rows: 24, signals: &mut signals }).unwrap();
         assert!(handled);
-        assert_eq!(finder.active, false);
-        assert_eq!(*ctx.active_view, ViewMode::Welcome); // Since file_view is None
+
+        // Check that PopLayer was emitted
+        assert!(signals.iter().any(|s| matches!(s, AppSignal::PopLayer)));
+
+        signals.clear();
 
         // Test Enter/Confirm key routing state changes
-        finder.active = true;
         finder.cursor = 1;
-        let key_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
-        let handled = finder
-            .handle_key_event(key_enter, None, &bindings, &mut ctx)
-            .unwrap();
+        let action_enter = AppAction::ConfirmSelection;
+        let handled = finder.handle_action(&action_enter, None, &mut AppContext { cols: 80, rows: 24, signals: &mut signals }).unwrap();
         assert!(handled);
-        assert_eq!(finder.selected_file, Some(PathBuf::from("file2.txt")));
-        assert_eq!(finder.active, false);
-        assert_eq!(*ctx.active_view, ViewMode::Welcome);
+
+        // Check that LoadFile and PopLayer were emitted
+        assert!(signals.iter().any(|s| matches!(s, AppSignal::LoadFile(_))));
+        assert!(signals.iter().any(|s| matches!(s, AppSignal::PopLayer)));
     }
 }

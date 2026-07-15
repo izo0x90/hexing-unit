@@ -1,14 +1,14 @@
-# Integrating `fff-search` (Fast File Finder)
+# Integrating `fff-search` (Fast File Finder) with Symmetrical Persistent Search
 
 This document details the architectural design and implementation strategy for integrating the high-performance Rust crate `fff-search` (developed by Dmitriy Kovalenko) into our custom hex and content viewer. This integration provides two major features:
 1. **Workspace Fuzzy Finder (`<C-p>`)** to open files dynamically.
-2. **High-Performance In-File Grep (`/`)** to search content in giant files.
+2. **High-Performance In-File Grep (`/` and `g/`)** to search content in giant files.
 
 ---
 
 ## 🛠️ Dependency Specification
 
-To incorporate the library, we will add the following dependency to `Cargo.toml`:
+To incorporate the library, we add the following dependency to `Cargo.toml`:
 
 ```toml
 [dependencies]
@@ -23,16 +23,53 @@ fff-search = "0.9.6"
 
 ### 1. `fff_search::file_picker::FilePicker`
 - **Purpose**: Manages filesystem indexing, Git status caching, and file lists.
-- **Background Threading**: Automatically runs directories index scans in a background worker, meaning typing stays fluid and fully decoupled from the TUI rendering loop.
+- **Background Threading**: Automatically runs directory index scans in a background worker, meaning typing stays fluid and fully decoupled from the TUI rendering loop.
 - **Real-Time Watcher**: Watches the local filesystem for added, renamed, or deleted files to keep the in-memory indexes in sync.
 
 ### 2. `fff_search::frecency::FrecencyTracker`
 - **Purpose**: An LMDB-backed database tracker that ranks files based on access frequency and recency.
-- **Location Option**: Can be saved in `~/.config/hexing_unit/frecency` to intelligently float frequently edited files to the top across sessions.
+- **Location Option**: Saved in `~/.config/hexing_unit/frecency` to intelligently float frequently edited files to the top across sessions.
 
 ### 3. `fff_search::grep::GrepEngine`
 - **Purpose**: A SIMD/Aho-Corasick optimized scanner for deep content search.
 - **Grep Modes**: Supports plain-text, regex, and fuzzy matching.
+
+---
+
+## 🏗️ Decoupled Lifecycle State (Zero-Cloning & Memory Safety)
+
+To avoid redundant disk scanning, heavy CPU load, and unnecessary allocations, we strictly separate **Persistent Background Engines** from **Transient Visual Components**.
+
+```
+                      ┌──────────────────────────────────────┐
+                      │                UIApp                 │
+                      │  (Layer 0 Coordinator / State Owner)  │
+                      └──────────┬─────────────────┬─────────┘
+                                 │                 │
+             [Owns Persistent Warm Arc]       [Owns Persistent State]
+                                 ▼                 ▼
+                     ┌──────────────────┐   ┌──────────────┐
+                     │ SharedFilePicker │   │  GrepState   │
+                     └──────────┬───────┘   └──────┬───────┘
+                                │                  │
+                        [Shared Arc Clone]   [Mapped Items]
+                                ▼                  ▼
+                      ┌──────────────────────────────────────┐
+                      │           PickerComponent            │
+                      │       (Layer 2+ Popup Overlay)       │
+                      └──────────────────────────────────────┘
+```
+
+### 1. Warmed Persistent Data Engine (Warmed Once on `UIApp`)
+The indexing thread is heavy, but cloning a smart pointer (`Arc`) is virtually free. We store the persistent background index state on `UIApp` to warm it once on startup and keep it active across sessions:
+* `shared_picker: fff_search::SharedFilePicker` — Handles background indexing, fs-watching, and directory scanning.
+* `shared_frecency: fff_search::SharedFrecency` — Persists and ranks frequently opened file paths.
+* `grep_state: crate::search::GrepSearchState` — Retains the current page of in-file matches, enabling seamless inline navigation jumps with `n` and `N` even after the picker modal is dismissed.
+
+### 2. Transient Layout Component (Garbage-Collected on Stack)
+When the user toggles search (`<C-p>` or `g/`), we instantiate a transient, lightweight `PickerComponent` and push it onto the `self.layers` stack. 
+* It is injected with a cheap clone of the warm `SharedFilePicker` reference pointer, displaying files instantly in **0ms**.
+* It is completely deleted when dismissed via `<Esc>`, reclaiming all layout memory instantly.
 
 ---
 
@@ -54,7 +91,7 @@ We will render the fuzzy finder as a floating centered popup modal. When the fin
 │ > src/welcome.rs                  │ 0000 │ 49 6d 70 6c │ Impl │
 │   src/ui.rs                       │ 0008 │ 65 6d 65 6e │ emen │
 │   src/config.rs                   │ 0010 │ 74 20 73 70 │ t sp │
-│   src/main.rs                     │ 0018 │ 6c 61 73 68 │ lash │
+│   src/main.rs                     │ 0018 │ 6c 61 73 68 │ splash │
 │                                   │                                    │
 └───────────────────────────────────┴────────────────────────────────────┘
 ```
@@ -77,13 +114,14 @@ We will render the fuzzy finder as a floating centered popup modal. When the fin
 
 We will add a clean, configurable settings structure for the file picker.
 
-1. **Introduce `PickerConfig` in `src/config.rs`:**
+1. **Introduce `PickerConfig` in `src/config.rs setting match limit ceiling`:**
    ```rust
    #[derive(Debug, Clone)]
    pub struct PickerConfig {
        pub min_preview_width: u16,
        pub ignore_patterns: Vec<String>,
        pub use_gitignore: bool,
+       pub match_limit: usize, // Ceiling for loaded matches
    }
 
    impl Default for PickerConfig {
@@ -96,199 +134,18 @@ We will add a clean, configurable settings structure for the file picker.
                    "target".to_string(),
                ],
                use_gitignore: true,
+               match_limit: 1000,
            }
        }
    }
    ```
 
-2. **Add `ViewMode::FuzzyFinder` to `src/config.rs`:**
-   ```rust
-   #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-   pub enum ViewMode {
-       Welcome,
-       Hex,
-       PlainText,
-       FuzzyFinder, // State indicating the fuzzy finder overlay is active
-   }
-   ```
-
-3. **Add `Args` support in `src/main.rs` (using `clap`):**
+2. **Add `Args` support in `src/main.rs` (using `clap`):**
    Allows command-line override of settings:
    - `--picker-min-width <WIDTH>`: Set custom terminal width cutoff.
    - `--picker-ignore <PATTERNS>`: Comma-separated list of folders/files to ignore.
    - `--no-gitignore`: Disable gitignore-based searching.
-
----
-
-## 🏗️ Fuzzy Finder Component (`src/fuzzy_finder.rs`)
-
-To keep everything strictly decoupled and organized by responsibility, we will create a dedicated `src/fuzzy_finder.rs` file.
-
-1. **State Definition:**
-   ```rust
-   use std::path::PathBuf;
-   use crate::buffered_file::BufferedFileView;
-   use fff_search::SharedFilePicker;
-
-   pub struct FuzzyFinderComponent {
-       pub query: String,
-       pub cursor: usize,
-       pub results: Vec<String>,
-       pub active: bool,
-       pub file_picker: Option<SharedFilePicker>,
-       
-       // Extensible Preview State
-       pub preview_mode: PreviewMode,
-       pub preview_path: Option<PathBuf>,
-       pub preview_view: Option<BufferedFileView>,
-   }
-
-   #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-   pub enum PreviewMode {
-       Hex,
-       PlainText,
-       AutoDetect,
-   }
-   ```
-
-2. **Modular Preview Loading (Reusing our File Chunk Engine!):**
-   When navigating up/down the list, we will instantiate a small, temporary `BufferedFileView` (capped at 1KB) to instantly load only the top chunk of the hovered file, fully avoiding high memory allocations:
-   ```rust
-   impl FuzzyFinderComponent {
-       pub fn update_preview(&mut self, cols: usize) {
-           let selected_path = match self.results.get(self.cursor) {
-               Some(p) => PathBuf::from(p),
-               None => {
-                   self.preview_view = None;
-                   self.preview_path = None;
-                   return;
-               }
-           };
-
-           // Avoid reloading if we are already hovering over the same file
-           if Some(&selected_path) == self.preview_path.as_ref() {
-               return;
-           }
-
-           self.preview_path = Some(selected_path.clone());
-           
-           // Instantly open the file safely (with error checking to prevent permission crashes)
-           match std::fs::OpenOptions::new().read(true).open(&selected_path) {
-               Ok(file) => {
-                   let buff_file = crate::buffered_file::BufferedFile::new(file, 1024); // Capped at 1KB
-                   if let Ok(view) = BufferedFileView::new(buff_file, cols) {
-                       self.preview_view = Some(view);
-                   } else {
-                       self.preview_view = None;
-                   }
-               }
-               Err(_) => {
-                   self.preview_view = None; // Renders elegant "Permission Denied" in UI
-               }
-           }
-       }
-   }
-   ```
-
----
-
-## 🖥️ Adaptive TUI Rendering (`src/fuzzy_finder.rs`)
-
-We will build a custom renderer for our centered Telescope-style layout.
-
-1. **Determine Placement via Percentages:**
-   ```rust
-   fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
-       let popup_layout = Layout::default()
-           .direction(Direction::Vertical)
-           .constraints([
-               Constraint::Percentage((100 - percent_y) / 2),
-               Constraint::Percentage(percent_y),
-               Constraint::Percentage((100 - percent_y) / 2),
-           ])
-           .split(r);
-
-       Layout::default()
-           .direction(Direction::Horizontal)
-           .constraints([
-               Constraint::Percentage((100 - percent_x) / 2),
-               Constraint::Percentage(percent_x),
-               Constraint::Percentage((100 - percent_x) / 2),
-           ])
-           .split(popup_layout[1])[1]
-   }
-   ```
-
-2. **Width-Based Cutoff Splitting:**
-   ```rust
-   let popup_area = centered_rect(85, 80, frame.area());
-   
-   let is_preview_active = popup_area.width >= picker_config.min_preview_width;
-
-   let columns = if is_preview_active {
-       Layout::default()
-           .direction(Direction::Horizontal)
-           .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
-           .split(popup_area)
-   } else {
-       vec![popup_area]
-   };
-   ```
-
-3. **Drawing the Left Panel (Search Input + Results):**
-   - Render a bordered `Block` titled "Search Files" containing `query` and a simulated cursor `|`.
-   - Render a list of matches where the active item `cursor` is highlighted with a custom prefix `>` and a styled background.
-
-4. **Drawing the Right Panel (Hex Preview):**
-   - If `is_preview_active` is true, render a bordered `Block` titled "Preview".
-   - If `self.preview_view` is present, call `split_to_lines(cols)` to fetch the parsed preview lines.
-   - Format and paint address and hex columns cleanly using the exact style tokens from `self.theme`!
-
----
-
-## 🔗 Routing Key Events & UI Overlay Integration (`src/ui.rs`)
-
-We will integrate the component seamlessly into `src/ui.rs`.
-
-1. **Keep Track of Background View State:**
-   In `UIApp`, we add a field:
-   ```rust
-   pub background_view: ViewMode,
-   ```
-
-2. **Toggle the Finder Modal:**
-   - When the keybinding `<C-p>` is pressed:
-     ```rust
-     self.background_view = self.active_view;
-     self.active_view = ViewMode::FuzzyFinder;
-     ```
-   - When selecting a file with `Enter` or closing with `<Esc>`:
-     ```rust
-     self.active_view = self.background_view;
-     ```
-
-3. **Render Layering:**
-   In `render_view()`, we first render the background view, and then overlay the fuzzy finder:
-   ```rust
-   fn render_view(&mut self, frame: &mut Frame, _event_option: Option<Event>) {
-       let view_to_render = if self.active_view == ViewMode::FuzzyFinder {
-           self.background_view
-       } else {
-           self.active_view
-       };
-
-       // Render background view
-       match view_to_render {
-           ViewMode::Welcome => self.welcome_component.render(frame, &self.theme, &self.bindings),
-           _ => { ... } // Render regular Hex/PlainText views
-       }
-
-       // Overlay the Fuzzy Finder centered modal on top!
-       if self.active_view == ViewMode::FuzzyFinder {
-           self.fuzzy_finder_component.render(frame, &self.theme, &self.picker_config);
-       }
-   }
-   ```
+   - `--match-limit <LIMIT>`: Sets match ceiling limit.
 
 ---
 
@@ -300,38 +157,24 @@ Enables high-performance searching of plain-text or binary bytes inside the curr
 
 To prevent Out-Of-Memory (OOM) conditions on giant files, matches are loaded into memory in bounded pages rather than scanning the entire file at once.
 
-1. **Configurable Match Limit**:
-   We define a configurable parameter `match_limit` (default: `1000`) inside `PickerConfig`:
-   ```rust
-   pub struct PickerConfig {
-       pub min_preview_width: u16,
-       pub ignore_patterns: Vec<String>,
-       pub use_gitignore: bool,
-       pub match_limit: usize, // Ceiling for loaded matches
-   }
-   ```
-   This is customizable in config files and overridable via the command-line flag `--match-limit <LIMIT>`.
+```rust
+pub struct GrepMatch {
+    pub file_path: PathBuf, // Target file path
+    pub start: u64,         // Absolute starting byte offset of the match
+    pub end: u64,           // Absolute ending byte offset of the match (exclusive)
+    pub preview: String,    // Snippet containing the match for rendering
+}
 
-2. **Grep Search State**:
-   ```rust
-   pub struct GrepMatch {
-       pub file_path: PathBuf, // Target file path
-       pub start: u64,         // Absolute starting byte offset of the match
-       pub end: u64,           // Absolute ending byte offset of the match (exclusive)
-       pub preview: String,    // Snippet containing the match for rendering
-   }
-
-   pub struct GrepSearchState {
-       pub query: String,
-       pub matches: Vec<GrepMatch>,           // Current bounded page of matches
-       pub active_match_index: Option<usize>, // Navigational cursor for 'n'/'N' jumps
-       pub is_searching: bool,                // Triggers loading spinners
-       pub has_more_forward: bool,            // Indicator for next page sentinels
-       pub has_more_backward: bool,           // Indicator for previous page sentinels
-       pub cancel_token: Option<Arc<AtomicBool>>,
-       pub receiver: Option<Receiver<Vec<GrepMatch>>>,
-   }
-   ```
+pub struct GrepSearchState {
+    pub query: String,
+    pub matches: Vec<GrepMatch>,           // Current bounded page of matches
+    pub active_match_index: Option<usize>, // Navigational cursor for 'n'/'N' jumps
+    pub is_searching: bool,                // Triggers loading spinners
+    pub has_more_forward: bool,            // Indicator for next page sentinels
+    pub has_more_backward: bool,           // Indicator for previous page sentinels
+    pub cancel_token: Option<Arc<AtomicBool>>,
+}
+```
 
 ---
 
@@ -357,7 +200,7 @@ To avoid hijacking the `<Esc>` key (which must remain free for standard TUI navi
 
 *   **Action**: `AppAction::CancelSearch` mapped to **`<C-c>`** (Control+C) by default.
 *   **Behavior**:
-    *   *During Active Search*: Triggers the thread-safe `cancel_token`, drops the receiver channel, and restores the standard TUI footer.
+    *   *During Active Search*: Triggers the thread-safe `cancel_token`, drops the background channel, and restores the standard TUI footer.
     *   *After Search Completes*: Clears all active matches and highlights from the screen, returning the status bar to normal.
 
 ---
@@ -473,6 +316,48 @@ This guarantees that we can query any regex flag natively with full type-safety.
 
 ---
 
+## ⌨️ Symmetrical Query Routing via `AppSignal`
+
+We avoid loose boolean flags and manual view mode toggles. All UI interactions communicate via our structured signal-passing bus:
+
+### 1. Opening the Picker
+```rust
+AppAction::ToggleFuzzyFinder => {
+    let picker = PickerComponent::new(
+        self.shared_picker.clone(), 
+        &self.picker_config
+    );
+    signals.push(AppSignal::PushLayer(AppLayer::FuzzyFinder(picker)));
+}
+```
+
+### 2. Closing the Picker
+```rust
+AppAction::DismissFinder => {
+    ctx.emit(AppSignal::PopLayer);
+}
+```
+
+### 3. Selecting an Item
+```rust
+AppAction::ConfirmSelection => {
+    let path = self.items[self.cursor].target_path();
+    ctx.emit(AppSignal::LoadFile(path));
+    ctx.emit(AppSignal::PopLayer);
+}
+```
+
+### 4. Automatic Input Mode Sync
+We never write manual state overrides (like `self.input_mode = InputMode::Insert`). The parent event loop queries the top-most active layer:
+```rust
+let input_mode = self.layers.last()
+    .map(|l| l.input_mode())
+    .unwrap_or(InputMode::Normal);
+```
+Since the `FuzzyFinder` layer variant returns `InputMode::Insert` dynamically, the keyboard accumulator automatically routes text entry and backspaces to the search input bar with zero configuration code.
+
+---
+
 ## 🧱 Core Files & Separation of Responsibilities
 
 To keep our architecture clean and completely decoupled without unnecessary file system bloat, the entire search and picker UI is divided into exactly **two core files**:
@@ -497,6 +382,14 @@ This file manages all visual widgets and pop-up layouts, keeping it completely s
 We must implement these helpers on `PickerItem` to avoid losing any of the existing configurability and styling during refactoring:
 
 ```rust
+pub enum PickerItem {
+    File {
+        path: std::path::PathBuf,
+        relative_display: String,
+    },
+    GrepMatch(crate::search::GrepMatch),
+}
+
 impl PickerItem {
     /// Returns the absolute filesystem path of the hovered item.
     pub fn target_path(&self, base_dir: &std::path::Path) -> std::path::PathBuf {
@@ -535,4 +428,5 @@ This ensures we retain 1-to-1 parity for address, hex digits, and character high
 - **Non-Blocking Execution**: Scanning runs strictly on a background OS thread (`std::thread::spawn`), keeping the TUI fluid and rendering responsive spinners.
 - **Automatic Cancellation**: If the user starts a new search or changes files, any old running background search thread is automatically aborted via its cancel token to prevent disk thrashing.
 - **OOM Prevention**: Forcing strict $L/2 + 1$ scans ensures near-instantaneous responses and completely flat memory footprints even on multi-gigabyte or terabyte files.
+- **No Unneeded Copying**: No manual heap-allocated cloning of giant lists; we share read-only index state via thread-safe atomic pointer counting (`Arc`).
 - **Graceful Error Handling**: Fallbacks elegantly catch file permission errors, empty search parameters, and missing active files.

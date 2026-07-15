@@ -1,4 +1,3 @@
-use crossterm::event::KeyEvent;
 use ratatui::{
     Frame,
     buffer::Buffer,
@@ -417,11 +416,9 @@ impl WelcomeComponent {
         let area = frame.area();
         let buf = frame.buffer_mut();
 
-        if self.animation.is_none() {
-            self.animation = Some(HydrologyAnimation::new(area.width, area.height));
-        }
-
-        let anim = self.animation.as_mut().unwrap();
+        let anim = self.animation.get_or_insert_with(|| {
+            HydrologyAnimation::new(area.width, area.height)
+        });
         anim.resize(area.width, area.height);
 
         let start_x = area.x
@@ -515,21 +512,6 @@ impl WelcomeComponent {
 }
 
 impl Component for WelcomeComponent {
-    fn handle_key_event(
-        &mut self,
-        key_event: KeyEvent,
-        file_view: Option<&mut BufferedFileView>,
-        bindings: &KeyBindings,
-        ctx: &mut AppContext,
-    ) -> crate::Result<bool> {
-        let seq = vec![(key_event.code, key_event.modifiers)];
-        if let crate::config::SequenceResult::Complete(action) = bindings.resolve_sequence(*ctx.input_mode, &seq) {
-            self.handle_action(&action, file_view, ctx)
-        } else {
-            Ok(false)
-        }
-    }
-
     fn handle_action(
         &mut self,
         _action: &AppAction,
