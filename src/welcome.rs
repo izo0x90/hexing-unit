@@ -7,9 +7,9 @@ use ratatui::{
     widgets::Widget,
 };
 
-use crate::config::{Theme, KeyBindings, AppAction};
-use crate::ui::{Component, AppContext};
 use crate::buffered_file::BufferedFileView;
+use crate::config::{AppAction, KeyBindings, Theme};
+use crate::ui::{AppContext, Component};
 
 struct SimpleRng {
     state: u64,
@@ -20,11 +20,16 @@ impl SimpleRng {
         Self { state: seed }
     }
     fn next(&mut self) -> u32 {
-        self.state = self.state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.state = self
+            .state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         (self.state >> 32) as u32
     }
     fn next_range(&mut self, min: u32, max: u32) -> u32 {
-        if min >= max { return min; }
+        if min >= max {
+            return min;
+        }
         min + (self.next() % (max - min))
     }
 }
@@ -82,8 +87,10 @@ impl HydrologyAnimation {
     fn is_logo_pixel(x: i32, y: i32, start_x: i32, start_y: i32) -> bool {
         let logo_col = x - start_x;
         let logo_row = y - start_y;
-        if logo_col >= 0 && (logo_col as usize) < crate::logo_data::LOGO_WIDTH
-            && logo_row >= 0 && (logo_row as usize) < crate::logo_data::LOGO_HEIGHT
+        if logo_col >= 0
+            && (logo_col as usize) < crate::logo_data::LOGO_WIDTH
+            && logo_row >= 0
+            && (logo_row as usize) < crate::logo_data::LOGO_HEIGHT
         {
             let cell = crate::logo_data::LOGO_CELLS[logo_row as usize][logo_col as usize];
             cell.fg.is_some() || cell.bg.is_some()
@@ -114,14 +121,23 @@ impl HydrologyAnimation {
         let tension = 0.12f32;
         let mut accelerations = vec![0.0f32; self.width as usize];
         for x in 0..self.width as usize {
-            let left = if x > 0 { self.pool_heights[x - 1] } else { self.pool_heights[x] };
-            let right = if x < (self.width as usize - 1) { self.pool_heights[x + 1] } else { self.pool_heights[x] };
+            let left = if x > 0 {
+                self.pool_heights[x - 1]
+            } else {
+                self.pool_heights[x]
+            };
+            let right = if x < (self.width as usize - 1) {
+                self.pool_heights[x + 1]
+            } else {
+                self.pool_heights[x]
+            };
             let force = left + right - 2.0 * self.pool_heights[x];
             accelerations[x] = force * tension;
         }
         for x in 0..self.width as usize {
             self.pool_velocities[x] = (self.pool_velocities[x] + accelerations[x]) * damping;
-            self.pool_heights[x] = (self.pool_heights[x] + self.pool_velocities[x] - 0.012).max(0.0);
+            self.pool_heights[x] =
+                (self.pool_heights[x] + self.pool_velocities[x] - 0.012).max(0.0);
         }
 
         // 3. Update active droplets & splashes
@@ -160,8 +176,9 @@ impl HydrologyAnimation {
                     ParticleType::Splash { vy, .. } => (vy.abs() * 0.02).min(0.04),
                     _ => 0.03f32,
                 };
-                self.pool_heights[px as usize] = (self.pool_heights[px as usize] + splash_force).min(2.2);
-                
+                self.pool_heights[px as usize] =
+                    (self.pool_heights[px as usize] + splash_force).min(2.2);
+
                 // Propagate ripples horizontally
                 if px > 0 {
                     self.pool_velocities[px as usize - 1] += splash_force * 0.5;
@@ -173,7 +190,9 @@ impl HydrologyAnimation {
             }
 
             // Periodically cycle active code blocks to make streams flicker elegantly
-            if self.tick % 4 == 0 && (p.p_type == ParticleType::Rain || matches!(p.p_type, ParticleType::Flow { .. })) {
+            if self.tick % 4 == 0
+                && (p.p_type == ParticleType::Rain || matches!(p.p_type, ParticleType::Flow { .. }))
+            {
                 p.symbol = Self::rand_hex_char(&mut self.rng);
             }
 
@@ -207,7 +226,11 @@ impl HydrologyAnimation {
                         } else if right_blocked && !left_blocked {
                             -1
                         } else {
-                            if self.rng.next_range(0, 2) == 0 { -1 } else { 1 }
+                            if self.rng.next_range(0, 2) == 0 {
+                                -1
+                            } else {
+                                1
+                            }
                         };
 
                         p.p_type = ParticleType::Flow { slide_dir };
@@ -233,9 +256,12 @@ impl HydrologyAnimation {
                     let nx = next_x as i32;
 
                     if Self::is_logo_pixel(nx, ny, start_x, start_y) {
-                        let side_blocked = Self::is_logo_pixel(nx + slide_dir as i32, ny, start_x, start_y);
+                        let side_blocked =
+                            Self::is_logo_pixel(nx + slide_dir as i32, ny, start_x, start_y);
                         if side_blocked {
-                            p.p_type = ParticleType::Flow { slide_dir: -slide_dir };
+                            p.p_type = ParticleType::Flow {
+                                slide_dir: -slide_dir,
+                            };
                         } else {
                             p.x = next_x;
                             p.y = next_y;
@@ -265,8 +291,16 @@ pub struct HydrologyWidget<'a> {
 impl<'a> Widget for HydrologyWidget<'a> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         if self.render_particles {
-            let start_x = area.x + (area.width.saturating_sub(crate::logo_data::LOGO_WIDTH as u16) / 2);
-            let start_y = area.y + (area.height.saturating_sub(crate::logo_data::LOGO_HEIGHT as u16) / 2);
+            let start_x = area.x
+                + (area
+                    .width
+                    .saturating_sub(crate::logo_data::LOGO_WIDTH as u16)
+                    / 2);
+            let start_y = area.y
+                + (area
+                    .height
+                    .saturating_sub(crate::logo_data::LOGO_HEIGHT as u16)
+                    / 2);
 
             for p in &self.animation.particles {
                 let x = area.x + p.x as u16;
@@ -292,7 +326,8 @@ impl<'a> Widget for HydrologyWidget<'a> {
                 if is_inside_logo {
                     let logo_col = p.x as i32 - start_x as i32;
                     let logo_row = p.y as i32 - start_y as i32;
-                    let cell_data = crate::logo_data::LOGO_CELLS[logo_row as usize][logo_col as usize];
+                    let cell_data =
+                        crate::logo_data::LOGO_CELLS[logo_row as usize][logo_col as usize];
                     if let Some((bg_r, bg_g, bg_b)) = cell_data.bg {
                         style = style.bg(Color::Rgb(bg_r, bg_g, bg_b));
                     }
@@ -369,9 +404,7 @@ pub struct WelcomeComponent {
 
 impl WelcomeComponent {
     pub fn new() -> Self {
-        Self {
-            animation: None,
-        }
+        Self { animation: None }
     }
 
     pub fn tick_animation(&mut self) {
@@ -387,12 +420,20 @@ impl WelcomeComponent {
         if self.animation.is_none() {
             self.animation = Some(HydrologyAnimation::new(area.width, area.height));
         }
-        
+
         let anim = self.animation.as_mut().unwrap();
         anim.resize(area.width, area.height);
 
-        let start_x = area.x + (area.width.saturating_sub(crate::logo_data::LOGO_WIDTH as u16) / 2);
-        let start_y = area.y + (area.height.saturating_sub(crate::logo_data::LOGO_HEIGHT as u16) / 2);
+        let start_x = area.x
+            + (area
+                .width
+                .saturating_sub(crate::logo_data::LOGO_WIDTH as u16)
+                / 2);
+        let start_y = area.y
+            + (area
+                .height
+                .saturating_sub(crate::logo_data::LOGO_HEIGHT as u16)
+                / 2);
 
         for row in 0..crate::logo_data::LOGO_HEIGHT {
             for col in 0..crate::logo_data::LOGO_WIDTH {
@@ -403,7 +444,7 @@ impl WelcomeComponent {
                 if out_x < area.right() && out_y < area.bottom() {
                     if cell_data.fg.is_some() || cell_data.bg.is_some() {
                         let mut style = Style::default();
-                        
+
                         let mut has_wet_glow = false;
                         for p in &anim.particles {
                             if (p.x as i16) == out_x as i16 && (p.y as i16) == out_y as i16 {
@@ -443,26 +484,31 @@ impl WelcomeComponent {
             animation: anim,
             theme,
             render_particles: true,
-        }.render(area, buf);
+        }
+        .render(area, buf);
 
         HydrologyWidget {
             animation: anim,
             theme,
             render_particles: false,
-        }.render(area, buf);
+        }
+        .render(area, buf);
 
         let guide_y = area.bottom().saturating_sub(1);
         let quit_key = bindings.get_shortcut_string(AppAction::Quit);
         let quit_desc = AppAction::Quit.description();
         let guide_text = format!(" [{}] {} ", quit_key, quit_desc);
-        
+
         if guide_y < area.bottom() {
             let x_pos = area.x + (area.width.saturating_sub(guide_text.len() as u16) / 2);
             frame.buffer_mut().set_string(
                 x_pos,
                 guide_y,
                 &guide_text,
-                Style::default().fg(Color::Rgb(255, 255, 255)).bg(Color::Rgb(20, 35, 65)).bold(),
+                Style::default()
+                    .fg(Color::Rgb(255, 255, 255))
+                    .bg(Color::Rgb(20, 35, 65))
+                    .bold(),
             );
         }
     }

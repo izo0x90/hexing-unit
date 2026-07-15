@@ -254,7 +254,10 @@ struct LayoutSections {
 }
 
 impl UIApp {
-    pub fn new(file_view: Option<BufferedFileView>, file_path: Option<std::path::PathBuf>) -> UIApp {
+    pub fn new(
+        file_view: Option<BufferedFileView>,
+        file_path: Option<std::path::PathBuf>,
+    ) -> UIApp {
         let active_view = if file_view.is_some() {
             ViewMode::Hex
         } else {
@@ -288,7 +291,7 @@ impl UIApp {
         let mut last_event: Option<Event> = None;
         while !self.exit {
             terminal.draw(|frame| self.render_view(frame, last_event))?;
-            
+
             if self.active_view == ViewMode::Welcome {
                 if crossterm::event::poll(std::time::Duration::from_millis(30))? {
                     last_event = self.handle_events()?;
@@ -305,7 +308,8 @@ impl UIApp {
 
     fn render_view(&mut self, frame: &mut Frame, _event_option: Option<Event>) {
         if self.active_view == ViewMode::Welcome {
-            self.welcome_component.render(frame, &self.theme, &self.bindings);
+            self.welcome_component
+                .render(frame, &self.theme, &self.bindings);
             return;
         }
 
@@ -326,7 +330,8 @@ impl UIApp {
 
                 self.file_view.as_mut().unwrap().resize(cols, rows);
 
-                let (str_slices, hex_slices) = self.file_view.as_mut().unwrap().split_to_lines(cols);
+                let (str_slices, hex_slices) =
+                    self.file_view.as_mut().unwrap().split_to_lines(cols);
                 self.cached_hex_lines = hex_slices.iter().map(|s| s.to_string()).collect();
                 self.cached_str_lines = str_slices.iter().map(|s| s.to_string()).collect();
 
@@ -375,19 +380,34 @@ impl UIApp {
                 let consumed = match active_view_copy {
                     ViewMode::Welcome => self
                         .welcome_component
-                        .handle_key_event(key_event, self.file_view.as_mut(), &self.bindings, &mut ctx)
+                        .handle_key_event(
+                            key_event,
+                            self.file_view.as_mut(),
+                            &self.bindings,
+                            &mut ctx,
+                        )
                         .map_err(|e| {
                             std::io::Error::new(std::io::ErrorKind::Other, e.to_string())
                         })?,
                     ViewMode::Hex => self
                         .hex_component
-                        .handle_key_event(key_event, self.file_view.as_mut(), &self.bindings, &mut ctx)
+                        .handle_key_event(
+                            key_event,
+                            self.file_view.as_mut(),
+                            &self.bindings,
+                            &mut ctx,
+                        )
                         .map_err(|e| {
                             std::io::Error::new(std::io::ErrorKind::Other, e.to_string())
                         })?,
                     ViewMode::PlainText => self
                         .plain_text_component
-                        .handle_key_event(key_event, self.file_view.as_mut(), &self.bindings, &mut ctx)
+                        .handle_key_event(
+                            key_event,
+                            self.file_view.as_mut(),
+                            &self.bindings,
+                            &mut ctx,
+                        )
                         .map_err(|e| {
                             std::io::Error::new(std::io::ErrorKind::Other, e.to_string())
                         })?,
@@ -396,7 +416,10 @@ impl UIApp {
                 if consumed {
                     Ok(None)
                 } else {
-                    let action = self.bindings.mappings.get(&(key_event.code, key_event.modifiers));
+                    let action = self
+                        .bindings
+                        .mappings
+                        .get(&(key_event.code, key_event.modifiers));
                     if action == Some(&AppAction::Quit) {
                         self.exit = true;
                         Ok(None)
@@ -626,7 +649,12 @@ impl<'a> Widget for &MainView<'a> {
             }
             let y = addr_inner.y + r as u16;
             let cols = self.layout.bytes_per_line;
-            let row_start_offset = self.app.file_view.as_ref().unwrap().row_start_offset(r, cols);
+            let row_start_offset = self
+                .app
+                .file_view
+                .as_ref()
+                .unwrap()
+                .row_start_offset(r, cols);
 
             // 1. Draw Address (Dynamic, no magic offsets!)
             let addr_str = &self.app.cached_address_rows[r];
@@ -776,5 +804,3 @@ impl<'a> Widget for &MainView<'a> {
 impl Widget for &UIApp {
     fn render(self, _area: Rect, _buf: &mut Buffer) {}
 }
-
-

@@ -406,7 +406,9 @@ impl BufferedFileView {
             || (new_end_of_view > file_buff_size_i64 && !self.buff_file.is_at_bottom()?))
             && !self.buff_file.is_fully_loaded()?
         {
-            let read_meta = self.buff_file.load_offset_from_current(self.start as i64 + by_bytes)?;
+            let read_meta = self
+                .buff_file
+                .load_offset_from_current(self.start as i64 + by_bytes)?;
             self.start = read_meta.buff_offset;
         } else {
             if by_bytes >= 0 {
@@ -435,15 +437,30 @@ impl BufferedFileView {
         self.str_esc_buffer.clear();
         self.str_continuation_mask.clear();
 
-        let decoded = String::from_utf8_lossy(&self.buff_file.buffer[self.start..self.data_end()]);
-        let raw_len = self.data_end() - self.start;
+        let bytes = &self.buff_file.buffer[self.start..self.data_end()];
+        let raw_len = bytes.len();
 
         let mut offsets = vec![0; raw_len + 1];
         let mut esc_byte_offset = 0;
         let mut str_byte_idx = 0;
 
-        for ch in decoded.chars() {
-            let ch_len = ch.len_utf8();
+        while str_byte_idx < raw_len {
+            let remaining = &bytes[str_byte_idx..];
+            let mut ch = '\u{FFFD}';
+            let mut ch_len = 1;
+
+            // Check if there is a valid UTF-8 character of length 1 to 4 starting at the current byte
+            for len in (1..=std::cmp::min(4, remaining.len())).rev() {
+                if let Ok(s) = std::str::from_utf8(&remaining[..len]) {
+                    if let Some(c) = s.chars().next() {
+                        if c.len_utf8() == len {
+                            ch = c;
+                            ch_len = len;
+                            break;
+                        }
+                    }
+                }
+            }
 
             // 1. Process first byte of the character
             if str_byte_idx < raw_len {
@@ -478,18 +495,6 @@ impl BufferedFileView {
                     str_byte_idx += 1;
                 }
             }
-        }
-
-        // Handle edge-case padding if string length is slightly under self.size
-        while str_byte_idx < raw_len {
-            offsets[str_byte_idx] = esc_byte_offset;
-            self.str_continuation_mask.push(false);
-
-            self.str_buffer.push_str(special_chars::OTHER);
-            self.str_esc_buffer.push_str(special_chars::OTHER);
-
-            esc_byte_offset += special_chars::OTHER.len();
-            str_byte_idx += 1;
         }
 
         offsets[raw_len] = esc_byte_offset;
@@ -828,10 +833,10 @@ mod tests {
 
         assert_eq!(view.str_buffer.chars().count(), 6);
         assert_eq!(view.str_esc_buffer.chars().count(), 6);
-        assert_eq!(view.str_buffer, "·››·››");
+        assert_eq!(view.str_buffer, "······");
 
-        assert_eq!(lines_owned[0], "·››·");
-        assert_eq!(lines_owned[1], "››");
+        assert_eq!(lines_owned[0], "····");
+        assert_eq!(lines_owned[1], "··");
 
         let _ = std::fs::remove_file(path);
     }
@@ -893,10 +898,10 @@ mod tests {
 
         // 3. Perform a large jump (like a G keypress) forcing boundary reload
         view.slide_view(23).unwrap();
-        
+
         // Assert that the view is perfectly aligned with file bytes 25..29 ("z012")!
         assert_eq!(view.active_bytes(), b"z012");
-        
+
         let _ = std::fs::remove_file(path);
     }
 
@@ -911,7 +916,7 @@ mod tests {
 
         // Scroll past the bottom of the loaded data block
         view.slide_view(20).unwrap();
-        
+
         // Assert that the view start is safely clamped and does not exceed buffer size
         assert!(view.start < view.buff_file.size);
         assert_eq!(view.active_bytes(), b"ghij");
