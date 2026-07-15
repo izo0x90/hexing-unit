@@ -1,6 +1,6 @@
 use std::io::Result;
 
-use crossterm::event::{self, Event, KeyEvent, KeyEventKind};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{
     DefaultTerminal, Frame,
     buffer::Buffer,
@@ -42,12 +42,13 @@ pub mod layout_consts {
 
 use crate::buffered_file::{classify_byte, special_chars};
 
-use crate::config::{AppAction, KeyBindings, Theme, ViewMode};
+use crate::config::{AppAction, KeyBindings, PickerConfig, Theme, ViewMode, InputMode, SequenceResult};
 
 pub struct AppContext<'a> {
     pub exit: &'a mut bool,
     pub is_dirty: &'a mut bool,
     pub active_view: &'a mut ViewMode,
+    pub input_mode: &'a mut InputMode,
     pub cols: usize,
     pub rows: usize,
 }
@@ -58,6 +59,13 @@ pub trait Component {
         key_event: KeyEvent,
         file_view: Option<&mut BufferedFileView>,
         bindings: &KeyBindings,
+        ctx: &mut AppContext,
+    ) -> crate::Result<bool>;
+
+    fn handle_action(
+        &mut self,
+        action: &AppAction,
+        file_view: Option<&mut BufferedFileView>,
         ctx: &mut AppContext,
     ) -> crate::Result<bool>;
 }
@@ -103,88 +111,112 @@ impl Component for HexViewComponent {
         bindings: &KeyBindings,
         ctx: &mut AppContext,
     ) -> crate::Result<bool> {
+        let seq = vec![(key_event.code, key_event.modifiers)];
+        if let SequenceResult::Complete(action) = bindings.resolve_sequence(*ctx.input_mode, &seq) {
+            self.handle_action(&action, file_view, ctx)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn handle_action(
+        &mut self,
+        action: &AppAction,
+        file_view: Option<&mut BufferedFileView>,
+        ctx: &mut AppContext,
+    ) -> crate::Result<bool> {
         let file_view = match file_view {
             Some(fv) => fv,
             None => return Ok(false),
         };
-        let code = key_event.code;
-        let mods = key_event.modifiers;
         let file_size_val = file_view.file_size().unwrap_or(0);
 
-        if let Some(action) = bindings.mappings.get(&(code, mods)) {
-            match action {
-                AppAction::Quit => {
-                    return Ok(false); // Bubbles up to top level
-                }
-                AppAction::MoveCursorLeft => {
-                    if self.cursor_offset > 0 {
-                        self.cursor_offset -= 1;
-                        self.ensure_cursor_visible(file_view, ctx.cols)?;
-                        *ctx.is_dirty = true;
-                    }
-                }
-                AppAction::MoveCursorRight => {
-                    if self.cursor_offset < file_size_val.saturating_sub(1) {
-                        self.cursor_offset += 1;
-                        self.ensure_cursor_visible(file_view, ctx.cols)?;
-                        *ctx.is_dirty = true;
-                    }
-                }
-                AppAction::MoveCursorUp => {
-                    if self.cursor_offset >= ctx.cols as u64 {
-                        self.cursor_offset -= ctx.cols as u64;
-                        self.ensure_cursor_visible(file_view, ctx.cols)?;
-                        *ctx.is_dirty = true;
-                    }
-                }
-                AppAction::MoveCursorDown => {
-                    if self.cursor_offset + (ctx.cols as u64) < file_size_val {
-                        self.cursor_offset += ctx.cols as u64;
-                        self.ensure_cursor_visible(file_view, ctx.cols)?;
-                        *ctx.is_dirty = true;
-                    }
-                }
-                AppAction::ScrollDownPage => {
-                    let page_size_bytes = (ctx.rows * ctx.cols) as i64;
-                    file_view.slide_view(page_size_bytes)?;
-                    self.cursor_offset = self
-                        .cursor_offset
-                        .saturating_add(page_size_bytes as u64)
-                        .min(file_size_val.saturating_sub(1));
-                    *ctx.is_dirty = true;
-                }
-                AppAction::ScrollUpPage => {
-                    let page_size_bytes = (ctx.rows * ctx.cols) as i64;
-                    file_view.slide_view(-page_size_bytes)?;
-                    self.cursor_offset = self.cursor_offset.saturating_sub(page_size_bytes as u64);
-                    *ctx.is_dirty = true;
-                }
-                AppAction::ScrollToTop => {
-                    let current_offset = file_view.buffer_offset() + file_view.start as u64;
-                    file_view.slide_view(-(current_offset as i64))?;
-                    self.cursor_offset = 0;
-                    *ctx.is_dirty = true;
-                }
-                AppAction::ScrollToBottom => {
-                    let page_size = (ctx.rows * ctx.cols) as u64;
-                    let target_view_start = file_size_val.saturating_sub(page_size);
-                    let current_offset = file_view.buffer_offset() + file_view.start as u64;
-                    file_view.slide_view(target_view_start as i64 - current_offset as i64)?;
-                    self.cursor_offset = file_size_val.saturating_sub(1);
-                    *ctx.is_dirty = true;
-                }
-                AppAction::ToggleViewMode => {
-                    *ctx.active_view = match *ctx.active_view {
-                        ViewMode::Hex => ViewMode::PlainText,
-                        ViewMode::PlainText => ViewMode::Hex,
-                        ViewMode::Welcome => ViewMode::Welcome,
-                    };
-                    *ctx.is_dirty = true;
-                }
+        match action {
+            AppAction::Quit => {
+                *ctx.exit = true;
+                Ok(true)
             }
-            Ok(true)
-        } else {
-            Ok(false)
+            AppAction::MoveCursorLeft => {
+                if self.cursor_offset > 0 {
+                    self.cursor_offset -= 1;
+                    self.ensure_cursor_visible(file_view, ctx.cols)?;
+                    *ctx.is_dirty = true;
+                }
+                Ok(true)
+            }
+            AppAction::MoveCursorRight => {
+                if self.cursor_offset < file_size_val.saturating_sub(1) {
+                    self.cursor_offset += 1;
+                    self.ensure_cursor_visible(file_view, ctx.cols)?;
+                    *ctx.is_dirty = true;
+                }
+                Ok(true)
+            }
+            AppAction::MoveCursorUp => {
+                if self.cursor_offset >= ctx.cols as u64 {
+                    self.cursor_offset -= ctx.cols as u64;
+                    self.ensure_cursor_visible(file_view, ctx.cols)?;
+                    *ctx.is_dirty = true;
+                }
+                Ok(true)
+            }
+            AppAction::MoveCursorDown => {
+                if self.cursor_offset + (ctx.cols as u64) < file_size_val {
+                    self.cursor_offset += ctx.cols as u64;
+                    self.ensure_cursor_visible(file_view, ctx.cols)?;
+                    *ctx.is_dirty = true;
+                }
+                Ok(true)
+            }
+            AppAction::ScrollDownPage => {
+                let page_size_bytes = (ctx.rows * ctx.cols) as i64;
+                file_view.slide_view(page_size_bytes)?;
+                self.cursor_offset = self
+                    .cursor_offset
+                    .saturating_add(page_size_bytes as u64)
+                    .min(file_size_val.saturating_sub(1));
+                *ctx.is_dirty = true;
+                Ok(true)
+            }
+            AppAction::ScrollUpPage => {
+                let page_size_bytes = (ctx.rows * ctx.cols) as i64;
+                file_view.slide_view(-page_size_bytes)?;
+                self.cursor_offset = self.cursor_offset.saturating_sub(page_size_bytes as u64);
+                *ctx.is_dirty = true;
+                Ok(true)
+            }
+            AppAction::ScrollToTop => {
+                let current_offset = file_view.buffer_offset() + file_view.start as u64;
+                file_view.slide_view(-(current_offset as i64))?;
+                self.cursor_offset = 0;
+                *ctx.is_dirty = true;
+                Ok(true)
+            }
+            AppAction::ScrollToBottom => {
+                let page_size = (ctx.rows * ctx.cols) as u64;
+                let target_view_start = file_size_val.saturating_sub(page_size);
+                let current_offset = file_view.buffer_offset() + file_view.start as u64;
+                file_view.slide_view(target_view_start as i64 - current_offset as i64)?;
+                self.cursor_offset = file_size_val.saturating_sub(1);
+                *ctx.is_dirty = true;
+                Ok(true)
+            }
+            AppAction::ToggleViewMode => {
+                *ctx.active_view = match *ctx.active_view {
+                    ViewMode::Hex => ViewMode::PlainText,
+                    ViewMode::PlainText => ViewMode::Hex,
+                    ViewMode::Welcome => ViewMode::Welcome,
+                    ViewMode::FuzzyFinder => ViewMode::FuzzyFinder,
+                };
+                *ctx.is_dirty = true;
+                Ok(true)
+            }
+            AppAction::ToggleFuzzyFinder => {
+                *ctx.active_view = ViewMode::FuzzyFinder;
+                *ctx.is_dirty = true;
+                Ok(true)
+            }
+            _ => Ok(false),
         }
     }
 }
@@ -196,22 +228,40 @@ impl Component for PlainTextViewComponent {
     fn handle_key_event(
         &mut self,
         key_event: KeyEvent,
-        _file_view: Option<&mut BufferedFileView>,
+        file_view: Option<&mut BufferedFileView>,
         bindings: &KeyBindings,
-        _ctx: &mut AppContext,
+        ctx: &mut AppContext,
     ) -> crate::Result<bool> {
-        let code = key_event.code;
-        let mods = key_event.modifiers;
-
-        if let Some(action) = bindings.mappings.get(&(code, mods)) {
-            match action {
-                AppAction::Quit => {
-                    return Ok(false); // Bubbles up
-                }
-                _ => Ok(false),
-            }
+        let seq = vec![(key_event.code, key_event.modifiers)];
+        if let SequenceResult::Complete(action) = bindings.resolve_sequence(*ctx.input_mode, &seq) {
+            self.handle_action(&action, file_view, ctx)
         } else {
             Ok(false)
+        }
+    }
+
+    fn handle_action(
+        &mut self,
+        action: &AppAction,
+        _file_view: Option<&mut BufferedFileView>,
+        ctx: &mut AppContext,
+    ) -> crate::Result<bool> {
+        match action {
+            AppAction::Quit => {
+                *ctx.exit = true;
+                Ok(true)
+            }
+            AppAction::ToggleViewMode => {
+                *ctx.active_view = match *ctx.active_view {
+                    ViewMode::Hex => ViewMode::PlainText,
+                    ViewMode::PlainText => ViewMode::Hex,
+                    ViewMode::Welcome => ViewMode::Welcome,
+                    ViewMode::FuzzyFinder => ViewMode::FuzzyFinder,
+                };
+                *ctx.is_dirty = true;
+                Ok(true)
+            }
+            _ => Ok(false),
         }
     }
 }
@@ -227,6 +277,16 @@ pub struct UIApp {
     pub welcome_component: WelcomeComponent,
     pub hex_component: HexViewComponent,
     pub plain_text_component: PlainTextViewComponent,
+    pub picker_config: PickerConfig,
+
+    pub background_view: ViewMode,
+    pub retained_capacity: usize,
+    pub fuzzy_finder_component: crate::fuzzy_finder::FuzzyFinderComponent,
+
+    pub input_mode: InputMode,
+    pub sequence_accumulator: Vec<(KeyCode, KeyModifiers)>,
+    pub ambiguous_fallback: Option<AppAction>,
+    pub last_key_time: Option<std::time::Instant>,
 
     // Caching/State Retention
     is_dirty: bool,                        // True if scroll or resize occurred
@@ -257,12 +317,18 @@ impl UIApp {
     pub fn new(
         file_view: Option<BufferedFileView>,
         file_path: Option<std::path::PathBuf>,
+        picker_config: PickerConfig,
+        retained_capacity: usize,
     ) -> UIApp {
         let active_view = if file_view.is_some() {
             ViewMode::Hex
         } else {
             ViewMode::Welcome
         };
+        let fuzzy_finder_component = crate::fuzzy_finder::FuzzyFinderComponent::new(
+            std::env::current_dir().unwrap_or_default(),
+            &picker_config,
+        );
         Self {
             exit: false,
             file_view,
@@ -273,6 +339,14 @@ impl UIApp {
             welcome_component: WelcomeComponent::new(),
             hex_component: HexViewComponent::default(),
             plain_text_component: PlainTextViewComponent,
+            picker_config,
+            background_view: active_view,
+            retained_capacity,
+            fuzzy_finder_component,
+            input_mode: InputMode::Normal,
+            sequence_accumulator: Vec::new(),
+            ambiguous_fallback: None,
+            last_key_time: None,
             is_dirty: true,
             last_area: None,
             cached_layout: None,
@@ -287,146 +361,301 @@ impl UIApp {
         Ok(self)
     }
 
+    pub fn open_file(&mut self, path: std::path::PathBuf) -> crate::Result<()> {
+        let file = std::fs::OpenOptions::new().read(true).open(&path)?;
+        let metadata = file.metadata()?;
+        let final_capacity = std::cmp::min(metadata.len() as usize, self.retained_capacity);
+        let buff_file = crate::buffered_file::BufferedFile::new(file, final_capacity);
+        let cols = self
+            .cached_layout
+            .as_ref()
+            .map(|l| l.bytes_per_line)
+            .unwrap_or(16);
+        let buff_view = BufferedFileView::new(buff_file, cols)?;
+        self.file_view = Some(buff_view);
+        self.file_path = Some(path);
+        self.active_view = ViewMode::Hex;
+        self.hex_component.cursor_offset = 0;
+        self.cached_hex_lines.clear();
+        self.cached_str_lines.clear();
+        self.cached_address_rows.clear();
+        self.is_dirty = true;
+        Ok(())
+    }
+
     pub fn run(&mut self, mut terminal: DefaultTerminal) -> Result<()> {
         let mut last_event: Option<Event> = None;
-        while !self.exit {
-            terminal.draw(|frame| self.render_view(frame, last_event))?;
+        let mut last_tick = std::time::Instant::now();
+        let tick_rate = std::time::Duration::from_millis(30);
 
-            if self.active_view == ViewMode::Welcome {
-                if crossterm::event::poll(std::time::Duration::from_millis(30))? {
-                    last_event = self.handle_events()?;
-                } else {
+        while !self.exit {
+            terminal.draw(|frame| self.render_view(frame, last_event.clone()))?;
+
+            // Periodic key timeout check
+            self.check_key_timeout().map_err(|e| {
+                std::io::Error::new(std::io::ErrorKind::Other, e.to_string())
+            })?;
+
+            // Process events if any
+            last_event = self.handle_events()?;
+
+            // If 30ms has elapsed, run tick animation for welcome screen
+            if last_tick.elapsed() >= tick_rate {
+                if self.active_view == ViewMode::Welcome {
                     self.welcome_component.tick_animation();
-                    last_event = None;
                 }
-            } else {
-                last_event = self.handle_events()?;
+                last_tick = std::time::Instant::now();
             }
+
+            // Small sleep to avoid eating 100% CPU when idle
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
         Ok(())
     }
 
     fn render_view(&mut self, frame: &mut Frame, _event_option: Option<Event>) {
-        if self.active_view == ViewMode::Welcome {
+        let view_to_render = if self.active_view == ViewMode::FuzzyFinder {
+            self.background_view
+        } else {
+            self.active_view
+        };
+
+        if view_to_render == ViewMode::Welcome {
             self.welcome_component
                 .render(frame, &self.theme, &self.bindings);
-            return;
-        }
+        } else if (view_to_render == ViewMode::Hex || view_to_render == ViewMode::PlainText)
+            && self.file_view.is_some()
+        {
+            let current_area = frame.area();
 
-        let current_area = frame.area();
-
-        // 1. Detect layout resizing
-        if Some(current_area) != self.last_area {
-            self.is_dirty = true;
-            self.last_area = Some(current_area);
-            self.cached_layout = Some(MainView::calculate_layouts(current_area));
-        }
-
-        // 2. Refresh viewport size inside the view manager only if dirty
-        if self.is_dirty {
-            if let Some(ref layout) = self.cached_layout {
-                let cols = layout.bytes_per_line;
-                let rows = layout.visible_rows;
-
-                self.file_view.as_mut().unwrap().resize(cols, rows);
-
-                let (str_slices, hex_slices) =
-                    self.file_view.as_mut().unwrap().split_to_lines(cols);
-                self.cached_hex_lines = hex_slices.iter().map(|s| s.to_string()).collect();
-                self.cached_str_lines = str_slices.iter().map(|s| s.to_string()).collect();
-
-                self.cached_address_rows = (0..rows)
-                    .map(|r| {
-                        let start = self.file_view.as_ref().unwrap().row_start_offset(r, cols);
-                        let end = start + (cols as u64).saturating_sub(1);
-                        format!("{:016x}-{:016x}", start, end)
-                    })
-                    .collect();
+            // 1. Detect layout resizing
+            if Some(current_area) != self.last_area {
+                self.is_dirty = true;
+                self.last_area = Some(current_area);
+                self.cached_layout = Some(MainView::calculate_layouts(current_area));
             }
-            self.is_dirty = false;
+
+            // 2. Refresh viewport size inside the view manager only if dirty
+            if self.is_dirty {
+                if let Some(ref layout) = self.cached_layout {
+                    let cols = layout.bytes_per_line;
+                    let rows = layout.visible_rows;
+
+                    self.file_view.as_mut().unwrap().resize(cols, rows);
+
+                    let (str_slices, hex_slices) =
+                        self.file_view.as_mut().unwrap().split_to_lines(cols);
+                    self.cached_hex_lines = hex_slices.iter().map(|s| s.to_string()).collect();
+                    self.cached_str_lines = str_slices.iter().map(|s| s.to_string()).collect();
+
+                    self.cached_address_rows = (0..rows)
+                        .map(|r| {
+                            let start = self.file_view.as_ref().unwrap().row_start_offset(r, cols);
+                            let end = start + (cols as u64).saturating_sub(1);
+                            format!("{:016x}-{:016x}", start, end)
+                        })
+                        .collect();
+                }
+                self.is_dirty = false;
+            }
+
+            // 3. Render using pre-computed layout
+            if let Some(ref layout) = self.cached_layout {
+                let view_widget = MainView { app: self, layout };
+                frame.render_widget(&view_widget, current_area);
+            }
         }
 
-        // 3. Render using pre-computed layout
-        if let Some(ref layout) = self.cached_layout {
-            let view_widget = MainView { app: self, layout };
-            frame.render_widget(&view_widget, current_area);
+        if self.active_view == ViewMode::FuzzyFinder {
+            self.fuzzy_finder_component
+                .render(frame, &self.theme, &self.picker_config);
         }
     }
 
+    pub fn dispatch_action(&mut self, action: AppAction) -> crate::Result<()> {
+        if action == AppAction::Quit {
+            self.exit = true;
+            return Ok(());
+        }
+
+        if action == AppAction::ToggleFuzzyFinder {
+            let cols = self
+                .cached_layout
+                .as_ref()
+                .map(|l| l.bytes_per_line)
+                .unwrap_or(16);
+            if self.active_view != ViewMode::FuzzyFinder {
+                self.background_view = self.active_view;
+                self.active_view = ViewMode::FuzzyFinder;
+                self.fuzzy_finder_component.active = true;
+                self.fuzzy_finder_component.query = String::new();
+                self.fuzzy_finder_component.cursor = 0;
+                self.input_mode = InputMode::Insert; // Set input mode to Insert when fuzzy finder is active!
+                if let Some(ref picker) = self.fuzzy_finder_component.file_picker {
+                    let _ = picker
+                        .trigger_full_rescan_async(&fff_search::SharedFrecency::default());
+                }
+                self.fuzzy_finder_component.update_search();
+                self.fuzzy_finder_component.update_preview(cols);
+            } else {
+                self.active_view = self.background_view;
+                self.fuzzy_finder_component.active = false;
+                self.input_mode = InputMode::Normal; // Reset input mode to Normal when fuzzy finder is closed!
+            }
+            self.is_dirty = true;
+            return Ok(());
+        }
+
+        let cols = self
+            .cached_layout
+            .as_ref()
+            .map(|l| l.bytes_per_line)
+            .unwrap_or(16);
+        let rows = self
+            .cached_layout
+            .as_ref()
+            .map(|l| l.visible_rows)
+            .unwrap_or(10);
+
+        let mut exit_flag = self.exit;
+        let mut dirty_flag = self.is_dirty;
+        let mut active_view_flag = self.active_view;
+        let mut input_mode_flag = self.input_mode;
+
+        {
+            let mut ctx = AppContext {
+                exit: &mut exit_flag,
+                is_dirty: &mut dirty_flag,
+                active_view: &mut active_view_flag,
+                input_mode: &mut input_mode_flag,
+                cols,
+                rows,
+            };
+
+            match *ctx.active_view {
+                ViewMode::Welcome => {
+                    self.welcome_component.handle_action(&action, self.file_view.as_mut(), &mut ctx)?;
+                }
+                ViewMode::Hex => {
+                    self.hex_component.handle_action(&action, self.file_view.as_mut(), &mut ctx)?;
+                }
+                ViewMode::PlainText => {
+                    self.plain_text_component.handle_action(&action, self.file_view.as_mut(), &mut ctx)?;
+                }
+                ViewMode::FuzzyFinder => {
+                    self.fuzzy_finder_component.handle_action(&action, self.file_view.as_mut(), &mut ctx)?;
+                }
+            }
+        }
+
+        self.exit = exit_flag;
+        self.is_dirty = dirty_flag;
+        self.active_view = active_view_flag;
+        self.input_mode = input_mode_flag;
+
+        // Special post-action check: if fuzzy finder confirmed selection
+        if active_view_flag != ViewMode::FuzzyFinder && self.fuzzy_finder_component.selected_file.is_some() {
+            if let Some(path) = self.fuzzy_finder_component.selected_file.take() {
+                self.open_file(path)?;
+                self.input_mode = InputMode::Normal;
+            }
+        } else if self.active_view != ViewMode::FuzzyFinder {
+            // If active view changed away from FuzzyFinder by any other action
+            self.input_mode = InputMode::Normal;
+        }
+
+        Ok(())
+    }
+
+    pub fn check_key_timeout(&mut self) -> crate::Result<()> {
+        if let Some(last_time) = self.last_key_time {
+            if last_time.elapsed() >= std::time::Duration::from_millis(500) {
+                if let Some(action) = self.ambiguous_fallback.take() {
+                    self.dispatch_action(action)?;
+                }
+                self.sequence_accumulator.clear();
+                self.last_key_time = None;
+            }
+        }
+        Ok(())
+    }
+
     fn handle_events(&mut self) -> Result<Option<Event>> {
-        match event::read()? {
+        if !crossterm::event::poll(std::time::Duration::from_millis(5))? {
+            return Ok(None);
+        }
+        let event = event::read()?;
+        match event {
             Event::Key(key_event) if key_event.kind == KeyEventKind::Press => {
-                // TODO: (Hristo) Implement a multi-key state accumulator to support complex multi-key Vim combinations (e.g., 'gg', 'dw', '3j').
-                let cols = self
-                    .cached_layout
-                    .as_ref()
-                    .map(|l| l.bytes_per_line)
-                    .unwrap_or(16);
-                let rows = self
-                    .cached_layout
-                    .as_ref()
-                    .map(|l| l.visible_rows)
-                    .unwrap_or(10);
+                let code = key_event.code;
+                let mods = key_event.modifiers;
 
-                let active_view_copy = self.active_view;
-                let mut ctx = AppContext {
-                    exit: &mut self.exit,
-                    is_dirty: &mut self.is_dirty,
-                    active_view: &mut self.active_view,
-                    cols,
-                    rows,
-                };
+                // 1. Intercept Keyboard Events: Push key info into sequence_accumulator
+                self.sequence_accumulator.push((code, mods));
+                self.last_key_time = Some(std::time::Instant::now());
 
-                let consumed = match active_view_copy {
-                    ViewMode::Welcome => self
-                        .welcome_component
-                        .handle_key_event(
-                            key_event,
-                            self.file_view.as_mut(),
-                            &self.bindings,
-                            &mut ctx,
-                        )
-                        .map_err(|e| {
-                            std::io::Error::new(std::io::ErrorKind::Other, e.to_string())
-                        })?,
-                    ViewMode::Hex => self
-                        .hex_component
-                        .handle_key_event(
-                            key_event,
-                            self.file_view.as_mut(),
-                            &self.bindings,
-                            &mut ctx,
-                        )
-                        .map_err(|e| {
-                            std::io::Error::new(std::io::ErrorKind::Other, e.to_string())
-                        })?,
-                    ViewMode::PlainText => self
-                        .plain_text_component
-                        .handle_key_event(
-                            key_event,
-                            self.file_view.as_mut(),
-                            &self.bindings,
-                            &mut ctx,
-                        )
-                        .map_err(|e| {
-                            std::io::Error::new(std::io::ErrorKind::Other, e.to_string())
-                        })?,
-                };
+                // 2. Query Sequence Resolver
+                let res = self.bindings.resolve_sequence(self.input_mode, &self.sequence_accumulator);
 
-                if consumed {
-                    Ok(None)
-                } else {
-                    let action = self
-                        .bindings
-                        .mappings
-                        .get(&(key_event.code, key_event.modifiers));
-                    if action == Some(&AppAction::Quit) {
-                        self.exit = true;
-                        Ok(None)
-                    } else {
-                        Ok(Some(Event::Key(key_event)))
+                // 3. Evaluate SequenceResult
+                match res {
+                    SequenceResult::Complete(action) => {
+                        self.dispatch_action(action).map_err(|e| {
+                            std::io::Error::new(std::io::ErrorKind::Other, e.to_string())
+                        })?;
+                        self.sequence_accumulator.clear();
+                        self.ambiguous_fallback = None;
+                        self.last_key_time = None;
+                    }
+                    SequenceResult::Ambiguous(action) => {
+                        self.ambiguous_fallback = Some(action);
+                    }
+                    SequenceResult::Pending => {
+                        // Keep accumulating, wait for next key or timeout
+                    }
+                    SequenceResult::NoMatch => {
+                        // Symmetrical Accumulator Fallback Re-evaluation Rule:
+                        // If there is an ambiguous fallback action, dispatch it.
+                        if let Some(fallback_action) = self.ambiguous_fallback.take() {
+                            self.dispatch_action(fallback_action).map_err(|e| {
+                                std::io::Error::new(std::io::ErrorKind::Other, e.to_string())
+                            })?;
+                        }
+
+                        // Clear accumulator, but keep the final triggering key event!
+                        self.sequence_accumulator.clear();
+                        self.ambiguous_fallback = None;
+                        self.last_key_time = None;
+
+                        // Re-evaluate the final triggering key as a single-key sequence
+                        self.sequence_accumulator.push((code, mods));
+                        let re_res = self.bindings.resolve_sequence(self.input_mode, &self.sequence_accumulator);
+                        match re_res {
+                            SequenceResult::Complete(action) => {
+                                self.dispatch_action(action).map_err(|e| {
+                                    std::io::Error::new(std::io::ErrorKind::Other, e.to_string())
+                                })?;
+                                self.sequence_accumulator.clear();
+                            }
+                            SequenceResult::Ambiguous(action) => {
+                                self.ambiguous_fallback = Some(action);
+                                self.last_key_time = Some(std::time::Instant::now());
+                            }
+                            SequenceResult::Pending => {
+                                self.last_key_time = Some(std::time::Instant::now());
+                            }
+                            SequenceResult::NoMatch => {
+                                // Genuinely unmatched key, clear accumulator
+                                self.sequence_accumulator.clear();
+                            }
+                        }
                     }
                 }
+                Ok(None)
+            }
+            Event::Resize(cols, rows) => {
+                self.is_dirty = true;
+                Ok(Some(Event::Resize(cols, rows)))
             }
             event => Ok(Some(event)),
         }
@@ -803,4 +1032,150 @@ impl<'a> Widget for &MainView<'a> {
 
 impl Widget for &UIApp {
     fn render(self, _area: Rect, _buf: &mut Buffer) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::PickerConfig;
+    use std::io::Write;
+
+    #[test]
+    fn test_ui_app_init() {
+        let picker_config = PickerConfig::default();
+        let app = UIApp::new(None, None, picker_config, 1024);
+
+        assert_eq!(app.active_view, ViewMode::Welcome);
+        assert_eq!(app.background_view, ViewMode::Welcome);
+        assert_eq!(app.retained_capacity, 1024);
+        assert_eq!(app.file_view.is_none(), true);
+        assert_eq!(app.file_path.is_none(), true);
+        assert_eq!(app.hex_component.cursor_offset, 0);
+    }
+
+    #[test]
+    fn test_ui_app_open_file() {
+        let picker_config = PickerConfig::default();
+        let mut app = UIApp::new(None, None, picker_config, 1024);
+
+        let path = std::env::temp_dir().join("test_ui_app_open_file.txt");
+        {
+            let mut file = std::fs::File::create(&path).unwrap();
+            file.write_all(b"Hello Hexing Unit!").unwrap();
+        }
+
+        app.open_file(path.clone()).unwrap();
+
+        assert_eq!(app.active_view, ViewMode::Hex);
+        assert_eq!(app.file_path, Some(path.clone()));
+        assert_eq!(app.file_view.is_some(), true);
+        assert_eq!(app.hex_component.cursor_offset, 0);
+        assert_eq!(app.is_dirty, true);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_accumulator_no_match_fallback_reevaluation() {
+        let picker_config = PickerConfig::default();
+        let mut app = UIApp::new(None, None, picker_config, 1024);
+        
+        // 1. Force state to Hex mode so actions have physical effects
+        app.active_view = ViewMode::Hex;
+        
+        // Create dummy file view so cursor moves are valid
+        let path = std::env::temp_dir().join("test_ui_reevaluation.txt");
+        {
+            let mut file = std::fs::File::create(&path).unwrap();
+            file.write_all(b"Some text for moving around! This has a lot more bytes to test navigation down.").unwrap();
+        }
+        app.open_file(path.clone()).unwrap();
+        app.hex_component.cursor_offset = 16; // Start mid-row
+
+        // 2. Insert a sequence that makes 'j' ambiguous (e.g. 'jj' maps to ToggleViewMode)
+        let j_key = (KeyCode::Char('j'), KeyModifiers::NONE);
+        app.bindings.mappings.insert(
+            (InputMode::Normal, vec![j_key, j_key]),
+            AppAction::ToggleViewMode,
+        );
+
+        // 3. Feed 'j' key press. This should trigger Ambiguous match because 'jj' is a longer mapping.
+        app.sequence_accumulator.push((KeyCode::Char('j'), KeyModifiers::NONE));
+        app.last_key_time = Some(std::time::Instant::now());
+        
+        // Resolve sequence
+        let res = app.bindings.resolve_sequence(app.input_mode, &app.sequence_accumulator);
+        assert_eq!(res, crate::config::SequenceResult::Ambiguous(AppAction::MoveCursorDown));
+        app.ambiguous_fallback = Some(AppAction::MoveCursorDown);
+
+        // 4. Feed 'k' key press immediately. The sequence is now ['j', 'k'].
+        // Calling resolve_sequence on ['j', 'k'] should return NoMatch.
+        app.sequence_accumulator.push((KeyCode::Char('k'), KeyModifiers::NONE));
+        let res_jk = app.bindings.resolve_sequence(app.input_mode, &app.sequence_accumulator);
+        assert_eq!(res_jk, crate::config::SequenceResult::NoMatch);
+
+        // 5. Simulate handle_events logic for NoMatch:
+        // - Executes fallback (MoveCursorDown)
+        if let Some(fb) = app.ambiguous_fallback.take() {
+            app.dispatch_action(fb).unwrap();
+        }
+        assert_eq!(app.hex_component.cursor_offset, 16 + 16); // Moved Down (assuming 16 cols)
+
+        // - Clear accumulator
+        app.sequence_accumulator.clear();
+
+        // - Re-evaluate final key 'k'
+        app.sequence_accumulator.push((KeyCode::Char('k'), KeyModifiers::NONE));
+        let re_res = app.bindings.resolve_sequence(app.input_mode, &app.sequence_accumulator);
+        assert_eq!(re_res, crate::config::SequenceResult::Complete(AppAction::MoveCursorUp));
+        
+        if let crate::config::SequenceResult::Complete(action) = re_res {
+            app.dispatch_action(action).unwrap();
+            app.sequence_accumulator.clear();
+        }
+        assert_eq!(app.hex_component.cursor_offset, 16); // Moved back Up!
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_key_timeout_fallback_execution() {
+        let picker_config = PickerConfig::default();
+        let mut app = UIApp::new(None, None, picker_config, 1024);
+        app.active_view = ViewMode::Hex;
+        
+        let path = std::env::temp_dir().join("test_ui_timeout.txt");
+        {
+            let mut file = std::fs::File::create(&path).unwrap();
+            file.write_all(b"Some text for moving around! This has a lot more bytes to test navigation down.").unwrap();
+        }
+        app.open_file(path.clone()).unwrap();
+        app.hex_component.cursor_offset = 16;
+
+        // Make 'j' ambiguous by inserting 'jj'
+        let j_key = (KeyCode::Char('j'), KeyModifiers::NONE);
+        app.bindings.mappings.insert(
+            (InputMode::Normal, vec![j_key, j_key]),
+            AppAction::ToggleViewMode,
+        );
+
+        // Simulate typing 'j'
+        app.sequence_accumulator.push((KeyCode::Char('j'), KeyModifiers::NONE));
+        app.ambiguous_fallback = Some(AppAction::MoveCursorDown);
+        
+        // Simulate 500ms timeout
+        app.last_key_time = Some(std::time::Instant::now() - std::time::Duration::from_millis(600));
+
+        // Poll check_key_timeout
+        app.check_key_timeout().unwrap();
+
+        // Fallback action must be executed
+        assert_eq!(app.hex_component.cursor_offset, 16 + 16);
+        // Accumulator cleared
+        assert!(app.sequence_accumulator.is_empty());
+        assert!(app.ambiguous_fallback.is_none());
+        assert!(app.last_key_time.is_none());
+
+        let _ = std::fs::remove_file(&path);
+    }
 }

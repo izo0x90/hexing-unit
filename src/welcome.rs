@@ -517,9 +517,23 @@ impl WelcomeComponent {
 impl Component for WelcomeComponent {
     fn handle_key_event(
         &mut self,
-        _key_event: KeyEvent,
+        key_event: KeyEvent,
+        file_view: Option<&mut BufferedFileView>,
+        bindings: &KeyBindings,
+        ctx: &mut AppContext,
+    ) -> crate::Result<bool> {
+        let seq = vec![(key_event.code, key_event.modifiers)];
+        if let crate::config::SequenceResult::Complete(action) = bindings.resolve_sequence(*ctx.input_mode, &seq) {
+            self.handle_action(&action, file_view, ctx)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn handle_action(
+        &mut self,
+        _action: &AppAction,
         _file_view: Option<&mut BufferedFileView>,
-        _bindings: &KeyBindings,
         _ctx: &mut AppContext,
     ) -> crate::Result<bool> {
         Ok(false)

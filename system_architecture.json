@@ -1,0 +1,1412 @@
+{
+  "components": {
+    "picker_config": {
+      "id": "picker_config",
+      "name": "Picker Configuration",
+      "type": "data_object",
+      "parent_id": null,
+      "implements_id": null,
+      "description": "Configuration settings for the fuzzy file picker and side-by-side terminal width cutoffs",
+      "status": "new",
+      "stage": "implemented",
+      "location": null,
+      "properties": {
+        "type": "object",
+        "properties": {
+          "min_preview_width": {
+            "type": "integer"
+          },
+          "ignore_patterns": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "use_gitignore": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "min_preview_width",
+          "ignore_patterns",
+          "use_gitignore"
+        ]
+      },
+      "inputs": null,
+      "outputs": null,
+      "side_effects": [],
+      "implementation_spec": null,
+      "modification_tasks": [
+        {
+          "task": "Define PickerConfig struct in src/config.rs containing min_preview_width: u16, ignore_patterns: Vec<String>, use_gitignore: bool, and implement Default.",
+          "completed": true
+        },
+        {
+          "task": "Add clap arguments to Args struct in src/main.rs for picker overrides: --picker-min-width, --picker-ignore, and --no-gitignore.",
+          "completed": true
+        },
+        {
+          "task": "Parse command-line arguments in src/main.rs and initialize PickerConfig struct to pass down to UIApp.",
+          "completed": true
+        }
+      ]
+    },
+    "view_mode": {
+      "id": "view_mode",
+      "name": "View Mode Enum",
+      "type": "enum",
+      "parent_id": null,
+      "implements_id": null,
+      "description": "Enumeration of the editor's active view/overlay states including welcome, hex, plaintext and fuzzy finder overlay",
+      "status": "new",
+      "stage": "implemented",
+      "location": null,
+      "properties": {
+        "type": "object",
+        "properties": {
+          "variants": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "variants"
+        ]
+      },
+      "inputs": null,
+      "outputs": null,
+      "side_effects": [],
+      "implementation_spec": null,
+      "modification_tasks": [
+        {
+          "task": "Add FuzzyFinder variant to the ViewMode enum in src/config.rs.",
+          "completed": true
+        },
+        {
+          "task": "Update exhaustive match statements on ViewMode across src/ui.rs to support the FuzzyFinder state.",
+          "completed": true
+        }
+      ]
+    },
+    "component_trait": {
+      "id": "component_trait",
+      "name": "Component Base Trait",
+      "type": "interface",
+      "parent_id": null,
+      "implements_id": null,
+      "description": "Abstract base trait for TUI viewport and floating components",
+      "status": "new",
+      "stage": "implemented",
+      "location": null,
+      "properties": null,
+      "inputs": null,
+      "outputs": null,
+      "side_effects": [],
+      "implementation_spec": null,
+      "modification_tasks": [
+        {
+          "task": "Verify existing definition and signature in the codebase.",
+          "completed": true
+        }
+      ]
+    },
+    "component_handle_key": {
+      "id": "component_handle_key",
+      "name": "Handle Key Event Operation",
+      "type": "operation",
+      "parent_id": "component_trait",
+      "implements_id": null,
+      "description": "Processes keyboard events and returns true if the keystroke was consumed",
+      "status": "new",
+      "stage": "plan_approved",
+      "location": null,
+      "properties": null,
+      "inputs": {
+        "type": "object",
+        "properties": {
+          "key_event": {
+            "type": "object",
+            "title": "KeyEvent"
+          },
+          "file_view": {
+            "anyOf": [
+              {
+                "type": "object",
+                "title": "BufferedFileView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "bindings": {
+            "type": "object",
+            "title": "KeyBindings"
+          },
+          "ctx": {
+            "type": "object",
+            "title": "AppContext"
+          }
+        },
+        "required": [
+          "key_event",
+          "bindings",
+          "ctx"
+        ]
+      },
+      "outputs": {
+        "type": "object",
+        "properties": {
+          "consumed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "consumed"
+        ]
+      },
+      "side_effects": [],
+      "implementation_spec": null,
+      "modification_tasks": [
+        {
+          "task": "Verify existing definition and signature in the codebase.",
+          "completed": true
+        }
+      ]
+    },
+    "fuzzy_finder_component": {
+      "id": "fuzzy_finder_component",
+      "name": "Fuzzy Finder Component",
+      "type": "class",
+      "parent_id": null,
+      "implements_id": null,
+      "description": "Stateful workspace file search and side-by-side hex preview component",
+      "status": "modifying",
+      "stage": "implemented",
+      "location": null,
+      "properties": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string"
+          },
+          "cursor": {
+            "type": "integer"
+          },
+          "results": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "active": {
+            "type": "boolean"
+          },
+          "preview_mode": {
+            "type": "object",
+            "title": "PreviewMode"
+          },
+          "preview_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "preview_view": {
+            "anyOf": [
+              {
+                "type": "object",
+                "title": "BufferedFileView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "file_picker": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "selected_file": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "query",
+          "cursor",
+          "results",
+          "active",
+          "preview_mode"
+        ]
+      },
+      "inputs": null,
+      "outputs": null,
+      "side_effects": [],
+      "implementation_spec": null,
+      "modification_tasks": [
+        {
+          "task": "Define PreviewMode enum in src/fuzzy_finder.rs with Hex, PlainText, and AutoDetect variants.",
+          "completed": true
+        },
+        {
+          "task": "Define FuzzyFinderComponent struct matching the State Schema: query, cursor, results, active, file_picker, preview_path, preview_view, and selected_file (for safe path bubbling).",
+          "completed": true
+        },
+        {
+          "task": "Implement FuzzyFinderComponent::new(root: PathBuf, picker_config: &PickerConfig) to start background scans via SharedFilePicker.",
+          "completed": true
+        },
+        {
+          "task": "Implement update_preview(cols) using a 1KB-capped temporary BufferedFileView on selection change (enforcing zero_allocation_preview invariant), catching all OS read/permission errors gracefully.",
+          "completed": true
+        },
+        {
+          "task": "Implement centered_rect and adaptive TUI layout rendering in src/fuzzy_finder.rs that splits to dual columns (search list + hex preview) or collapses to single-column list based on width cutoff.",
+          "completed": true
+        }
+      ]
+    },
+    "fuzzy_finder_handle_key": {
+      "id": "fuzzy_finder_handle_key",
+      "name": "Fuzzy Finder Key Handler",
+      "type": "function",
+      "parent_id": "fuzzy_finder_component",
+      "implements_id": "component_handle_key",
+      "description": "Stateful key handler that implements component_handle_key for the centered Telescope-style fuzzy finder overlay",
+      "status": "modifying",
+      "stage": "plan_approved",
+      "location": null,
+      "properties": null,
+      "inputs": null,
+      "outputs": null,
+      "side_effects": [],
+      "implementation_spec": {
+        "pattern_or_system": null,
+        "invariants": [
+          {
+            "name": "cursor_bounds_safety",
+            "type": "pre_condition",
+            "description": "The selection cursor index must always remain safely within the bounds of the results vector range [0..results.len())"
+          },
+          {
+            "name": "zero_allocation_preview",
+            "type": "state_invariant",
+            "description": "The live file preview must load only up to 1KB of data from disk to guarantee zero memory-buffer crashes on multi-gigabyte files"
+          }
+        ],
+        "logic_steps": [
+          {
+            "sequence": 1,
+            "name": "Update Query String",
+            "description": "Intercept printable character inputs to append to or remove (via Backspace) from the search query string",
+            "algorithm": null,
+            "complexity": null
+          },
+          {
+            "sequence": 2,
+            "name": "Execute Fuzzy Match",
+            "description": "Run fuzzy finder matching on the updated query using fff-search and update the results vector",
+            "algorithm": null,
+            "complexity": null
+          },
+          {
+            "sequence": 3,
+            "name": "Navigate Results",
+            "description": "Handle Up/Down navigation keys to modify the selected cursor index within results bounds",
+            "algorithm": null,
+            "complexity": null
+          },
+          {
+            "sequence": 4,
+            "name": "Load Selection Preview",
+            "description": "Instantiate a temporary BufferedFileView capped at 1KB on selection changes to refresh the hex preview pane",
+            "algorithm": null,
+            "complexity": null
+          },
+          {
+            "sequence": 5,
+            "name": "Select File to Open",
+            "description": "On Enter, load the selected file path fully into the core editor and restore previous ViewMode background",
+            "algorithm": null,
+            "complexity": null
+          },
+          {
+            "sequence": 6,
+            "name": "Dismiss Modal",
+            "description": "On Esc, exit the fuzzy finder modal and restore the previous ViewMode background without changing the file",
+            "algorithm": null,
+            "complexity": null
+          }
+        ],
+        "validation": []
+      },
+      "modification_tasks": [
+        {
+          "task": "Implement Component trait's handle_key_event function in src/fuzzy_finder.rs.",
+          "completed": true
+        },
+        {
+          "task": "Step 1 (Update Query): Append printable character inputs to self.query, and delete via Backspace.",
+          "completed": true
+        },
+        {
+          "task": "Step 2 (Match Query): Trigger fff-search matcher query on text change and store results in self.results.",
+          "completed": true
+        },
+        {
+          "task": "Step 3 (Navigate Results): Map Up/Down arrow keys or C-n/C-p to select results, enforcing cursor_bounds_safety, while preventing typing character conflicts (e.g. do NOT map bare j/k).",
+          "completed": true
+        },
+        {
+          "task": "Step 4 (Load Preview): Refresh 1KB preview when chosen index changes by calling update_preview.",
+          "completed": true
+        },
+        {
+          "task": "Step 5 (Select File): On Enter, set self.selected_file = Some(chosen_path) and restore ViewMode.",
+          "completed": true
+        },
+        {
+          "task": "Step 6 (Dismiss Modal): On Esc, deactivate fuzzy finder and restore background view.",
+          "completed": true
+        },
+        {
+          "task": "Write robust unit tests verifying state, cursor safety, and preview sizes.",
+          "completed": true
+        }
+      ]
+    },
+    "ui_app": {
+      "id": "ui_app",
+      "name": "UI Application Core",
+      "type": "class",
+      "parent_id": null,
+      "implements_id": null,
+      "description": "Main TUI Application container that orchestrates state, events, and layout rendering",
+      "status": "new",
+      "stage": "implemented",
+      "location": null,
+      "properties": null,
+      "inputs": null,
+      "outputs": null,
+      "side_effects": [],
+      "implementation_spec": null,
+      "modification_tasks": [
+        {
+          "task": "Verify existing definition and signature in the codebase.",
+          "completed": true
+        }
+      ]
+    },
+    "KeyEvent": {
+      "id": "KeyEvent",
+      "name": "Keyboard Event",
+      "type": "data_object",
+      "parent_id": null,
+      "implements_id": null,
+      "description": "Standard cross-platform keyboard input event representing key codes and modifiers",
+      "status": "new",
+      "stage": "implemented",
+      "location": null,
+      "properties": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "modifiers": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "modifiers"
+        ]
+      },
+      "inputs": null,
+      "outputs": null,
+      "side_effects": [],
+      "implementation_spec": null,
+      "modification_tasks": [
+        {
+          "task": "Verify existing definition and signature in the codebase.",
+          "completed": true
+        }
+      ]
+    },
+    "BufferedFileView": {
+      "id": "BufferedFileView",
+      "name": "Buffered File View",
+      "type": "data_object",
+      "parent_id": null,
+      "implements_id": null,
+      "description": "Handles sliding memory window buffering, UTF-8 mapping, and line splitting for files",
+      "status": "new",
+      "stage": "implemented",
+      "location": null,
+      "properties": {
+        "type": "object",
+        "properties": {
+          "start": {
+            "type": "integer"
+          },
+          "buffer_offset": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "start",
+          "buffer_offset"
+        ]
+      },
+      "inputs": null,
+      "outputs": null,
+      "side_effects": [],
+      "implementation_spec": null,
+      "modification_tasks": [
+        {
+          "task": "Verify existing definition and signature in the codebase.",
+          "completed": true
+        }
+      ]
+    },
+    "KeyBindings": {
+      "id": "KeyBindings",
+      "name": "Key Bindings Map",
+      "type": "data_object",
+      "parent_id": null,
+      "implements_id": null,
+      "description": "Stores custom key sequences and their mapped AppActions with Vimrc syntax and InputMode support",
+      "status": "modifying",
+      "stage": "implemented",
+      "location": null,
+      "properties": {
+        "type": "object",
+        "properties": {
+          "mappings": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "mappings"
+        ]
+      },
+      "inputs": null,
+      "outputs": null,
+      "side_effects": [],
+      "implementation_spec": null,
+      "modification_tasks": [
+        {
+          "task": "Update the `mappings` field in `KeyBindings` from `HashMap<(KeyCode, KeyModifiers), AppAction>` to `HashMap<(InputMode, Vec<(KeyCode, KeyModifiers)>), AppAction>` in `src/config.rs`.",
+          "completed": true
+        },
+        {
+          "task": "Implement loop-based modifier parsing in a helper function `parse_key_combo_inner` (to parse multiple stacked prefixes like C-, S-, A- in angle brackets in any order, e.g. <C-S-Esc>).",
+          "completed": true
+        },
+        {
+          "task": "Define the `SequenceResult` enum with four variants: `Complete(AppAction)`, `Ambiguous(AppAction)`, `Pending`, and `NoMatch`.",
+          "completed": true
+        },
+        {
+          "task": "Implement `KeyBindings::resolve_sequence(&self, mode: InputMode, seq: &[(KeyCode, KeyModifiers)]) -> SequenceResult` executing: exact mapping lookup, prefix scanning (to return Pending if the sequence is a prefix of any mapping, or Ambiguous if there is an exact match that is also a prefix), and Insert mode fallback.",
+          "completed": true
+        },
+        {
+          "task": "In `resolve_sequence` Insert mode fallback, if no mapping matches and the last key in the sequence is `KeyCode::Char(c)` (with no modifiers except possibly Shift), return `Complete(AppAction::TypeChar(c))`; if it is `KeyCode::Backspace`, return `Complete(AppAction::Backspace)`.",
+          "completed": true
+        },
+        {
+          "task": "Update `KeyBindings::default()` and file parsing in `from_file()` to support `InputMode` prefixes or defaults (e.g. standard commands map to Normal mode, others map to Insert mode).",
+          "completed": true
+        },
+        {
+          "task": "Write exhaustive unit tests verifying loop modifier parsing, exact vs prefix scanning, and Insert mode TypeChar/Backspace fallback behaviors.",
+          "completed": true
+        }
+      ]
+    },
+    "AppContext": {
+      "id": "AppContext",
+      "name": "App Context Bridge",
+      "type": "data_object",
+      "parent_id": null,
+      "implements_id": null,
+      "description": "Main state bridge passed between TUI components containing viewport layout dimensions and active input mode references",
+      "status": "modifying",
+      "stage": "implemented",
+      "location": null,
+      "properties": {
+        "type": "object",
+        "properties": {
+          "exit": {
+            "type": "boolean"
+          },
+          "is_dirty": {
+            "type": "boolean"
+          },
+          "active_view": {
+            "type": "string"
+          },
+          "input_mode": {
+            "type": "object",
+            "title": "input_mode"
+          },
+          "cols": {
+            "type": "integer"
+          },
+          "rows": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "exit",
+          "is_dirty",
+          "active_view",
+          "input_mode",
+          "cols",
+          "rows"
+        ]
+      },
+      "inputs": null,
+      "outputs": null,
+      "side_effects": [],
+      "implementation_spec": null,
+      "modification_tasks": [
+        {
+          "task": "Add `input_mode: &'a mut InputMode` field to the `AppContext` struct in `src/ui.rs`.",
+          "completed": true
+        },
+        {
+          "task": "Update `AppContext` creation inside `UIApp::handle_events` to pass a mutable reference to `UIApp`'s active `input_mode` field.",
+          "completed": true
+        },
+        {
+          "task": "Propagate the updated `AppContext` containing the active `input_mode` mutable reference to all component `handle_key_event` and `handle_action` calls.",
+          "completed": true
+        },
+        {
+          "task": "Write a unit test verifying that modifications to `input_mode` through `AppContext` correctly persist back to the core app context state.",
+          "completed": true
+        }
+      ]
+    },
+    "ui_app_handle_events": {
+      "id": "ui_app_handle_events",
+      "name": "UIApp Event Handler",
+      "type": "function",
+      "parent_id": "ui_app",
+      "implements_id": null,
+      "description": "Processes raw keystrokes into Vim-style multi-key sequences and dispatches resolved AppActions to active components",
+      "status": "modifying",
+      "stage": "implemented",
+      "location": null,
+      "properties": null,
+      "inputs": null,
+      "outputs": null,
+      "side_effects": [],
+      "implementation_spec": {
+        "pattern_or_system": null,
+        "invariants": [
+          {
+            "name": "symmetrical_input_capture",
+            "type": "pre_condition",
+            "description": "Every pressed keyboard event must be pushed into the sequence accumulator vector"
+          },
+          {
+            "name": "flush_accumulator_on_completion",
+            "type": "post_condition",
+            "description": "The sequence accumulator must be cleared immediately after resolving any sequence to a Complete action or NoMatch"
+          },
+          {
+            "name": "non_overlapping_timers",
+            "type": "state_invariant",
+            "description": "Only one sequence-timing countdown may be active at any given moment"
+          }
+        ],
+        "logic_steps": [
+          {
+            "sequence": 1,
+            "name": "Intercept Keyboard Events",
+            "description": "Capture KeyEvent and push (code, modifiers) into accumulator vector",
+            "algorithm": null,
+            "complexity": null
+          },
+          {
+            "sequence": 2,
+            "name": "Query Sequence Resolver",
+            "description": "Call KeyBindings::resolve_sequence with accumulator and active input mode",
+            "algorithm": null,
+            "complexity": null
+          },
+          {
+            "sequence": 3,
+            "name": "Evaluate SequenceResult",
+            "description": "Complete: dispatch action, flush accumulator. Ambiguous: store fallback, start timeout. Pending: start/update timeout. NoMatch: execute fallback (if any), clear accumulator, and re-evaluate final key.",
+            "algorithm": null,
+            "complexity": null
+          },
+          {
+            "sequence": 4,
+            "name": "Symmetrical Polling Check",
+            "description": "Check if sequence timer has expired; if so, execute ambiguous fallback action and flush accumulator",
+            "algorithm": null,
+            "complexity": null
+          }
+        ],
+        "validation": []
+      },
+      "modification_tasks": [
+        {
+          "task": "Add `input_mode: InputMode`, `sequence_accumulator: Vec<(KeyCode, KeyModifiers)>`, `ambiguous_fallback: Option<AppAction>`, and `last_key_time: Option<std::time::Instant>` fields to `UIApp` in `src/ui.rs`.",
+          "completed": true
+        },
+        {
+          "task": "In `UIApp::handle_events`, capture key presses and push them into `sequence_accumulator` (symmetrical input capture precondition).",
+          "completed": true
+        },
+        {
+          "task": "Call `KeyBindings::resolve_sequence` with `sequence_accumulator` and `input_mode`.",
+          "completed": true
+        },
+        {
+          "task": "For `SequenceResult::Complete(action)`: dispatch the action, clear `sequence_accumulator` (flush accumulator postcondition), and clear fallback/timer.",
+          "completed": true
+        },
+        {
+          "task": "For `SequenceResult::Ambiguous(action)`: store `action` in `ambiguous_fallback`, set `last_key_time = Some(Instant::now())`.",
+          "completed": true
+        },
+        {
+          "task": "For `SequenceResult::Pending`: set `last_key_time = Some(Instant::now())`.",
+          "completed": true
+        },
+        {
+          "task": "For `SequenceResult::NoMatch`: if there is an `ambiguous_fallback` action, dispatch it. Then clear the `sequence_accumulator` (flush accumulator postcondition) and execute the Symmetrical Accumulator Fallback Re-evaluation Rule (re-evaluate the final triggering key event as a single-key sequence). Clear fallback/timer.",
+          "completed": true
+        },
+        {
+          "task": "Implement periodic interval polling inside `UIApp::run` to check if `last_key_time` has elapsed more than 500ms. If expired, execute any stored `ambiguous_fallback` action, clear `sequence_accumulator`, and clear fallback/timer (non-overlapping timers state invariant).",
+          "completed": true
+        },
+        {
+          "task": "De-stutter `WelcomeComponent` by tracking the last tick time with an `Instant` inside the main application loop, ensuring physics animation ticks are driven by elapsed time intervals (e.g. 30ms) independently of terminal input poll.",
+          "completed": true
+        },
+        {
+          "task": "Write comprehensive unit tests validating sequence compilation, Symmetrical Accumulator Fallback Re-evaluation, and key timeout action execution.",
+          "completed": true
+        }
+      ]
+    },
+    "PreviewMode": {
+      "id": "PreviewMode",
+      "name": "Preview Mode Enum",
+      "type": "enum",
+      "parent_id": null,
+      "implements_id": null,
+      "description": "Enumeration representing how to render the file preview pane: Hex, PlainText, or AutoDetect",
+      "status": "new",
+      "stage": "implemented",
+      "location": null,
+      "properties": {
+        "type": "object",
+        "properties": {
+          "variants": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "variants"
+        ]
+      },
+      "inputs": null,
+      "outputs": null,
+      "side_effects": [],
+      "implementation_spec": null,
+      "modification_tasks": [
+        {
+          "task": "Define the PreviewMode enum in src/fuzzy_finder.rs with Hex, PlainText, and AutoDetect variants.",
+          "completed": true
+        }
+      ]
+    },
+    "GrepSearchState": {
+      "id": "GrepSearchState",
+      "name": "Grep Search State",
+      "type": "data_object",
+      "parent_id": null,
+      "implements_id": null,
+      "description": "Stateful search query, match offsets array, active match index, and pagination boundary offsets for the inside-file grep search feature",
+      "status": "modifying",
+      "stage": "declared",
+      "location": null,
+      "properties": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string"
+          },
+          "matches": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "active_match_index": {
+            "type": "integer"
+          },
+          "is_searching": {
+            "type": "boolean"
+          },
+          "window_start_offset": {
+            "type": "integer"
+          },
+          "window_end_offset": {
+            "type": "integer"
+          },
+          "has_more_forward": {
+            "type": "boolean"
+          },
+          "has_more_backward": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "query",
+          "matches",
+          "active_match_index",
+          "is_searching",
+          "window_start_offset",
+          "window_end_offset",
+          "has_more_forward",
+          "has_more_backward"
+        ]
+      },
+      "inputs": null,
+      "outputs": null,
+      "side_effects": [],
+      "implementation_spec": null,
+      "modification_tasks": [
+        {
+          "task": "Define the GrepSearchState struct inside the application's configuration or component state (src/config.rs) with query, matches, and active_match_index.",
+          "completed": false
+        },
+        {
+          "task": "Implement Default for GrepSearchState to initialize search state as empty.",
+          "completed": false
+        }
+      ]
+    },
+    "grep_engine_search": {
+      "id": "grep_engine_search",
+      "name": "Grep Engine Search",
+      "type": "function",
+      "parent_id": null,
+      "implements_id": null,
+      "description": "SIMD-optimized content search across giant files using fff_search GrepEngine",
+      "status": "new",
+      "stage": "plan_approved",
+      "location": null,
+      "properties": null,
+      "inputs": {
+        "type": "object",
+        "properties": {
+          "file_path": {
+            "type": "string"
+          },
+          "query": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "file_path",
+          "query"
+        ]
+      },
+      "outputs": {
+        "type": "object",
+        "properties": {
+          "offsets": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          }
+        },
+        "required": [
+          "offsets"
+        ]
+      },
+      "side_effects": [
+        {
+          "target": "fs",
+          "description": "reads"
+        }
+      ],
+      "implementation_spec": null,
+      "modification_tasks": [
+        {
+          "task": "Import fff_search::grep::{GrepEngine, GrepOptions} in src/ui.rs or a dedicated search module.",
+          "completed": false
+        },
+        {
+          "task": "Implement a search_file helper function wrapping GrepEngine::new().search_file() to return a list of matching offsets.",
+          "completed": false
+        }
+      ]
+    },
+    "hex_view_grep_search": {
+      "id": "hex_view_grep_search",
+      "name": "Hex View Grep Search Handler",
+      "type": "function",
+      "parent_id": "ui_app",
+      "implements_id": null,
+      "description": "Routes / and match navigation keys (n/N), triggers GrepEngine, updates cursor offset, and slides BufferedFileView",
+      "status": "new",
+      "stage": "arch_approved",
+      "location": null,
+      "properties": null,
+      "inputs": {
+        "type": "object",
+        "properties": {
+          "key_event": {
+            "type": "object",
+            "title": "KeyEvent"
+          },
+          "file_view": {
+            "type": "object",
+            "title": "BufferedFileView"
+          },
+          "bindings": {
+            "type": "object",
+            "title": "KeyBindings"
+          },
+          "ctx": {
+            "type": "object",
+            "title": "AppContext"
+          }
+        },
+        "required": [
+          "key_event",
+          "file_view",
+          "bindings",
+          "ctx"
+        ]
+      },
+      "outputs": {
+        "type": "object",
+        "properties": {
+          "consumed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "consumed"
+        ]
+      },
+      "side_effects": [],
+      "implementation_spec": {
+        "pattern_or_system": null,
+        "invariants": [
+          {
+            "name": "cursor_match_sync",
+            "type": "post_condition",
+            "description": "The cursor offset of the active view must correspond exactly to the offset of the currently selected match index"
+          },
+          {
+            "name": "safe_empty_matches",
+            "type": "pre_condition",
+            "description": "Navigation keys (n/N) must be safely ignored with zero side-effects if the matches array is empty"
+          }
+        ],
+        "logic_steps": [
+          {
+            "sequence": 1,
+            "name": "Intercept Forward Slash",
+            "description": "Pressing / opens the query status-line input and grabs keyboard focus",
+            "algorithm": null,
+            "complexity": null
+          },
+          {
+            "sequence": 2,
+            "name": "Submit Grep Query",
+            "description": "Typing characters and pressing Enter launches Grep Engine Search on the active file",
+            "algorithm": null,
+            "complexity": null
+          },
+          {
+            "sequence": 3,
+            "name": "Populate Matches Array",
+            "description": "Clear existing grep search state matches, load new matches, set active_match_index to 0, and jump cursor to the first match",
+            "algorithm": null,
+            "complexity": null
+          },
+          {
+            "sequence": 4,
+            "name": "Navigate Matches",
+            "description": "Pressing n/N increments/decrements the match index with loop-around clamps and repositions the cursor offset",
+            "algorithm": null,
+            "complexity": null
+          },
+          {
+            "sequence": 5,
+            "name": "Slide Viewport Window",
+            "description": "Trigger ensure_cursor_visible() on BufferedFileView to reload and center the viewport window on the active match",
+            "algorithm": null,
+            "complexity": null
+          }
+        ],
+        "validation": []
+      },
+      "modification_tasks": [
+        {
+          "task": "Add Search, NextMatch, PrevMatch, CancelSearch, and ToggleMatchesPicker variants to the AppAction enum in src/config.rs and map their defaults in KeyBindings::default() (<C-c> for cancel, g/ for matches picker).",
+          "completed": false
+        },
+        {
+          "task": "Implement match_limit parameter in PickerConfig and expose command-line flag --match-limit in src/main.rs.",
+          "completed": false
+        },
+        {
+          "task": "Extend UIApp in src/ui.rs to hold the stateful GrepSearchState.",
+          "completed": false
+        },
+        {
+          "task": "Implement bottom status-line interceptor in UIApp::handle_events to render the interactive input field in the footer when '/' is pressed.",
+          "completed": false
+        },
+        {
+          "task": "Implement background thread spawner wrapping GrepEngine::search_file with Arc<AtomicBool> cancel tokens and std::sync::mpsc::channel.",
+          "completed": false
+        },
+        {
+          "task": "Implement the symmetric 'Limit + 1' (L/2 + 1) bidirectional search logic inside the background thread.",
+          "completed": false
+        },
+        {
+          "task": "Add a non-blocking poll receiver in UIApp::handle_events (running on tick) that consumes results, jumps the cursor, and calls ensure_cursor_visible().",
+          "completed": false
+        },
+        {
+          "task": "Implement sequential match navigation for 'n' and 'N' keys, triggering background lazy page-loads when crossing loaded boundaries.",
+          "completed": false
+        },
+        {
+          "task": "Implement AppAction::CancelSearch (<C-c>) logic to abort any active background thread and completely clear highlights/overlays.",
+          "completed": false
+        },
+        {
+          "task": "Integrate 'g/' matches modal renderer inside src/fuzzy_finder.rs with '▲ Load Previous' and '▼ Load Next' sentinel elements.",
+          "completed": false
+        }
+      ]
+    },
+    "input_mode": {
+      "id": "input_mode",
+      "name": "Input Mode Enum",
+      "type": "enum",
+      "parent_id": null,
+      "implements_id": null,
+      "description": "Vim-style editor input state representing either Normal or Insert states",
+      "status": "modifying",
+      "stage": "implemented",
+      "location": null,
+      "properties": {
+        "type": "object",
+        "properties": {
+          "variants": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "variants"
+        ]
+      },
+      "inputs": null,
+      "outputs": null,
+      "side_effects": [],
+      "implementation_spec": null,
+      "modification_tasks": [
+        {
+          "task": "Define a strongly-typed `InputMode` enum inside `src/config.rs` with `Normal` and `Insert` variants.",
+          "completed": true
+        },
+        {
+          "task": "Implement `Default` for `InputMode` defaulting to `Normal`.",
+          "completed": true
+        },
+        {
+          "task": "Ensure the enum can be converted to and from representative strings if needed, and is fully integrated across `AppContext`, `KeyBindings`, and `UIApp`.",
+          "completed": true
+        },
+        {
+          "task": "Write robust unit tests verifying standard enum state transitions.",
+          "completed": true
+        }
+      ]
+    },
+    "AppAction": {
+      "id": "AppAction",
+      "name": "AppAction Enum",
+      "type": "enum",
+      "parent_id": null,
+      "implements_id": null,
+      "description": "Enumeration of all possible abstract keyboard and editor actions in the application",
+      "status": "modifying",
+      "stage": "implemented",
+      "location": null,
+      "properties": {
+        "type": "object",
+        "properties": {
+          "variants": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "variants"
+        ]
+      },
+      "inputs": null,
+      "outputs": null,
+      "side_effects": [],
+      "implementation_spec": null,
+      "modification_tasks": [
+        {
+          "task": "Add `TypeChar(char)` and `Backspace` variants to the `AppAction` enum in `src/config.rs`.",
+          "completed": true
+        },
+        {
+          "task": "Implement/update the `description(&self)` method on `AppAction` to provide clear descriptions for `TypeChar(char)` and `Backspace`.",
+          "completed": true
+        },
+        {
+          "task": "Update all match arms across components handling `AppAction` to exhaustively match the new variants.",
+          "completed": true
+        },
+        {
+          "task": "Write unit tests validating that descriptions are correctly retrieved for the new `AppAction` variants.",
+          "completed": true
+        }
+      ]
+    },
+    "component_handle_action": {
+      "id": "component_handle_action",
+      "name": "Handle AppAction Operation",
+      "type": "operation",
+      "parent_id": "component_trait",
+      "implements_id": null,
+      "description": "Abstract base operation processing abstract AppActions decoupled from raw key events",
+      "status": "modifying",
+      "stage": "implemented",
+      "location": null,
+      "properties": null,
+      "inputs": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "object",
+            "title": "AppAction"
+          },
+          "file_view": {
+            "anyOf": [
+              {
+                "type": "object",
+                "title": "BufferedFileView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "ctx": {
+            "type": "object",
+            "title": "AppContext"
+          }
+        },
+        "required": [
+          "action",
+          "ctx"
+        ]
+      },
+      "outputs": {
+        "type": "object",
+        "properties": {
+          "consumed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "consumed"
+        ]
+      },
+      "side_effects": [],
+      "implementation_spec": null,
+      "modification_tasks": [
+        {
+          "task": "Add the `handle_action(&mut self, action: &AppAction, file_view: Option<&mut BufferedFileView>, ctx: &mut AppContext) -> crate::Result<bool>` method signature to the `Component` trait in `src/ui.rs`.",
+          "completed": true
+        },
+        {
+          "task": "Provide default implementations or implement `handle_action` across all components (`WelcomeComponent`, `HexViewComponent`, `PlainTextViewComponent`, and `FuzzyFinderComponent`).",
+          "completed": true
+        },
+        {
+          "task": "Refactor key handling in components to delegate logic execution to the newly created `handle_action` method where appropriate, decoupling raw key events from abstract actions.",
+          "completed": true
+        },
+        {
+          "task": "Write unit tests verifying that invoking `handle_action` on components results in expected state mutations and correct boolean consumption returns.",
+          "completed": true
+        }
+      ]
+    },
+    "fuzzy_finder_handle_action": {
+      "id": "fuzzy_finder_handle_action",
+      "name": "Fuzzy Finder Action Handler",
+      "type": "function",
+      "parent_id": "fuzzy_finder_component",
+      "implements_id": "component_handle_action",
+      "description": "Stateful AppAction handler that implements component_handle_action for the Fuzzy Finder picker overlay",
+      "status": "modifying",
+      "stage": "implemented",
+      "location": null,
+      "properties": null,
+      "inputs": null,
+      "outputs": null,
+      "side_effects": [],
+      "implementation_spec": {
+        "pattern_or_system": null,
+        "invariants": [
+          {
+            "name": "cursor_bounds_safety",
+            "type": "pre_condition",
+            "description": "The selected cursor index inside results must remain clamped to [0..results.len())"
+          },
+          {
+            "name": "zero_allocation_preview",
+            "type": "state_invariant",
+            "description": "Live file preview must read at most 1KB of data from disk to prevent memory buffer crashes"
+          },
+          {
+            "name": "exclusive_text_capture",
+            "type": "post_condition",
+            "description": "In Insert mode, TypeChar must append the character to the search query and reset selection"
+          }
+        ],
+        "logic_steps": [
+          {
+            "sequence": 1,
+            "name": "Match Action",
+            "description": "Evaluate incoming action (TypeChar, Backspace, MoveCursorUp, MoveCursorDown, ConfirmSelection, DismissFinder)",
+            "algorithm": null,
+            "complexity": null
+          },
+          {
+            "sequence": 2,
+            "name": "Execute Action Logic",
+            "description": "Mutate search query, cursor position, refresh preview pane, or bubble up selected file path based on matching action",
+            "algorithm": null,
+            "complexity": null
+          }
+        ],
+        "validation": []
+      },
+      "modification_tasks": [
+        {
+          "task": "Implement `handle_action` for `FuzzyFinderComponent` in `src/fuzzy_finder.rs` supporting actions: `TypeChar(c)`, `Backspace`, `MoveCursorUp`, `MoveCursorDown`, `ConfirmSelection`, and `DismissFinder`.",
+          "completed": true
+        },
+        {
+          "task": "For `TypeChar(c)`, append `c` to the `query` search string, reset the cursor to 0 (exclusive text capture postcondition), update search, and refresh preview.",
+          "completed": true
+        },
+        {
+          "task": "For `Backspace`, pop a char from `query`, reset the cursor to 0, update search, and refresh preview.",
+          "completed": true
+        },
+        {
+          "task": "For `MoveCursorUp` and `MoveCursorDown`, safely increment/decrement `cursor`, ensuring it remains clamped to `[0..results.len())` (cursor bounds safety precondition).",
+          "completed": true
+        },
+        {
+          "task": "For file preview loading, verify that live previews read at most 1KB of data from disk using `OpenOptions` and `BufferedFile` with 1024-byte capacity (zero allocation preview state invariant).",
+          "completed": true
+        },
+        {
+          "task": "Refactor `FuzzyFinderComponent::handle_key_event` to delegate resolved actions directly to `handle_action` to handle inputs uniformly.",
+          "completed": true
+        },
+        {
+          "task": "Write unit tests specifically verifying cursor bounds clamping, 1KB limit on preview loads, and query text appending/backspacing.",
+          "completed": true
+        }
+      ]
+    }
+  },
+  "usage_trees": {
+    "fuzzy_finder_flow": {
+      "node_id": "app_routes_keys_to_picker",
+      "caller_id": "ui_app_handle_events",
+      "component_id": "fuzzy_finder_handle_key",
+      "description": "Routes keystrokes from top-most UIApp level directly down to the active fuzzy finder modal",
+      "expected_inputs": {
+        "type": "object",
+        "properties": {
+          "key_event": {
+            "type": "object",
+            "title": "KeyEvent"
+          },
+          "file_view": {
+            "anyOf": [
+              {
+                "type": "object",
+                "title": "BufferedFileView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "bindings": {
+            "type": "object",
+            "title": "KeyBindings"
+          },
+          "ctx": {
+            "type": "object",
+            "title": "AppContext"
+          }
+        },
+        "required": [
+          "key_event",
+          "bindings",
+          "ctx"
+        ]
+      },
+      "expected_outputs": {
+        "type": "object",
+        "properties": {
+          "consumed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "consumed"
+        ]
+      },
+      "expected_side_effects": [],
+      "dependencies": []
+    }
+  },
+  "component_types": {
+    "module": {
+      "allows_properties": false,
+      "allows_signature": false,
+      "allows_implementation_spec": true,
+      "is_executable_caller": true,
+      "allowed_parent_types": [
+        "module"
+      ]
+    },
+    "class": {
+      "allows_properties": true,
+      "allows_signature": false,
+      "allows_implementation_spec": false,
+      "is_executable_caller": false,
+      "allowed_parent_types": [
+        "module"
+      ]
+    },
+    "interface": {
+      "allows_properties": false,
+      "allows_signature": false,
+      "allows_implementation_spec": false,
+      "is_executable_caller": false,
+      "allowed_parent_types": [
+        "module"
+      ]
+    },
+    "function": {
+      "allows_properties": false,
+      "allows_signature": true,
+      "allows_implementation_spec": true,
+      "is_executable_caller": true,
+      "allowed_parent_types": [
+        "module",
+        "class"
+      ]
+    },
+    "operation": {
+      "allows_properties": false,
+      "allows_signature": true,
+      "allows_implementation_spec": true,
+      "is_executable_caller": true,
+      "allowed_parent_types": [
+        "interface",
+        "module"
+      ]
+    },
+    "data_object": {
+      "allows_properties": true,
+      "allows_signature": false,
+      "allows_implementation_spec": false,
+      "is_executable_caller": false,
+      "allowed_parent_types": [
+        "module",
+        "class"
+      ]
+    },
+    "enum": {
+      "allows_properties": true,
+      "allows_signature": false,
+      "allows_implementation_spec": false,
+      "is_executable_caller": false,
+      "allowed_parent_types": [
+        "module",
+        "class"
+      ]
+    },
+    "actor": {
+      "allows_properties": false,
+      "allows_signature": false,
+      "allows_implementation_spec": false,
+      "is_executable_caller": true,
+      "allowed_parent_types": []
+    },
+    "system_trigger": {
+      "allows_properties": false,
+      "allows_signature": false,
+      "allows_implementation_spec": false,
+      "is_executable_caller": true,
+      "allowed_parent_types": []
+    }
+  },
+  "validation_tools": {}
+}

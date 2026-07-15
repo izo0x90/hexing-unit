@@ -11,6 +11,44 @@ pub enum ViewMode {
     Welcome,
     Hex,
     PlainText,
+    FuzzyFinder,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InputMode {
+    Normal,
+    Insert,
+}
+
+impl Default for InputMode {
+    fn default() -> Self {
+        InputMode::Normal
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SequenceResult {
+    Complete(AppAction),
+    Ambiguous(AppAction),
+    Pending,
+    NoMatch,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PickerConfig {
+    pub min_preview_width: u16,
+    pub ignore_patterns: Vec<String>,
+    pub use_gitignore: bool,
+}
+
+impl Default for PickerConfig {
+    fn default() -> Self {
+        Self {
+            min_preview_width: 80,
+            ignore_patterns: Vec::new(),
+            use_gitignore: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -25,6 +63,11 @@ pub enum AppAction {
     ScrollToTop,
     ScrollToBottom,
     ToggleViewMode,
+    ToggleFuzzyFinder,
+    ConfirmSelection,
+    DismissFinder,
+    TypeChar(char),
+    Backspace,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -135,53 +178,57 @@ impl Theme {
 }
 
 pub struct KeyBindings {
-    pub mappings: HashMap<(KeyCode, KeyModifiers), AppAction>,
+    pub mappings: HashMap<(InputMode, Vec<(KeyCode, KeyModifiers)>), AppAction>,
 }
 
 impl Default for KeyBindings {
     fn default() -> Self {
         let mut map = HashMap::new();
-        // Standard Vim Nav Defaults
-        map.insert(
-            (KeyCode::Char('h'), KeyModifiers::NONE),
-            AppAction::MoveCursorLeft,
-        );
-        map.insert(
-            (KeyCode::Char('l'), KeyModifiers::NONE),
-            AppAction::MoveCursorRight,
-        );
-        map.insert(
-            (KeyCode::Char('k'), KeyModifiers::NONE),
-            AppAction::MoveCursorUp,
-        );
-        map.insert(
-            (KeyCode::Char('j'), KeyModifiers::NONE),
-            AppAction::MoveCursorDown,
-        );
+        let n = InputMode::Normal;
+        let i = InputMode::Insert;
 
-        map.insert(
-            (KeyCode::Char('d'), KeyModifiers::CONTROL),
-            AppAction::ScrollDownPage,
-        );
-        map.insert(
-            (KeyCode::Char('u'), KeyModifiers::CONTROL),
-            AppAction::ScrollUpPage,
-        );
+        // Normal mode mappings
+        map.insert((n, vec![(KeyCode::Char('h'), KeyModifiers::NONE)]), AppAction::MoveCursorLeft);
+        map.insert((n, vec![(KeyCode::Char('l'), KeyModifiers::NONE)]), AppAction::MoveCursorRight);
+        map.insert((n, vec![(KeyCode::Char('k'), KeyModifiers::NONE)]), AppAction::MoveCursorUp);
+        map.insert((n, vec![(KeyCode::Char('j'), KeyModifiers::NONE)]), AppAction::MoveCursorDown);
 
+        // Arrow navigation mappings (Normal Mode)
+        map.insert((n, vec![(KeyCode::Left, KeyModifiers::NONE)]), AppAction::MoveCursorLeft);
+        map.insert((n, vec![(KeyCode::Right, KeyModifiers::NONE)]), AppAction::MoveCursorRight);
+        map.insert((n, vec![(KeyCode::Up, KeyModifiers::NONE)]), AppAction::MoveCursorUp);
+        map.insert((n, vec![(KeyCode::Down, KeyModifiers::NONE)]), AppAction::MoveCursorDown);
+
+        map.insert((n, vec![(KeyCode::Char('d'), KeyModifiers::CONTROL)]), AppAction::ScrollDownPage);
+        map.insert((n, vec![(KeyCode::Char('u'), KeyModifiers::CONTROL)]), AppAction::ScrollUpPage);
+
+        // Map gg to ScrollToTop
         map.insert(
-            (KeyCode::Char('g'), KeyModifiers::NONE),
+            (n, vec![
+                (KeyCode::Char('g'), KeyModifiers::NONE),
+                (KeyCode::Char('g'), KeyModifiers::NONE),
+            ]),
             AppAction::ScrollToTop,
         );
         map.insert(
-            (KeyCode::Char('G'), KeyModifiers::SHIFT),
+            (n, vec![(KeyCode::Char('G'), KeyModifiers::SHIFT)]),
             AppAction::ScrollToBottom,
         );
 
-        map.insert((KeyCode::Char('q'), KeyModifiers::NONE), AppAction::Quit);
-        map.insert(
-            (KeyCode::Char('v'), KeyModifiers::NONE),
-            AppAction::ToggleViewMode,
-        );
+        map.insert((n, vec![(KeyCode::Char('q'), KeyModifiers::NONE)]), AppAction::Quit);
+        map.insert((n, vec![(KeyCode::Char('v'), KeyModifiers::NONE)]), AppAction::ToggleViewMode);
+        map.insert((n, vec![(KeyCode::Char('p'), KeyModifiers::CONTROL)]), AppAction::ToggleFuzzyFinder);
+        map.insert((n, vec![(KeyCode::Enter, KeyModifiers::NONE)]), AppAction::ConfirmSelection);
+        map.insert((n, vec![(KeyCode::Esc, KeyModifiers::NONE)]), AppAction::DismissFinder);
+
+        // Insert mode mappings
+        map.insert((i, vec![(KeyCode::Esc, KeyModifiers::NONE)]), AppAction::DismissFinder);
+        map.insert((i, vec![(KeyCode::Enter, KeyModifiers::NONE)]), AppAction::ConfirmSelection);
+        map.insert((i, vec![(KeyCode::Char('n'), KeyModifiers::CONTROL)]), AppAction::MoveCursorDown);
+        map.insert((i, vec![(KeyCode::Char('p'), KeyModifiers::CONTROL)]), AppAction::MoveCursorUp);
+        map.insert((i, vec![(KeyCode::Down, KeyModifiers::NONE)]), AppAction::MoveCursorDown);
+        map.insert((i, vec![(KeyCode::Up, KeyModifiers::NONE)]), AppAction::MoveCursorUp);
+
         Self { mappings: map }
     }
 }
@@ -200,33 +247,148 @@ impl KeyBindings {
             }
 
             let fragments: Vec<&str> = trimmed.split_whitespace().collect();
-            if fragments.len() >= 3 && fragments[0] == "map" {
-                let key_str = fragments[1];
-                let action_str = fragments[2];
+            if fragments.len() >= 3 {
+                let mode = match fragments[0] {
+                    "nmap" => Some(InputMode::Normal),
+                    "imap" => Some(InputMode::Insert),
+                    "map" => Some(InputMode::Normal),
+                    _ => None,
+                };
+                if let Some(m) = mode {
+                    let key_str = fragments[1];
+                    let action_str = fragments[2];
 
-                if let (Some(key_code_mods), Some(action)) = (
-                    Self::parse_key_combo(key_str),
-                    Self::parse_action(action_str),
-                ) {
-                    bindings.mappings.insert(key_code_mods, action);
+                    if let (Some(seq), Some(action)) = (
+                        Self::parse_sequence(key_str),
+                        Self::parse_action(action_str),
+                    ) {
+                        bindings.mappings.insert((m, seq), action);
+                    }
                 }
             }
         }
         Ok(bindings)
     }
 
-    /// Translates key syntax like "<C-d>" -> (KeyCode::Char('d'), KeyModifiers::CONTROL)
-    fn parse_key_combo(key: &str) -> Option<(KeyCode, KeyModifiers)> {
-        if key.starts_with('<') && key.ends_with('>') {
-            let inner = &key[1..key.len() - 1];
-            if inner.starts_with("C-") && inner.len() == 3 {
-                let c = inner.chars().nth(2)?;
-                Some((KeyCode::Char(c), KeyModifiers::CONTROL))
-            } else if inner.starts_with("S-") && inner.len() == 3 {
-                let c = inner.chars().nth(2)?;
-                Some((KeyCode::Char(c), KeyModifiers::SHIFT))
+    pub fn resolve_sequence(&self, mode: InputMode, seq: &[(KeyCode, KeyModifiers)]) -> SequenceResult {
+        if seq.is_empty() {
+            return SequenceResult::NoMatch;
+        }
+
+        // Step 1: Insert Mode standard character entry fallback
+        if mode == InputMode::Insert && seq.len() == 1 {
+            let (code, mods) = seq[0];
+            match code {
+                KeyCode::Char(c) => {
+                    if !mods.contains(KeyModifiers::CONTROL) && !mods.contains(KeyModifiers::ALT) {
+                        return SequenceResult::Complete(AppAction::TypeChar(c));
+                    }
+                }
+                KeyCode::Backspace => {
+                    return SequenceResult::Complete(AppAction::Backspace);
+                }
+                _ => {}
+            }
+        }
+
+        // Step 2: Direct lookup in mappings
+        let exact_match = self.mappings.get(&(mode, seq.to_vec())).copied();
+
+        // Step 3: Prefix scanning
+        let is_prefix = self.mappings.keys().any(|(m, k)| {
+            *m == mode && k.len() > seq.len() && k[..seq.len()] == *seq
+        });
+
+        match (exact_match, is_prefix) {
+            (Some(action), true) => SequenceResult::Ambiguous(action),
+            (Some(action), false) => SequenceResult::Complete(action),
+            (None, true) => SequenceResult::Pending,
+            (None, false) => SequenceResult::NoMatch,
+        }
+    }
+
+    pub fn parse_sequence(seq_str: &str) -> Option<Vec<(KeyCode, KeyModifiers)>> {
+        let mut seq = Vec::new();
+        let mut chars = seq_str.chars().peekable();
+        while let Some(&c) = chars.peek() {
+            if c == '<' {
+                // Find closing '>'
+                let mut combo = String::new();
+                chars.next(); // consume '<'
+                combo.push('<');
+                let mut closed = false;
+                while let Some(nc) = chars.next() {
+                    combo.push(nc);
+                    if nc == '>' {
+                        closed = true;
+                        break;
+                    }
+                }
+                if !closed {
+                    return None;
+                }
+                let key = Self::parse_key_combo_inner(&combo)?;
+                seq.push(key);
             } else {
-                None
+                let c = chars.next()?;
+                let key = if c.is_uppercase() {
+                    (KeyCode::Char(c), KeyModifiers::SHIFT)
+                } else {
+                    (KeyCode::Char(c), KeyModifiers::NONE)
+                };
+                seq.push(key);
+            }
+        }
+        if seq.is_empty() {
+            None
+        } else {
+            Some(seq)
+        }
+    }
+
+    pub fn parse_key_combo(key: &str) -> Option<(KeyCode, KeyModifiers)> {
+        Self::parse_key_combo_inner(key)
+    }
+
+    fn parse_key_combo_inner(key: &str) -> Option<(KeyCode, KeyModifiers)> {
+        if key.starts_with('<') && key.ends_with('>') {
+            let mut inner = &key[1..key.len() - 1];
+            let mut mods = KeyModifiers::NONE;
+
+            loop {
+                if inner.starts_with("C-") && inner.len() > 2 {
+                    mods |= KeyModifiers::CONTROL;
+                    inner = &inner[2..];
+                } else if inner.starts_with("S-") && inner.len() > 2 {
+                    mods |= KeyModifiers::SHIFT;
+                    inner = &inner[2..];
+                } else if inner.starts_with("A-") && inner.len() > 2 {
+                    mods |= KeyModifiers::ALT;
+                    inner = &inner[2..];
+                } else {
+                    break;
+                }
+            }
+
+            match inner {
+                "Enter" => Some((KeyCode::Enter, mods)),
+                "Esc" => Some((KeyCode::Esc, mods)),
+                "Up" => Some((KeyCode::Up, mods)),
+                "Down" => Some((KeyCode::Down, mods)),
+                "Left" => Some((KeyCode::Left, mods)),
+                "Right" => Some((KeyCode::Right, mods)),
+                "BS" | "Backspace" => Some((KeyCode::Backspace, mods)),
+                "Tab" => Some((KeyCode::Tab, mods)),
+                "PageUp" | "PgUp" => Some((KeyCode::PageUp, mods)),
+                "PageDown" | "PgDn" => Some((KeyCode::PageDown, mods)),
+                _ => {
+                    if inner.len() == 1 {
+                        let c = inner.chars().next()?;
+                        Some((KeyCode::Char(c), mods))
+                    } else {
+                        None
+                    }
+                }
             }
         } else {
             let c = key.chars().next()?;
@@ -251,6 +413,9 @@ impl KeyBindings {
             "ScrollToTop" => Some(AppAction::ScrollToTop),
             "ScrollToBottom" => Some(AppAction::ScrollToBottom),
             "ToggleViewMode" => Some(AppAction::ToggleViewMode),
+            "ToggleFuzzyFinder" => Some(AppAction::ToggleFuzzyFinder),
+            "ConfirmSelection" => Some(AppAction::ConfirmSelection),
+            "DismissFinder" => Some(AppAction::DismissFinder),
             _ => None,
         }
     }
@@ -258,44 +423,70 @@ impl KeyBindings {
     /// Returns the human-readable shortcut string bound to an action,
     /// formatted strictly in standard Vimrc notation (e.g., "<C-d>", "<S-g>", "q").
     pub fn get_shortcut_string(&self, action: AppAction) -> String {
-        for (key, act) in &self.mappings {
+        for ((mode, seq), act) in &self.mappings {
+            if *act == action && *mode == InputMode::Normal {
+                return Self::format_sequence_vim(seq);
+            }
+        }
+        for ((_, seq), act) in &self.mappings {
             if *act == action {
-                return Self::format_shortcut_vim(key.0, key.1);
+                return Self::format_sequence_vim(seq);
             }
         }
         "Unbound".to_string()
     }
 
+    fn format_sequence_vim(seq: &[(KeyCode, KeyModifiers)]) -> String {
+        seq.iter()
+            .map(|&(code, mods)| Self::format_shortcut_vim(code, mods))
+            .collect::<Vec<String>>()
+            .join("")
+    }
+
     /// Formats KeyCodes and modifiers back into standard Vim notation.
     fn format_shortcut_vim(code: KeyCode, mods: KeyModifiers) -> String {
-        let has_ctrl = mods.contains(KeyModifiers::CONTROL);
-        let has_shift = mods.contains(KeyModifiers::SHIFT);
-
-        if has_ctrl {
-            if let KeyCode::Char(c) = code {
-                return format!("<C-{}>", c);
-            }
+        let mut parts = Vec::new();
+        if mods.contains(KeyModifiers::CONTROL) {
+            parts.push("C-");
+        }
+        if mods.contains(KeyModifiers::ALT) {
+            parts.push("A-");
+        }
+        if mods.contains(KeyModifiers::SHIFT) {
+            parts.push("S-");
         }
 
-        if has_shift {
-            if let KeyCode::Char(c) = code {
-                return format!("<S-{}>", c.to_ascii_lowercase());
+        if !parts.is_empty() {
+            let inner = match code {
+                KeyCode::Char(c) => c.to_string(),
+                KeyCode::Enter => "Enter".to_string(),
+                KeyCode::Esc => "Esc".to_string(),
+                KeyCode::Up => "Up".to_string(),
+                KeyCode::Down => "Down".to_string(),
+                KeyCode::Left => "Left".to_string(),
+                KeyCode::Right => "Right".to_string(),
+                KeyCode::Backspace => "BS".to_string(),
+                KeyCode::Tab => "Tab".to_string(),
+                KeyCode::PageUp => "PgUp".to_string(),
+                KeyCode::PageDown => "PgDn".to_string(),
+                _ => "?".to_string(),
+            };
+            format!("<{}{}>", parts.join(""), inner)
+        } else {
+            match code {
+                KeyCode::Char(c) => c.to_string(),
+                KeyCode::Esc => "Esc".to_string(),
+                KeyCode::Enter => "Enter".to_string(),
+                KeyCode::Tab => "Tab".to_string(),
+                KeyCode::Backspace => "Backspace".to_string(),
+                KeyCode::Left => "Left".to_string(),
+                KeyCode::Right => "Right".to_string(),
+                KeyCode::Up => "Up".to_string(),
+                KeyCode::Down => "Down".to_string(),
+                KeyCode::PageUp => "PgUp".to_string(),
+                KeyCode::PageDown => "PgDn".to_string(),
+                _ => "?".to_string(),
             }
-        }
-
-        match code {
-            KeyCode::Char(c) => c.to_string(),
-            KeyCode::Esc => "Esc".to_string(),
-            KeyCode::Enter => "Enter".to_string(),
-            KeyCode::Tab => "Tab".to_string(),
-            KeyCode::Backspace => "Backspace".to_string(),
-            KeyCode::Left => "Left".to_string(),
-            KeyCode::Right => "Right".to_string(),
-            KeyCode::Up => "Up".to_string(),
-            KeyCode::Down => "Down".to_string(),
-            KeyCode::PageUp => "PgUp".to_string(),
-            KeyCode::PageDown => "PgDn".to_string(),
-            _ => "?".to_string(),
         }
     }
 }
@@ -314,6 +505,142 @@ impl AppAction {
             AppAction::ScrollToTop => "Jump to Top of File",
             AppAction::ScrollToBottom => "Jump to Bottom of File",
             AppAction::ToggleViewMode => "Toggle Hex / Plain Text",
+            AppAction::ToggleFuzzyFinder => "Toggle Fuzzy File Finder",
+            AppAction::ConfirmSelection => "Confirm File Selection",
+            AppAction::DismissFinder => "Dismiss Fuzzy Finder",
+            AppAction::TypeChar(_) => "Type Character",
+            AppAction::Backspace => "Delete Character",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_key_combo_special_keys() {
+        // Special keys without modifiers
+        assert_eq!(
+            KeyBindings::parse_key_combo("<Enter>"),
+            Some((KeyCode::Enter, KeyModifiers::NONE))
+        );
+        assert_eq!(
+            KeyBindings::parse_key_combo("<Esc>"),
+            Some((KeyCode::Esc, KeyModifiers::NONE))
+        );
+        assert_eq!(
+            KeyBindings::parse_key_combo("<Up>"),
+            Some((KeyCode::Up, KeyModifiers::NONE))
+        );
+        assert_eq!(
+            KeyBindings::parse_key_combo("<Down>"),
+            Some((KeyCode::Down, KeyModifiers::NONE))
+        );
+        assert_eq!(
+            KeyBindings::parse_key_combo("<BS>"),
+            Some((KeyCode::Backspace, KeyModifiers::NONE))
+        );
+        assert_eq!(
+            KeyBindings::parse_key_combo("<Backspace>"),
+            Some((KeyCode::Backspace, KeyModifiers::NONE))
+        );
+        assert_eq!(
+            KeyBindings::parse_key_combo("<Tab>"),
+            Some((KeyCode::Tab, KeyModifiers::NONE))
+        );
+    }
+
+    #[test]
+    fn test_parse_key_combo_modifiers() {
+        // Simple keys with modifiers
+        assert_eq!(
+            KeyBindings::parse_key_combo("<C-p>"),
+            Some((KeyCode::Char('p'), KeyModifiers::CONTROL))
+        );
+        assert_eq!(
+            KeyBindings::parse_key_combo("<S-k>"),
+            Some((KeyCode::Char('k'), KeyModifiers::SHIFT))
+        );
+        assert_eq!(
+            KeyBindings::parse_key_combo("<A-x>"),
+            Some((KeyCode::Char('x'), KeyModifiers::ALT))
+        );
+
+        // Special keys with modifiers
+        assert_eq!(
+            KeyBindings::parse_key_combo("<C-Enter>"),
+            Some((KeyCode::Enter, KeyModifiers::CONTROL))
+        );
+        assert_eq!(
+            KeyBindings::parse_key_combo("<C-BS>"),
+            Some((KeyCode::Backspace, KeyModifiers::CONTROL))
+        );
+    }
+
+    #[test]
+    fn test_parse_key_combo_plain_keys() {
+        assert_eq!(
+            KeyBindings::parse_key_combo("q"),
+            Some((KeyCode::Char('q'), KeyModifiers::NONE))
+        );
+        assert_eq!(
+            KeyBindings::parse_key_combo("G"),
+            Some((KeyCode::Char('G'), KeyModifiers::SHIFT))
+        );
+    }
+
+    #[test]
+    fn test_multi_modifier_loop_parsing() {
+        assert_eq!(
+            KeyBindings::parse_key_combo("<C-S-A-Esc>"),
+            Some((KeyCode::Esc, KeyModifiers::CONTROL | KeyModifiers::SHIFT | KeyModifiers::ALT))
+        );
+        assert_eq!(
+            KeyBindings::parse_key_combo("<C-A-x>"),
+            Some((KeyCode::Char('x'), KeyModifiers::CONTROL | KeyModifiers::ALT))
+        );
+    }
+
+    #[test]
+    fn test_multi_key_sequence_parsing_and_resolution() {
+        let bindings = KeyBindings::default();
+        let gg_seq = KeyBindings::parse_sequence("gg").unwrap();
+        assert_eq!(gg_seq.len(), 2);
+        assert_eq!(gg_seq[0], (KeyCode::Char('g'), KeyModifiers::NONE));
+        assert_eq!(gg_seq[1], (KeyCode::Char('g'), KeyModifiers::NONE));
+
+        let res = bindings.resolve_sequence(InputMode::Normal, &gg_seq);
+        assert_eq!(res, SequenceResult::Complete(AppAction::ScrollToTop));
+
+        // Test prefix scanning
+        let g_only = vec![(KeyCode::Char('g'), KeyModifiers::NONE)];
+        let res_g = bindings.resolve_sequence(InputMode::Normal, &g_only);
+        assert_eq!(res_g, SequenceResult::Pending);
+    }
+
+    #[test]
+    fn test_insert_mode_fallback_priority() {
+        let bindings = KeyBindings::default();
+        
+        // Typing standard character 'a' in insert mode has fallback priority
+        let seq_a = vec![(KeyCode::Char('a'), KeyModifiers::NONE)];
+        let res_a = bindings.resolve_sequence(InputMode::Insert, &seq_a);
+        assert_eq!(res_a, SequenceResult::Complete(AppAction::TypeChar('a')));
+
+        // Shift-A in insert mode
+        let seq_shift_a = vec![(KeyCode::Char('A'), KeyModifiers::SHIFT)];
+        let res_shift_a = bindings.resolve_sequence(InputMode::Insert, &seq_shift_a);
+        assert_eq!(res_shift_a, SequenceResult::Complete(AppAction::TypeChar('A')));
+
+        // Backspace
+        let seq_bs = vec![(KeyCode::Backspace, KeyModifiers::NONE)];
+        let res_bs = bindings.resolve_sequence(InputMode::Insert, &seq_bs);
+        assert_eq!(res_bs, SequenceResult::Complete(AppAction::Backspace));
+
+        // Command like Esc should not be fallback, but resolved from mappings
+        let seq_esc = vec![(KeyCode::Esc, KeyModifiers::NONE)];
+        let res_esc = bindings.resolve_sequence(InputMode::Insert, &seq_esc);
+        assert_eq!(res_esc, SequenceResult::Complete(AppAction::DismissFinder));
     }
 }

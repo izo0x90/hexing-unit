@@ -30,6 +30,18 @@ struct Args {
     /// Run in standard CLI output/hex dump mode instead of starting the TUI
     #[arg(short, long)]
     cli: bool,
+
+    /// Minimum width of the preview pane in the fuzzy file picker
+    #[arg(long, value_name = "WIDTH")]
+    picker_min_width: Option<u16>,
+
+    /// Patterns to ignore during file search
+    #[arg(long, value_name = "PATTERN")]
+    picker_ignore: Vec<String>,
+
+    /// Disable use of .gitignore files
+    #[arg(long)]
+    no_gitignore: bool,
 }
 
 /// Parses size strings (e.g., "100MB", "2GB", "50KB", "104857600") into bytes (u64).
@@ -69,22 +81,29 @@ fn run_cli_stub(file_path: PathBuf, capacity: usize) -> std::io::Result<()> {
     Ok(())
 }
 
-fn run_tui(file_path: PathBuf, capacity: usize) -> std::io::Result<()> {
+fn run_tui(
+    file_path: PathBuf,
+    capacity: usize,
+    picker_config: hexing_unit::config::PickerConfig,
+) -> std::io::Result<()> {
     let terminal = ratatui::init();
     let file = OpenOptions::new().read(true).open(&file_path)?;
     let buff_file = BufferedFile::new(file, capacity);
     let buff_view = BufferedFileView::new(buff_file, DEFAULT_LINE_LEN)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
-    let result = ui::UIApp::new(Some(buff_view), Some(file_path))
+    let result = ui::UIApp::new(Some(buff_view), Some(file_path), picker_config, capacity)
         .load_theme("./assets/shades_of_purple.vim")?
         .run(terminal);
     ratatui::restore();
     result
 }
 
-fn run_tui_welcome() -> std::io::Result<()> {
+fn run_tui_welcome(picker_config: hexing_unit::config::PickerConfig) -> std::io::Result<()> {
     let terminal = ratatui::init();
-    let result = ui::UIApp::new(None, None)
+    let free_mem = get_free_system_memory().unwrap_or(FALLBACK_FREE_MEM_LIMIT);
+    let target_size = (free_mem as f64 * DEFAULT_FREE_MEM_PERCENTAGE) as u64;
+    let capacity_bytes = std::cmp::max(MIN_SENSIBLE_BUFFER_SIZE, target_size) as usize;
+    let result = ui::UIApp::new(None, None, picker_config, capacity_bytes)
         .load_theme("./assets/shades_of_purple.vim")?
         .run(terminal);
     ratatui::restore();
@@ -118,9 +137,14 @@ fn ui_test() -> std::io::Result<()> {
     let file = OpenOptions::new().read(true).open(&file_path).unwrap();
     let mut buff_file = BufferedFile::new(file, DEBUG_LINE_LEN * 10);
     let mut buff_view = BufferedFileView::new(buff_file, DEBUG_LINE_LEN).unwrap();
-    let result = ui::UIApp::new(Some(buff_view), Some(file_path))
-        .load_theme("./assets/shades_of_purple.vim")?
-        .run(terminal);
+    let result = ui::UIApp::new(
+        Some(buff_view),
+        Some(file_path),
+        hexing_unit::config::PickerConfig::default(),
+        DEBUG_LINE_LEN * 10,
+    )
+    .load_theme("./assets/shades_of_purple.vim")?
+    .run(terminal);
     ratatui::restore();
     Ok(())
 }
@@ -179,6 +203,17 @@ fn view_test() {
 fn main() -> std::io::Result<()> {
     let args = Args::parse();
 
+    let mut picker_config = hexing_unit::config::PickerConfig::default();
+    if let Some(min_width) = args.picker_min_width {
+        picker_config.min_preview_width = min_width;
+    }
+    if !args.picker_ignore.is_empty() {
+        picker_config.ignore_patterns = args.picker_ignore.clone();
+    }
+    if args.no_gitignore {
+        picker_config.use_gitignore = false;
+    }
+
     if let Some(file_path) = args.file_path {
         // 1. Validate file exists and read its size
         let file_metadata = std::fs::metadata(&file_path)?;
@@ -200,14 +235,14 @@ fn main() -> std::io::Result<()> {
         if args.cli {
             run_cli_stub(file_path, final_capacity)?;
         } else {
-            run_tui(file_path, final_capacity)?;
+            run_tui(file_path, final_capacity, picker_config)?;
         }
     } else {
         if args.cli {
             eprintln!("Error: CLI hex dump mode requires a file path argument.");
             std::process::exit(1);
         } else {
-            run_tui_welcome()?;
+            run_tui_welcome(picker_config)?;
         }
     }
 
