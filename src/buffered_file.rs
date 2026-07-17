@@ -9,6 +9,54 @@ use crate::{Error, Result};
 
 // TODO: (Hristo) Figure out what actually needs to be pub for this to be used as stand alone crate
 
+pub mod size {
+    pub const KB: u64 = 1024;
+    pub const MB: u64 = KB * 1024;
+    pub const GB: u64 = MB * 1024;
+    pub const TB: u64 = GB * 1024;
+
+    pub fn parse_size(size_str: &str) -> Option<u64> {
+        let s = size_str.trim().to_uppercase();
+        if s.ends_with("TB") {
+            s.strip_suffix("TB")?
+                .parse::<f64>()
+                .ok()
+                .map(|val| (val * TB as f64) as u64)
+        } else if s.ends_with("GB") {
+            s.strip_suffix("GB")?
+                .parse::<f64>()
+                .ok()
+                .map(|val| (val * GB as f64) as u64)
+        } else if s.ends_with("MB") {
+            s.strip_suffix("MB")?
+                .parse::<f64>()
+                .ok()
+                .map(|val| (val * MB as f64) as u64)
+        } else if s.ends_with("KB") {
+            s.strip_suffix("KB")?
+                .parse::<f64>()
+                .ok()
+                .map(|val| (val * KB as f64) as u64)
+        } else {
+            s.parse::<u64>().ok()
+        }
+    }
+
+    pub fn format_size(bytes: u64) -> String {
+        if bytes >= TB {
+            format!("{:.2} TB", bytes as f64 / TB as f64)
+        } else if bytes >= GB {
+            format!("{:.2} GB", bytes as f64 / GB as f64)
+        } else if bytes >= MB {
+            format!("{:.2} MB", bytes as f64 / MB as f64)
+        } else if bytes >= KB {
+            format!("{:.2} KB", bytes as f64 / KB as f64)
+        } else {
+            format!("{} B", bytes)
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct BufferedFile {
     file: File,
@@ -61,6 +109,20 @@ impl BufferedFile {
         self.buffer.copy_within(overlap_range, dest_usize);
 
         Ok(())
+    }
+
+    #[inline(always)]
+    fn read_fill_buffer(file: &mut File, buf: &mut [u8]) -> std::io::Result<usize> {
+        let mut bytes_read = 0;
+        while bytes_read < buf.len() {
+            match file.read(&mut buf[bytes_read..]) {
+                Ok(0) => break,
+                Ok(n) => bytes_read += n,
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(bytes_read)
     }
 
     fn update_after_read(&mut self, size: usize, buffer_start_offset_in_file: u64) {
@@ -170,7 +232,7 @@ impl BufferedFile {
         let mut bytes_read: usize = 0;
         if !new_data_range.is_empty() {
             self.file.seek(SeekFrom::Start(offset_in_file))?;
-            bytes_read = self.file.read(new_data_range)?;
+            bytes_read = Self::read_fill_buffer(&mut self.file, new_data_range)?;
         }
 
         let overlap_size_usize: usize = overlap_size.try_into()?;
@@ -222,7 +284,7 @@ impl BufferedFile {
 
     pub fn load_next(&mut self) -> Result<ReadMeta> {
         let file_offset_before_read = self.file.stream_position()?;
-        let bytes_read = self.file.read(&mut self.buffer)?;
+        let bytes_read = Self::read_fill_buffer(&mut self.file, &mut self.buffer)?;
         self.update_after_read(bytes_read, file_offset_before_read);
         Ok(ReadMeta {
             bytes_read,

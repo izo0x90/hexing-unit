@@ -24,12 +24,16 @@
           },
           "use_gitignore": {
             "type": "boolean"
+          },
+          "match_limit": {
+            "type": "integer"
           }
         },
         "required": [
           "min_preview_width",
           "ignore_patterns",
-          "use_gitignore"
+          "use_gitignore",
+          "match_limit"
         ]
       },
       "inputs": null,
@@ -120,7 +124,7 @@
       "implements_id": null,
       "description": "Processes keyboard events and returns true if the keystroke was consumed",
       "status": "new",
-      "stage": "plan_approved",
+      "stage": "implemented",
       "location": null,
       "properties": null,
       "inputs": {
@@ -178,11 +182,11 @@
     },
     "fuzzy_finder_component": {
       "id": "fuzzy_finder_component",
-      "name": "Fuzzy Finder Component",
+      "name": "Picker Component",
       "type": "class",
       "parent_id": null,
       "implements_id": null,
-      "description": "Stateful workspace file search and side-by-side hex preview component",
+      "description": "Stateful Telescope-style popup modal component (src/picker.rs) that manages searches, custom list results, and live 1KB previews for files and grep matches.",
       "status": "modifying",
       "stage": "implemented",
       "location": null,
@@ -195,10 +199,11 @@
           "cursor": {
             "type": "integer"
           },
-          "results": {
+          "items": {
             "type": "array",
             "items": {
-              "type": "string"
+              "type": "object",
+              "title": "picker_item"
             }
           },
           "active": {
@@ -228,32 +233,12 @@
                 "type": "null"
               }
             ]
-          },
-          "file_picker": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "selected_file": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
           }
         },
         "required": [
           "query",
           "cursor",
-          "results",
+          "items",
           "active",
           "preview_mode"
         ]
@@ -293,7 +278,7 @@
       "implements_id": "component_handle_key",
       "description": "Stateful key handler that implements component_handle_key for the centered Telescope-style fuzzy finder overlay",
       "status": "modifying",
-      "stage": "plan_approved",
+      "stage": "implemented",
       "location": null,
       "properties": null,
       "inputs": null,
@@ -557,33 +542,20 @@
       "properties": {
         "type": "object",
         "properties": {
-          "exit": {
-            "type": "boolean"
-          },
-          "is_dirty": {
-            "type": "boolean"
-          },
-          "active_view": {
-            "type": "string"
-          },
-          "input_mode": {
-            "type": "object",
-            "title": "input_mode"
-          },
           "cols": {
             "type": "integer"
           },
           "rows": {
             "type": "integer"
+          },
+          "file_size": {
+            "type": "integer"
           }
         },
         "required": [
-          "exit",
-          "is_dirty",
-          "active_view",
-          "input_mode",
           "cols",
-          "rows"
+          "rows",
+          "file_size"
         ]
       },
       "inputs": null,
@@ -592,19 +564,19 @@
       "implementation_spec": null,
       "modification_tasks": [
         {
-          "task": "Add `input_mode: &'a mut InputMode` field to the `AppContext` struct in `src/ui.rs`.",
+          "task": "Add `pub file_size: u64` and `pub input_mode: &'a mut InputMode` to the `AppContext<'a>` struct in `src/ui.rs`.",
           "completed": true
         },
         {
-          "task": "Update `AppContext` creation inside `UIApp::handle_events` to pass a mutable reference to `UIApp`'s active `input_mode` field.",
+          "task": "Update the creation of `AppContext` inside `UIApp::dispatch_action` in `src/ui.rs` to pass the actual active file size (derived from the active layer's `BufferedFileView`, or 0 if none) and a mutable reference of `self.input_mode`.",
           "completed": true
         },
         {
-          "task": "Propagate the updated `AppContext` containing the active `input_mode` mutable reference to all component `handle_key_event` and `handle_action` calls.",
+          "task": "Update all instantiations of `AppContext` in `src/picker.rs` unit tests to include mock `file_size` and a mutable reference to a local mock `InputMode` variable so that they compile successfully.",
           "completed": true
         },
         {
-          "task": "Write a unit test verifying that modifications to `input_mode` through `AppContext` correctly persist back to the core app context state.",
+          "task": "Write a unit test in `src/ui.rs` or `src/picker.rs` confirming that updating `input_mode` via `AppContext` mutates the underlying `InputMode` state correctly.",
           "completed": true
         }
       ]
@@ -758,9 +730,9 @@
       "type": "data_object",
       "parent_id": null,
       "implements_id": null,
-      "description": "Stateful search query, match offsets array, active match index, and pagination boundary offsets for the inside-file grep search feature",
+      "description": "Stateful search query, matches array of GrepMatch, active match index, and pagination boundary flags for the inside-file grep search feature.",
       "status": "modifying",
-      "stage": "declared",
+      "stage": "implemented",
       "location": null,
       "properties": {
         "type": "object",
@@ -771,20 +743,32 @@
           "matches": {
             "type": "array",
             "items": {
-              "type": "integer"
+              "type": "object",
+              "title": "grep_match"
             }
           },
           "active_match_index": {
-            "type": "integer"
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "is_searching": {
             "type": "boolean"
           },
-          "window_start_offset": {
-            "type": "integer"
-          },
-          "window_end_offset": {
-            "type": "integer"
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "has_more_forward": {
             "type": "boolean"
@@ -796,10 +780,7 @@
         "required": [
           "query",
           "matches",
-          "active_match_index",
           "is_searching",
-          "window_start_offset",
-          "window_end_offset",
           "has_more_forward",
           "has_more_backward"
         ]
@@ -811,11 +792,15 @@
       "modification_tasks": [
         {
           "task": "Define the GrepSearchState struct inside the application's configuration or component state (src/config.rs) with query, matches, and active_match_index.",
-          "completed": false
+          "completed": true
         },
         {
           "task": "Implement Default for GrepSearchState to initialize search state as empty.",
-          "completed": false
+          "completed": true
+        },
+        {
+          "task": "Add the pub error: Option<String> field to GrepSearchState struct in src/config.rs and initialize it as None in Default.",
+          "completed": true
         }
       ]
     },
@@ -823,11 +808,11 @@
       "id": "grep_engine_search",
       "name": "Grep Engine Search",
       "type": "function",
-      "parent_id": null,
+      "parent_id": "grep_search_engine",
       "implements_id": null,
       "description": "SIMD-optimized content search across giant files using fff_search GrepEngine",
       "status": "new",
-      "stage": "plan_approved",
+      "stage": "implemented",
       "location": null,
       "properties": null,
       "inputs": {
@@ -836,27 +821,33 @@
           "file_path": {
             "type": "string"
           },
-          "query": {
+          "query_str": {
             "type": "string"
+          },
+          "cursor_offset": {
+            "type": "integer"
+          },
+          "match_limit": {
+            "type": "integer"
           }
         },
         "required": [
           "file_path",
-          "query"
+          "query_str",
+          "cursor_offset",
+          "match_limit"
         ]
       },
       "outputs": {
         "type": "object",
         "properties": {
-          "offsets": {
-            "type": "array",
-            "items": {
-              "type": "integer"
-            }
+          "result": {
+            "type": "object",
+            "title": "GrepSearchResult"
           }
         },
         "required": [
-          "offsets"
+          "result"
         ]
       },
       "side_effects": [
@@ -869,11 +860,15 @@
       "modification_tasks": [
         {
           "task": "Import fff_search::grep::{GrepEngine, GrepOptions} in src/ui.rs or a dedicated search module.",
-          "completed": false
+          "completed": true
         },
         {
           "task": "Implement a search_file helper function wrapping GrepEngine::new().search_file() to return a list of matching offsets.",
-          "completed": false
+          "completed": true
+        },
+        {
+          "task": "Update GrepSearchEngine::search_file in src/search.rs to transmit the direct Result<GrepSearchResult> over the Sender channel, completely eliminating flat tuple conversions.",
+          "completed": true
         }
       ]
     },
@@ -884,8 +879,8 @@
       "parent_id": "ui_app",
       "implements_id": null,
       "description": "Routes / and match navigation keys (n/N), triggers GrepEngine, updates cursor offset, and slides BufferedFileView",
-      "status": "new",
-      "stage": "arch_approved",
+      "status": "modifying",
+      "stage": "implemented",
       "location": null,
       "properties": null,
       "inputs": {
@@ -944,36 +939,22 @@
         "logic_steps": [
           {
             "sequence": 1,
-            "name": "Intercept Forward Slash",
-            "description": "Pressing / opens the query status-line input and grabs keyboard focus",
+            "name": "Spawning search triggers",
+            "description": "invoke centralized `spawn_background_search` helper with query and load offset.",
             "algorithm": null,
             "complexity": null
           },
           {
             "sequence": 2,
-            "name": "Submit Grep Query",
-            "description": "Typing characters and pressing Enter launches Grep Engine Search on the active file",
+            "name": "Background Polling Event",
+            "description": "poll Result<GrepSearchResult> via direct channel and handle match jumps/highlighting.",
             "algorithm": null,
             "complexity": null
           },
           {
             "sequence": 3,
-            "name": "Populate Matches Array",
-            "description": "Clear existing grep search state matches, load new matches, set active_match_index to 0, and jump cursor to the first match",
-            "algorithm": null,
-            "complexity": null
-          },
-          {
-            "sequence": 4,
-            "name": "Navigate Matches",
-            "description": "Pressing n/N increments/decrements the match index with loop-around clamps and repositions the cursor offset",
-            "algorithm": null,
-            "complexity": null
-          },
-          {
-            "sequence": 5,
-            "name": "Slide Viewport Window",
-            "description": "Trigger ensure_cursor_visible() on BufferedFileView to reload and center the viewport window on the active match",
+            "name": "UI status rendering",
+            "description": "Format and display [index/total] and errors directly in normal mode status line.",
             "algorithm": null,
             "complexity": null
           }
@@ -982,44 +963,20 @@
       },
       "modification_tasks": [
         {
-          "task": "Add Search, NextMatch, PrevMatch, CancelSearch, and ToggleMatchesPicker variants to the AppAction enum in src/config.rs and map their defaults in KeyBindings::default() (<C-c> for cancel, g/ for matches picker).",
-          "completed": false
+          "task": "Create or refactor centralized `spawn_background_search` helper inside `UIApp` in `src/ui.rs` accepting the search query and viewport offset.",
+          "completed": true
         },
         {
-          "task": "Implement match_limit parameter in PickerConfig and expose command-line flag --match-limit in src/main.rs.",
-          "completed": false
+          "task": "Poll `Result<GrepSearchResult>` via the `grep_receiver` channel in `UIApp::handle_key` or main event loop, and transition footer/status state to normal, handling highlighting and jumping to matches.",
+          "completed": true
         },
         {
-          "task": "Extend UIApp in src/ui.rs to hold the stateful GrepSearchState.",
-          "completed": false
+          "task": "Update normal mode status line formatting to dynamically render search stats `[index/total]` and display any search/engine errors gracefully.",
+          "completed": true
         },
         {
-          "task": "Implement bottom status-line interceptor in UIApp::handle_events to render the interactive input field in the footer when '/' is pressed.",
-          "completed": false
-        },
-        {
-          "task": "Implement background thread spawner wrapping GrepEngine::search_file with Arc<AtomicBool> cancel tokens and std::sync::mpsc::channel.",
-          "completed": false
-        },
-        {
-          "task": "Implement the symmetric 'Limit + 1' (L/2 + 1) bidirectional search logic inside the background thread.",
-          "completed": false
-        },
-        {
-          "task": "Add a non-blocking poll receiver in UIApp::handle_events (running on tick) that consumes results, jumps the cursor, and calls ensure_cursor_visible().",
-          "completed": false
-        },
-        {
-          "task": "Implement sequential match navigation for 'n' and 'N' keys, triggering background lazy page-loads when crossing loaded boundaries.",
-          "completed": false
-        },
-        {
-          "task": "Implement AppAction::CancelSearch (<C-c>) logic to abort any active background thread and completely clear highlights/overlays.",
-          "completed": false
-        },
-        {
-          "task": "Integrate 'g/' matches modal renderer inside src/fuzzy_finder.rs with '▲ Load Previous' and '▼ Load Next' sentinel elements.",
-          "completed": false
+          "task": "Implement unit tests verifying that search trigger and navigation (n/N) behaves correctly under various boundary conditions, keeping cursor offset synchronized.",
+          "completed": true
         }
       ]
     },
@@ -1135,17 +1092,6 @@
             "type": "object",
             "title": "AppAction"
           },
-          "file_view": {
-            "anyOf": [
-              {
-                "type": "object",
-                "title": "BufferedFileView"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "ctx": {
             "type": "object",
             "title": "AppContext"
@@ -1171,19 +1117,19 @@
       "implementation_spec": null,
       "modification_tasks": [
         {
-          "task": "Add the `handle_action(&mut self, action: &AppAction, file_view: Option<&mut BufferedFileView>, ctx: &mut AppContext) -> crate::Result<bool>` method signature to the `Component` trait in `src/ui.rs`.",
+          "task": "Define the abstract method `handle_action(&mut self, action: &AppAction, file_view: Option<&mut BufferedFileView>, ctx: &mut AppContext) -> crate::Result<bool>` on the `Component` trait in `src/ui.rs`.",
           "completed": true
         },
         {
-          "task": "Provide default implementations or implement `handle_action` across all components (`WelcomeComponent`, `HexViewComponent`, `PlainTextViewComponent`, and `FuzzyFinderComponent`).",
+          "task": "Update the `Component` trait implementation for `WelcomeComponent` in `src/welcome.rs` to match the `handle_action` signature and return `Ok(false)`.",
           "completed": true
         },
         {
-          "task": "Refactor key handling in components to delegate logic execution to the newly created `handle_action` method where appropriate, decoupling raw key events from abstract actions.",
+          "task": "Update the `Component` trait implementation for `PickerComponent` in `src/picker.rs` to match the revised `handle_action` signature with updated `AppContext` containing `input_mode` and `file_size`.",
           "completed": true
         },
         {
-          "task": "Write unit tests verifying that invoking `handle_action` on components results in expected state mutations and correct boolean consumption returns.",
+          "task": "Update `HexViewComponent` and `PlainTextViewComponent` in `src/ui.rs` to implement `Component` with the updated signature.",
           "completed": true
         }
       ]
@@ -1241,31 +1187,579 @@
       },
       "modification_tasks": [
         {
-          "task": "Implement `handle_action` for `FuzzyFinderComponent` in `src/fuzzy_finder.rs` supporting actions: `TypeChar(c)`, `Backspace`, `MoveCursorUp`, `MoveCursorDown`, `ConfirmSelection`, and `DismissFinder`.",
+          "task": "Implement/update `handle_action` for `PickerComponent` in `src/picker.rs` supporting actions: `TypeChar`, `Backspace`, `MoveCursorUp`, `MoveCursorDown`, `ConfirmSelection`, and `DismissFinder`.",
           "completed": true
         },
         {
-          "task": "For `TypeChar(c)`, append `c` to the `query` search string, reset the cursor to 0 (exclusive text capture postcondition), update search, and refresh preview.",
+          "task": "On `TypeChar(c)`, append `c` to the search `query` and reset `cursor` to 0 to satisfy the `exclusive_text_capture` postcondition, then refresh results and preview.",
           "completed": true
         },
         {
-          "task": "For `Backspace`, pop a char from `query`, reset the cursor to 0, update search, and refresh preview.",
+          "task": "On `Backspace`, pop a char from `query`, reset `cursor` to 0, and refresh results and preview.",
           "completed": true
         },
         {
-          "task": "For `MoveCursorUp` and `MoveCursorDown`, safely increment/decrement `cursor`, ensuring it remains clamped to `[0..results.len())` (cursor bounds safety precondition).",
+          "task": "On `MoveCursorUp` and `MoveCursorDown`, increment or decrement `cursor` ensuring it remains strictly clamped within `[0..items.len())` to satisfy the `cursor_bounds_safety` precondition.",
           "completed": true
         },
         {
-          "task": "For file preview loading, verify that live previews read at most 1KB of data from disk using `OpenOptions` and `BufferedFile` with 1024-byte capacity (zero allocation preview state invariant).",
+          "task": "In live file previews inside `src/picker.rs`, ensure at most 1KB of data is read from disk to satisfy the `zero_allocation_preview` state invariant.",
           "completed": true
         },
         {
-          "task": "Refactor `FuzzyFinderComponent::handle_key_event` to delegate resolved actions directly to `handle_action` to handle inputs uniformly.",
+          "task": "Refactor any direct input handling in `PickerComponent` to delegate resolved actions to `handle_action`.",
           "completed": true
         },
         {
-          "task": "Write unit tests specifically verifying cursor bounds clamping, 1KB limit on preview loads, and query text appending/backspacing.",
+          "task": "Add/update unit tests in `src/picker.rs` asserting cursor boundary clamps, 1KB max preview loading limit, and proper query accumulation.",
+          "completed": true
+        }
+      ]
+    },
+    "grep_match": {
+      "id": "grep_match",
+      "name": "Grep Match",
+      "type": "data_object",
+      "parent_id": null,
+      "implements_id": null,
+      "description": "Structure representing a single content match in an in-file grep search, with starting/ending absolute byte offsets and a contextual text preview snippet.",
+      "status": "new",
+      "stage": "implemented",
+      "location": null,
+      "properties": {
+        "type": "object",
+        "properties": {
+          "file_path": {
+            "type": "string"
+          },
+          "start": {
+            "type": "integer"
+          },
+          "end": {
+            "type": "integer"
+          },
+          "preview": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "file_path",
+          "start",
+          "end",
+          "preview"
+        ]
+      },
+      "inputs": null,
+      "outputs": null,
+      "side_effects": [],
+      "implementation_spec": null,
+      "modification_tasks": []
+    },
+    "picker_item": {
+      "id": "picker_item",
+      "name": "Picker Item",
+      "type": "data_object",
+      "parent_id": null,
+      "implements_id": null,
+      "description": "Enum representing either a workspace file path or an in-file grep search match, with helper methods for target path resolution and list item display strings.",
+      "status": "new",
+      "stage": "implemented",
+      "location": null,
+      "properties": {
+        "type": "object",
+        "properties": {
+          "is_file": {
+            "type": "boolean"
+          },
+          "file_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "relative_display": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "grep_match": {
+            "anyOf": [
+              {
+                "type": "object",
+                "title": "grep_match"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "is_file"
+        ]
+      },
+      "inputs": null,
+      "outputs": null,
+      "side_effects": [],
+      "implementation_spec": null,
+      "modification_tasks": []
+    },
+    "search_module": {
+      "id": "search_module",
+      "name": "Search Backend Module",
+      "type": "module",
+      "parent_id": null,
+      "implements_id": null,
+      "description": "The headless core search module (src/search.rs) that manages query parsing, Case-Folding, Vim-style modifier suffixes, and asynchronous limit-capped content scanning.",
+      "status": "new",
+      "stage": "implemented",
+      "location": null,
+      "properties": null,
+      "inputs": null,
+      "outputs": null,
+      "side_effects": [],
+      "implementation_spec": null,
+      "modification_tasks": []
+    },
+    "parsed_search_query": {
+      "id": "parsed_search_query",
+      "name": "Parsed Search Query",
+      "type": "data_object",
+      "parent_id": "search_module",
+      "implements_id": null,
+      "description": "Structure representing a compiled search query, translated from raw input patterns with Vim-style suffixes (\\c, \\C) and smart-case rules into optimized byte regex patterns.",
+      "status": "new",
+      "stage": "implemented",
+      "location": null,
+      "properties": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string"
+          },
+          "is_hex": {
+            "type": "boolean"
+          },
+          "is_case_insensitive": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "query",
+          "is_hex",
+          "is_case_insensitive"
+        ]
+      },
+      "inputs": null,
+      "outputs": null,
+      "side_effects": [],
+      "implementation_spec": null,
+      "modification_tasks": []
+    },
+    "query_flags_tracker": {
+      "id": "query_flags_tracker",
+      "name": "Query Flags Tracker AST Visitor",
+      "type": "class",
+      "parent_id": "search_module",
+      "implements_id": null,
+      "description": "AST Visitor implementing regex_syntax::ast::Visitor to traverse parsed regex patterns type-safely and detect active modifier flags (such as CaseInsensitive, MultiLine, DotMatchesNewLine) without custom string scans.",
+      "status": "new",
+      "stage": "implemented",
+      "location": null,
+      "properties": {
+        "type": "object",
+        "properties": {
+          "has_case_insensitive": {
+            "type": "boolean"
+          },
+          "has_multiline": {
+            "type": "boolean"
+          },
+          "has_dot_all": {
+            "type": "boolean"
+          },
+          "has_ignore_whitespace": {
+            "type": "boolean"
+          },
+          "has_unicode": {
+            "type": "boolean"
+          },
+          "has_negations": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "has_case_insensitive",
+          "has_multiline",
+          "has_dot_all",
+          "has_ignore_whitespace",
+          "has_unicode",
+          "has_negations"
+        ]
+      },
+      "inputs": null,
+      "outputs": null,
+      "side_effects": [],
+      "implementation_spec": null,
+      "modification_tasks": []
+    },
+    "file_search_engine": {
+      "id": "file_search_engine",
+      "name": "File Search Engine",
+      "type": "class",
+      "parent_id": "search_module",
+      "implements_id": null,
+      "description": "Wraps the fff-search SharedFilePicker to provide unified workspace fuzzy path matching, ranking by access frecency.",
+      "status": "new",
+      "stage": "implemented",
+      "location": null,
+      "properties": {
+        "type": "object",
+        "properties": {
+          "file_picker": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "file_picker"
+        ]
+      },
+      "inputs": null,
+      "outputs": null,
+      "side_effects": [],
+      "implementation_spec": null,
+      "modification_tasks": []
+    },
+    "grep_search_engine": {
+      "id": "grep_search_engine",
+      "name": "Grep Search Engine",
+      "type": "class",
+      "parent_id": "search_module",
+      "implements_id": null,
+      "description": "Headless content search engine that manages background scanning threads, cancellation tokens, and symmetrical L/2+1 bidirectional pagination scans.",
+      "status": "new",
+      "stage": "implemented",
+      "location": null,
+      "properties": {
+        "type": "object",
+        "properties": {
+          "is_searching": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "is_searching"
+        ]
+      },
+      "inputs": null,
+      "outputs": null,
+      "side_effects": [],
+      "implementation_spec": null,
+      "modification_tasks": []
+    },
+    "hex_view_component": {
+      "id": "hex_view_component",
+      "name": "Hex View Component",
+      "type": "class",
+      "parent_id": null,
+      "implements_id": null,
+      "description": "Visual component rendering hex and ASCII bytes side-by-side with localized cursor offsets and viewport alignment checks",
+      "status": "new",
+      "stage": "implemented",
+      "location": null,
+      "properties": {
+        "type": "object",
+        "properties": {
+          "cursor_offset": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "cursor_offset"
+        ]
+      },
+      "inputs": null,
+      "outputs": null,
+      "side_effects": [],
+      "implementation_spec": null,
+      "modification_tasks": [
+        {
+          "task": "Ensure the `HexViewComponent` struct in `src/ui.rs` has the public property `cursor_offset: u64`.",
+          "completed": true
+        },
+        {
+          "task": "Implement `Default` for `HexViewComponent` initializing `cursor_offset` to `0`.",
+          "completed": true
+        },
+        {
+          "task": "Provide helper methods like `ensure_cursor_visible` to calculate viewport window alignment on the `BufferedFileView` based on `cursor_offset` and active rows/cols geometry.",
+          "completed": true
+        },
+        {
+          "task": "Implement correct rendering methods for `HexViewComponent` in `src/ui.rs` to display hex dump columns and decoded ASCII lines.",
+          "completed": true
+        }
+      ]
+    },
+    "hex_view_handle_action": {
+      "id": "hex_view_handle_action",
+      "name": "Hex View handle_action Method",
+      "type": "function",
+      "parent_id": "hex_view_component",
+      "implements_id": "component_handle_action",
+      "description": "Processes localized movement in memory and emits signals for non-local actions",
+      "status": "new",
+      "stage": "implemented",
+      "location": null,
+      "properties": null,
+      "inputs": null,
+      "outputs": null,
+      "side_effects": [],
+      "implementation_spec": {
+        "pattern_or_system": null,
+        "invariants": [
+          {
+            "name": "cursor_offset_bounds",
+            "type": "state_invariant",
+            "description": "cursor_offset must be strictly bounded within 0 and ctx.file_size saturating_sub(1)."
+          },
+          {
+            "name": "no_direct_file_io",
+            "type": "pre_condition",
+            "description": "The component does not have a reference to the active FileView and cannot invoke disk reads."
+          }
+        ],
+        "logic_steps": [
+          {
+            "sequence": 1,
+            "name": "Check Quit or ViewMode Toggle",
+            "description": "If Quit or ToggleViewMode action, emit Quit or ToggleViewMode signal directly up to UIApp.",
+            "algorithm": null,
+            "complexity": null
+          },
+          {
+            "sequence": 2,
+            "name": "Process Localized Movements",
+            "description": "If Arrow keys or Page keys, adjust cursor_offset strictly in-memory using ctx.cols/rows and bounded by ctx.file_size.",
+            "algorithm": null,
+            "complexity": null
+          },
+          {
+            "sequence": 3,
+            "name": "Bubble Heavy Jumps",
+            "description": "If ScrollToTop or ScrollToBottom, emit ScrollToTop or ScrollToBottom signal up to UIApp to schedule a DeferredTask.",
+            "algorithm": null,
+            "complexity": null
+          },
+          {
+            "sequence": 4,
+            "name": "Return Consumption State",
+            "description": "Return Ok(true) if action was matched, or Ok(false) otherwise to propagate.",
+            "algorithm": null,
+            "complexity": null
+          }
+        ],
+        "validation": []
+      },
+      "modification_tasks": [
+        {
+          "task": "Implement `handle_action` for `HexViewComponent` in `src/ui.rs` conforming to the `component_handle_action` signature.",
+          "completed": true
+        },
+        {
+          "task": "Handle `AppAction::Quit` and `AppAction::ToggleViewMode` by emitting the corresponding `AppSignal` and returning `Ok(true)`.",
+          "completed": true
+        },
+        {
+          "task": "Process arrow and page-up/down movements in-memory: adjust `self.cursor_offset` using `ctx.cols`, `ctx.rows`, and clamp it to `[0..ctx.file_size)` to enforce the `cursor_offset_bounds` invariant.",
+          "completed": true
+        },
+        {
+          "task": "For `ScrollToTop` and `ScrollToBottom` actions, emit the appropriate signals (`ScrollToTop`/`ScrollToBottom`) up to `UIApp` to defer disk-seeking, satisfying the `no_direct_file_io` precondition.",
+          "completed": true
+        },
+        {
+          "task": "Update `UIApp`'s `dispatch_action` or `execute_deferred_task` to handle these bubbled signals and run the actual viewport sliding and file seeking logic on `BufferedFileView`.",
+          "completed": true
+        },
+        {
+          "task": "Write unit tests for `HexViewComponent::handle_action` to assert correct cursor boundaries, action consumption, and bubbled signals.",
+          "completed": true
+        }
+      ]
+    },
+    "plain_text_view_component": {
+      "id": "plain_text_view_component",
+      "name": "Plain Text View Component",
+      "type": "class",
+      "parent_id": null,
+      "implements_id": null,
+      "description": "Visual component rendering plain text lines with localized page-up/page-down scrolling behavior decoupled from raw file view sliding",
+      "status": "new",
+      "stage": "implemented",
+      "location": null,
+      "properties": null,
+      "inputs": null,
+      "outputs": null,
+      "side_effects": [],
+      "implementation_spec": null,
+      "modification_tasks": [
+        {
+          "task": "Declare the `PlainTextViewComponent` struct in `src/ui.rs`.",
+          "completed": true
+        },
+        {
+          "task": "Implement the `Component` trait for `PlainTextViewComponent` with the signature of `component_handle_action`.",
+          "completed": true
+        },
+        {
+          "task": "Add rendering support for `PlainTextViewComponent` in `src/ui.rs` to present standard lines of text to the viewport.",
+          "completed": true
+        }
+      ]
+    },
+    "plain_text_view_handle_action": {
+      "id": "plain_text_view_handle_action",
+      "name": "Plain Text View handle_action Method",
+      "type": "function",
+      "parent_id": "plain_text_view_component",
+      "implements_id": "component_handle_action",
+      "description": "Processes text viewport actions by bubble signaling up viewport slides",
+      "status": "new",
+      "stage": "implemented",
+      "location": null,
+      "properties": null,
+      "inputs": null,
+      "outputs": null,
+      "side_effects": [],
+      "implementation_spec": {
+        "pattern_or_system": null,
+        "invariants": [
+          {
+            "name": "no_direct_file_io",
+            "type": "pre_condition",
+            "description": "PlainTextViewComponent does not hold or invoke file view sliding internally."
+          }
+        ],
+        "logic_steps": [
+          {
+            "sequence": 1,
+            "name": "Check Quit or ViewMode Toggle",
+            "description": "If Quit or ToggleViewMode action, emit Quit or ToggleViewMode signal directly up to UIApp.",
+            "algorithm": null,
+            "complexity": null
+          },
+          {
+            "sequence": 2,
+            "name": "Bubble Scroll Signals",
+            "description": "If MoveCursorUp or MoveCursorDown, emit PlainTextScrollUp or PlainTextScrollDown signal up to UIApp to perform slide.",
+            "algorithm": null,
+            "complexity": null
+          },
+          {
+            "sequence": 3,
+            "name": "Return Consumption State",
+            "description": "Return Ok(true) if action was matched, or Ok(false) otherwise to propagate.",
+            "algorithm": null,
+            "complexity": null
+          }
+        ],
+        "validation": []
+      },
+      "modification_tasks": [
+        {
+          "task": "Implement `handle_action` for `PlainTextViewComponent` in `src/ui.rs` conforming to the `component_handle_action` signature.",
+          "completed": true
+        },
+        {
+          "task": "Handle `AppAction::Quit` and `AppAction::ToggleViewMode` by emitting `AppSignal::Quit` and `AppSignal::ToggleViewMode` respectively and returning `Ok(true)`.",
+          "completed": true
+        },
+        {
+          "task": "Handle `MoveCursorUp` and `MoveCursorDown` actions by emitting `AppSignal::PlainTextScrollUp` or `AppSignal::PlainTextScrollDown` up to `UIApp` instead of executing direct file sliding internally, keeping the `no_direct_file_io` precondition.",
+          "completed": true
+        },
+        {
+          "task": "Ensure unmatched actions return `Ok(false)` to permit event bubbling.",
+          "completed": true
+        },
+        {
+          "task": "Update `UIApp`'s event dispatching to handle the scroll-up and scroll-down signals by executing sliding actions on the plain text file view.",
+          "completed": true
+        },
+        {
+          "task": "Write unit tests in `src/ui.rs` or `src/config.rs` to verify that `PlainTextViewComponent::handle_action` correctly maps inputs to bubbled signals.",
+          "completed": true
+        }
+      ]
+    },
+    "GrepSearchResult": {
+      "id": "GrepSearchResult",
+      "name": "Grep Search Result",
+      "type": "data_object",
+      "parent_id": "search_module",
+      "implements_id": null,
+      "description": "Structure containing the search query, matches, active index, and boundary flags returned by the search engine.",
+      "status": "new",
+      "stage": "implemented",
+      "location": null,
+      "properties": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string"
+          },
+          "matches": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "title": "grep_match"
+            }
+          },
+          "active_match_index": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "has_more_forward": {
+            "type": "boolean"
+          },
+          "has_more_backward": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "query",
+          "matches",
+          "has_more_forward",
+          "has_more_backward"
+        ]
+      },
+      "inputs": null,
+      "outputs": null,
+      "side_effects": [],
+      "implementation_spec": null,
+      "modification_tasks": [
+        {
+          "task": "Define the GrepSearchResult struct in src/search.rs with query, matches, active_match_index, has_more_forward, and has_more_backward fields.",
+          "completed": true
+        },
+        {
+          "task": "Verify that GrepSearchResult struct implements Debug and Clone traits and perfectly matches the compiled contract properties.",
           "completed": true
         }
       ]

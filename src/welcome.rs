@@ -6,7 +6,6 @@ use ratatui::{
     widgets::Widget,
 };
 
-use crate::buffered_file::BufferedFileView;
 use crate::config::{AppAction, KeyBindings, Theme};
 use crate::ui::{AppContext, Component};
 
@@ -416,9 +415,9 @@ impl WelcomeComponent {
         let area = frame.area();
         let buf = frame.buffer_mut();
 
-        let anim = self.animation.get_or_insert_with(|| {
-            HydrologyAnimation::new(area.width, area.height)
-        });
+        let anim = self
+            .animation
+            .get_or_insert_with(|| HydrologyAnimation::new(area.width, area.height));
         anim.resize(area.width, area.height);
 
         let start_x = area.x
@@ -512,12 +511,7 @@ impl WelcomeComponent {
 }
 
 impl Component for WelcomeComponent {
-    fn handle_action(
-        &mut self,
-        _action: &AppAction,
-        _file_view: Option<&mut BufferedFileView>,
-        _ctx: &mut AppContext,
-    ) -> crate::Result<bool> {
+    fn handle_action(&mut self, _action: &AppAction, _ctx: &mut AppContext) -> crate::Result<bool> {
         Ok(false)
     }
 }

@@ -6,6 +6,7 @@ pub enum Error {
     NoFileDataLoaded,
     OverflowDevBadAtMath(std::num::TryFromIntError),
     DebugBuffRangeErr,
+    RegexError(String),
 }
 
 impl std::fmt::Display for Error {
@@ -23,6 +24,18 @@ impl From<std::io::Error> for Error {
 impl From<std::num::TryFromIntError> for Error {
     fn from(original_error: std::num::TryFromIntError) -> Self {
         Error::OverflowDevBadAtMath(original_error)
+    }
+}
+
+impl From<regex::Error> for Error {
+    fn from(original_error: regex::Error) -> Self {
+        Error::RegexError(original_error.to_string())
+    }
+}
+
+impl From<regex_syntax::ast::Error> for Error {
+    fn from(original_error: regex_syntax::ast::Error) -> Self {
+        Error::RegexError(original_error.to_string())
     }
 }
 

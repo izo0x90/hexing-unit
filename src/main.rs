@@ -9,8 +9,8 @@ use hexing_unit::ui;
 
 // Memory buffer allocation defaults
 const DEFAULT_FREE_MEM_PERCENTAGE: f64 = 0.50; // Allocates up to 50% of available free RAM
-const FALLBACK_FREE_MEM_LIMIT: u64 = 256 * 1024 * 1024; // 256 MB fallback if system query fails
-const MIN_SENSIBLE_BUFFER_SIZE: u64 = 1 * 1024 * 1024; // 1 MB buffer floor for constrained environments
+const FALLBACK_FREE_MEM_LIMIT: u64 = 256 * hexing_unit::buffered_file::size::MB; // 256 MB fallback if system query fails
+const MIN_SENSIBLE_BUFFER_SIZE: u64 = 1 * hexing_unit::buffered_file::size::MB; // 1 MB buffer floor for constrained environments
 
 // Viewport layout defaults
 const DEFAULT_LINE_LEN: usize = 140; // Number of columns for hex parsing
@@ -36,35 +36,16 @@ struct Args {
     picker_min_width: Option<u16>,
 
     /// Patterns to ignore during file search
-    #[arg(long, value_name = "PATTERN")]
+    #[arg(long, value_name = "PATTERNS", value_delimiter = ',')]
     picker_ignore: Vec<String>,
 
     /// Disable use of .gitignore files
     #[arg(long)]
     no_gitignore: bool,
-}
 
-/// Parses size strings (e.g., "100MB", "2GB", "50KB", "104857600") into bytes (u64).
-fn parse_buffer_size(size_str: &str) -> Option<u64> {
-    let s = size_str.trim().to_uppercase();
-    if s.ends_with("GB") {
-        s.strip_suffix("GB")?
-            .parse::<f64>()
-            .ok()
-            .map(|val| (val * 1_073_741_824.0) as u64)
-    } else if s.ends_with("MB") {
-        s.strip_suffix("MB")?
-            .parse::<f64>()
-            .ok()
-            .map(|val| (val * 1_048_576.0) as u64)
-    } else if s.ends_with("KB") {
-        s.strip_suffix("KB")?
-            .parse::<f64>()
-            .ok()
-            .map(|val| (val * 1024.0) as u64)
-    } else {
-        s.parse::<u64>().ok()
-    }
+    /// Maximum number of search matches to load
+    #[arg(long, value_name = "LIMIT")]
+    match_limit: Option<usize>,
 }
 
 /// Robust, cross-platform query for free system memory.
@@ -86,14 +67,32 @@ fn run_tui(
     capacity: usize,
     picker_config: hexing_unit::config::PickerConfig,
 ) -> std::io::Result<()> {
-    let terminal = ratatui::init();
+    // Print loading message to standard output before initializing the TUI screen
+    println!(
+        "Loading '{}' into a {} memory buffer... Please wait.",
+        file_path.display(),
+        hexing_unit::buffered_file::size::format_size(capacity as u64)
+    );
+    use std::io::Write;
+    std::io::stdout().flush()?;
+
     let file = OpenOptions::new().read(true).open(&file_path)?;
     let buff_file = BufferedFile::new(file, capacity);
     let buff_view = BufferedFileView::new(buff_file, DEFAULT_LINE_LEN)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
-    let result = ui::UIApp::new(Some(buff_view), Some(file_path), picker_config, capacity)
-        .load_theme("./assets/shades_of_purple.vim")?
-        .run(terminal);
+
+    let terminal = ratatui::init();
+    let mut app = ui::UIApp::new(Some(buff_view), Some(file_path), picker_config, capacity);
+    if let Err(e) = app.load_theme("./assets/shades_of_purple.vim") {
+        ratatui::restore();
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            e.to_string(),
+        ));
+    }
+    let result = app
+        .run(terminal)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()));
     ratatui::restore();
     result
 }
@@ -103,9 +102,17 @@ fn run_tui_welcome(picker_config: hexing_unit::config::PickerConfig) -> std::io:
     let free_mem = get_free_system_memory().unwrap_or(FALLBACK_FREE_MEM_LIMIT);
     let target_size = (free_mem as f64 * DEFAULT_FREE_MEM_PERCENTAGE) as u64;
     let capacity_bytes = std::cmp::max(MIN_SENSIBLE_BUFFER_SIZE, target_size) as usize;
-    let result = ui::UIApp::new(None, None, picker_config, capacity_bytes)
-        .load_theme("./assets/shades_of_purple.vim")?
-        .run(terminal);
+    let mut app = ui::UIApp::new(None, None, picker_config, capacity_bytes);
+    if let Err(e) = app.load_theme("./assets/shades_of_purple.vim") {
+        ratatui::restore();
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            e.to_string(),
+        ));
+    }
+    let result = app
+        .run(terminal)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()));
     ratatui::restore();
     result
 }
@@ -137,15 +144,24 @@ fn ui_test() -> std::io::Result<()> {
     let file = OpenOptions::new().read(true).open(&file_path).unwrap();
     let mut buff_file = BufferedFile::new(file, DEBUG_LINE_LEN * 10);
     let mut buff_view = BufferedFileView::new(buff_file, DEBUG_LINE_LEN).unwrap();
-    let result = ui::UIApp::new(
+    let mut app = ui::UIApp::new(
         Some(buff_view),
         Some(file_path),
         hexing_unit::config::PickerConfig::default(),
         DEBUG_LINE_LEN * 10,
-    )
-    .load_theme("./assets/shades_of_purple.vim")?
-    .run(terminal);
+    );
+    if let Err(e) = app.load_theme("./assets/shades_of_purple.vim") {
+        ratatui::restore();
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            e.to_string(),
+        ));
+    }
+    let result = app
+        .run(terminal)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()));
     ratatui::restore();
+    result?;
     Ok(())
 }
 
@@ -213,6 +229,9 @@ fn main() -> std::io::Result<()> {
     if args.no_gitignore {
         picker_config.use_gitignore = false;
     }
+    if let Some(limit) = args.match_limit {
+        picker_config.match_limit = limit;
+    }
 
     if let Some(file_path) = args.file_path {
         // 1. Validate file exists and read its size
@@ -221,7 +240,8 @@ fn main() -> std::io::Result<()> {
 
         // 2. Resolve target buffer capacity
         let capacity_bytes = if let Some(ref custom_size) = args.buffer_size {
-            parse_buffer_size(custom_size).unwrap_or(FALLBACK_FREE_MEM_LIMIT)
+            hexing_unit::buffered_file::size::parse_size(custom_size)
+                .unwrap_or(FALLBACK_FREE_MEM_LIMIT)
         } else {
             let free_mem = get_free_system_memory().unwrap_or(FALLBACK_FREE_MEM_LIMIT);
             let target_size = (free_mem as f64 * DEFAULT_FREE_MEM_PERCENTAGE) as u64;

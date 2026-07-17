@@ -39,14 +39,24 @@ pub struct PickerConfig {
     pub min_preview_width: u16,
     pub ignore_patterns: Vec<String>,
     pub use_gitignore: bool,
+    pub match_limit: usize,
+    pub preview_buffer_capacity: usize,
+    pub preview_context_offset: u64,
 }
 
 impl Default for PickerConfig {
     fn default() -> Self {
         Self {
-            min_preview_width: 80,
-            ignore_patterns: Vec::new(),
+            min_preview_width: 110,
+            ignore_patterns: vec![
+                "node_modules".to_string(),
+                ".git".to_string(),
+                "target".to_string(),
+            ],
             use_gitignore: true,
+            match_limit: 1000,
+            preview_buffer_capacity: 4096,
+            preview_context_offset: 64,
         }
     }
 }
@@ -68,6 +78,11 @@ pub enum AppAction {
     DismissFinder,
     TypeChar(char),
     Backspace,
+    Search,
+    NextMatch,
+    PrevMatch,
+    CancelSearch,
+    ToggleMatchesPicker,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -82,6 +97,8 @@ pub struct Theme {
     pub style_continuation: Style,
     pub separator: Style,
     pub empty: Style,
+    pub search: Style,
+    pub inc_search: Style,
 }
 
 impl Default for Theme {
@@ -97,6 +114,10 @@ impl Default for Theme {
             style_continuation: Style::default().fg(Color::DarkGray),
             separator: Style::default().fg(Color::DarkGray),
             empty: Style::default().fg(Color::DarkGray),
+            search: Style::default().bg(Color::Rgb(125, 68, 178)),
+            inc_search: Style::default()
+                .fg(Color::Rgb(30, 30, 63))
+                .bg(Color::Rgb(255, 255, 3)),
         }
     }
 }
@@ -162,6 +183,17 @@ impl Theme {
         let special_fg = get_color("special", "guifg").unwrap_or(Color::Magenta);
         let string_fg = get_color("string", "guifg").unwrap_or(Color::Green);
 
+        let search_fg = get_color("search", "guifg");
+        let search_bg = get_color("search", "guibg").unwrap_or(Color::Rgb(125, 68, 178));
+        let mut search_style = Style::default().bg(search_bg);
+        if let Some(fg) = search_fg {
+            search_style = search_style.fg(fg);
+        }
+
+        let inc_search_fg = get_color("incsearch", "guifg").unwrap_or(Color::Rgb(30, 30, 63));
+        let inc_search_bg = get_color("incsearch", "guibg").unwrap_or(Color::Rgb(255, 255, 3));
+        let inc_search_style = Style::default().fg(inc_search_fg).bg(inc_search_bg);
+
         Ok(Self {
             title: title_style,
             address: linenr_style,
@@ -173,6 +205,8 @@ impl Theme {
             style_continuation: Style::default().fg(comment_fg),
             separator: Style::default().fg(comment_fg),
             empty: Style::default().fg(comment_fg),
+            search: search_style,
+            inc_search: inc_search_style,
         })
     }
 }
@@ -188,26 +222,59 @@ impl Default for KeyBindings {
         let i = InputMode::Insert;
 
         // Normal mode mappings
-        map.insert((n, vec![(KeyCode::Char('h'), KeyModifiers::NONE)]), AppAction::MoveCursorLeft);
-        map.insert((n, vec![(KeyCode::Char('l'), KeyModifiers::NONE)]), AppAction::MoveCursorRight);
-        map.insert((n, vec![(KeyCode::Char('k'), KeyModifiers::NONE)]), AppAction::MoveCursorUp);
-        map.insert((n, vec![(KeyCode::Char('j'), KeyModifiers::NONE)]), AppAction::MoveCursorDown);
+        map.insert(
+            (n, vec![(KeyCode::Char('h'), KeyModifiers::NONE)]),
+            AppAction::MoveCursorLeft,
+        );
+        map.insert(
+            (n, vec![(KeyCode::Char('l'), KeyModifiers::NONE)]),
+            AppAction::MoveCursorRight,
+        );
+        map.insert(
+            (n, vec![(KeyCode::Char('k'), KeyModifiers::NONE)]),
+            AppAction::MoveCursorUp,
+        );
+        map.insert(
+            (n, vec![(KeyCode::Char('j'), KeyModifiers::NONE)]),
+            AppAction::MoveCursorDown,
+        );
 
         // Arrow navigation mappings (Normal Mode)
-        map.insert((n, vec![(KeyCode::Left, KeyModifiers::NONE)]), AppAction::MoveCursorLeft);
-        map.insert((n, vec![(KeyCode::Right, KeyModifiers::NONE)]), AppAction::MoveCursorRight);
-        map.insert((n, vec![(KeyCode::Up, KeyModifiers::NONE)]), AppAction::MoveCursorUp);
-        map.insert((n, vec![(KeyCode::Down, KeyModifiers::NONE)]), AppAction::MoveCursorDown);
+        map.insert(
+            (n, vec![(KeyCode::Left, KeyModifiers::NONE)]),
+            AppAction::MoveCursorLeft,
+        );
+        map.insert(
+            (n, vec![(KeyCode::Right, KeyModifiers::NONE)]),
+            AppAction::MoveCursorRight,
+        );
+        map.insert(
+            (n, vec![(KeyCode::Up, KeyModifiers::NONE)]),
+            AppAction::MoveCursorUp,
+        );
+        map.insert(
+            (n, vec![(KeyCode::Down, KeyModifiers::NONE)]),
+            AppAction::MoveCursorDown,
+        );
 
-        map.insert((n, vec![(KeyCode::Char('d'), KeyModifiers::CONTROL)]), AppAction::ScrollDownPage);
-        map.insert((n, vec![(KeyCode::Char('u'), KeyModifiers::CONTROL)]), AppAction::ScrollUpPage);
+        map.insert(
+            (n, vec![(KeyCode::Char('d'), KeyModifiers::CONTROL)]),
+            AppAction::ScrollDownPage,
+        );
+        map.insert(
+            (n, vec![(KeyCode::Char('u'), KeyModifiers::CONTROL)]),
+            AppAction::ScrollUpPage,
+        );
 
         // Map gg to ScrollToTop
         map.insert(
-            (n, vec![
-                (KeyCode::Char('g'), KeyModifiers::NONE),
-                (KeyCode::Char('g'), KeyModifiers::NONE),
-            ]),
+            (
+                n,
+                vec![
+                    (KeyCode::Char('g'), KeyModifiers::NONE),
+                    (KeyCode::Char('g'), KeyModifiers::NONE),
+                ],
+            ),
             AppAction::ScrollToTop,
         );
         map.insert(
@@ -215,19 +282,82 @@ impl Default for KeyBindings {
             AppAction::ScrollToBottom,
         );
 
-        map.insert((n, vec![(KeyCode::Char('q'), KeyModifiers::NONE)]), AppAction::Quit);
-        map.insert((n, vec![(KeyCode::Char('v'), KeyModifiers::NONE)]), AppAction::ToggleViewMode);
-        map.insert((n, vec![(KeyCode::Char('p'), KeyModifiers::CONTROL)]), AppAction::ToggleFuzzyFinder);
-        map.insert((n, vec![(KeyCode::Enter, KeyModifiers::NONE)]), AppAction::ConfirmSelection);
-        map.insert((n, vec![(KeyCode::Esc, KeyModifiers::NONE)]), AppAction::DismissFinder);
+        map.insert(
+            (n, vec![(KeyCode::Char('q'), KeyModifiers::NONE)]),
+            AppAction::Quit,
+        );
+        map.insert(
+            (n, vec![(KeyCode::Char('v'), KeyModifiers::NONE)]),
+            AppAction::ToggleViewMode,
+        );
+        map.insert(
+            (n, vec![(KeyCode::Char('p'), KeyModifiers::CONTROL)]),
+            AppAction::ToggleFuzzyFinder,
+        );
+        map.insert(
+            (n, vec![(KeyCode::Enter, KeyModifiers::NONE)]),
+            AppAction::ConfirmSelection,
+        );
+        map.insert(
+            (n, vec![(KeyCode::Char('/'), KeyModifiers::NONE)]),
+            AppAction::Search,
+        );
+        map.insert(
+            (n, vec![(KeyCode::Char('n'), KeyModifiers::NONE)]),
+            AppAction::NextMatch,
+        );
+        map.insert(
+            (n, vec![(KeyCode::Char('N'), KeyModifiers::SHIFT)]),
+            AppAction::PrevMatch,
+        );
+        map.insert(
+            (
+                n,
+                vec![
+                    (KeyCode::Char('g'), KeyModifiers::NONE),
+                    (KeyCode::Char('/'), KeyModifiers::NONE),
+                ],
+            ),
+            AppAction::ToggleMatchesPicker,
+        );
+        map.insert(
+            (n, vec![(KeyCode::Char('c'), KeyModifiers::CONTROL)]),
+            AppAction::CancelSearch,
+        );
+        map.insert(
+            (n, vec![(KeyCode::Esc, KeyModifiers::NONE)]),
+            AppAction::DismissFinder,
+        );
 
         // Insert mode mappings
-        map.insert((i, vec![(KeyCode::Esc, KeyModifiers::NONE)]), AppAction::DismissFinder);
-        map.insert((i, vec![(KeyCode::Enter, KeyModifiers::NONE)]), AppAction::ConfirmSelection);
-        map.insert((i, vec![(KeyCode::Char('n'), KeyModifiers::CONTROL)]), AppAction::MoveCursorDown);
-        map.insert((i, vec![(KeyCode::Char('p'), KeyModifiers::CONTROL)]), AppAction::MoveCursorUp);
-        map.insert((i, vec![(KeyCode::Down, KeyModifiers::NONE)]), AppAction::MoveCursorDown);
-        map.insert((i, vec![(KeyCode::Up, KeyModifiers::NONE)]), AppAction::MoveCursorUp);
+        map.insert(
+            (i, vec![(KeyCode::Char('c'), KeyModifiers::CONTROL)]),
+            AppAction::CancelSearch,
+        );
+        map.insert(
+            (i, vec![(KeyCode::Esc, KeyModifiers::NONE)]),
+            AppAction::DismissFinder,
+        );
+        map.insert(
+            (i, vec![(KeyCode::Enter, KeyModifiers::NONE)]),
+            AppAction::ConfirmSelection,
+        );
+        map.insert(
+            (i, vec![(KeyCode::Char('n'), KeyModifiers::CONTROL)]),
+            AppAction::MoveCursorDown,
+        );
+        map.insert(
+            (i, vec![(KeyCode::Char('p'), KeyModifiers::CONTROL)]),
+            AppAction::MoveCursorUp,
+        );
+        map.insert(
+            (i, vec![(KeyCode::Down, KeyModifiers::NONE)]),
+            AppAction::MoveCursorDown,
+        );
+        map.insert(
+            (i, vec![(KeyCode::Up, KeyModifiers::NONE)]),
+            AppAction::MoveCursorUp,
+        );
 
         Self { mappings: map }
     }
@@ -270,7 +400,11 @@ impl KeyBindings {
         Ok(bindings)
     }
 
-    pub fn resolve_sequence(&self, mode: InputMode, seq: &[(KeyCode, KeyModifiers)]) -> SequenceResult {
+    pub fn resolve_sequence(
+        &self,
+        mode: InputMode,
+        seq: &[(KeyCode, KeyModifiers)],
+    ) -> SequenceResult {
         if seq.is_empty() {
             return SequenceResult::NoMatch;
         }
@@ -295,9 +429,10 @@ impl KeyBindings {
         let exact_match = self.mappings.get(&(mode, seq.to_vec())).copied();
 
         // Step 3: Prefix scanning
-        let is_prefix = self.mappings.keys().any(|(m, k)| {
-            *m == mode && k.len() > seq.len() && k[..seq.len()] == *seq
-        });
+        let is_prefix = self
+            .mappings
+            .keys()
+            .any(|(m, k)| *m == mode && k.len() > seq.len() && k[..seq.len()] == *seq);
 
         match (exact_match, is_prefix) {
             (Some(action), true) => SequenceResult::Ambiguous(action),
@@ -339,11 +474,7 @@ impl KeyBindings {
                 seq.push(key);
             }
         }
-        if seq.is_empty() {
-            None
-        } else {
-            Some(seq)
-        }
+        if seq.is_empty() { None } else { Some(seq) }
     }
 
     pub fn parse_key_combo(key: &str) -> Option<(KeyCode, KeyModifiers)> {
@@ -416,6 +547,11 @@ impl KeyBindings {
             "ToggleFuzzyFinder" => Some(AppAction::ToggleFuzzyFinder),
             "ConfirmSelection" => Some(AppAction::ConfirmSelection),
             "DismissFinder" => Some(AppAction::DismissFinder),
+            "Search" => Some(AppAction::Search),
+            "NextMatch" => Some(AppAction::NextMatch),
+            "PrevMatch" => Some(AppAction::PrevMatch),
+            "CancelSearch" => Some(AppAction::CancelSearch),
+            "ToggleMatchesPicker" => Some(AppAction::ToggleMatchesPicker),
             _ => None,
         }
     }
@@ -510,6 +646,38 @@ impl AppAction {
             AppAction::DismissFinder => "Dismiss Fuzzy Finder",
             AppAction::TypeChar(_) => "Type Character",
             AppAction::Backspace => "Delete Character",
+            AppAction::Search => "Trigger Search Prompt",
+            AppAction::NextMatch => "Jump to Next Match",
+            AppAction::PrevMatch => "Jump to Previous Match",
+            AppAction::CancelSearch => "Cancel Search or Clear Highlights",
+            AppAction::ToggleMatchesPicker => "Toggle Matches Picker",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GrepSearchState {
+    pub query: String,
+    pub matches: Vec<crate::search::GrepMatch>,
+    pub active_match_index: Option<usize>,
+    pub is_searching: bool,
+    pub error: Option<String>,
+    pub has_more_forward: bool,
+    pub has_more_backward: bool,
+    pub cancel_token: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl Default for GrepSearchState {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            matches: Vec::new(),
+            active_match_index: None,
+            is_searching: false,
+            error: None,
+            has_more_forward: false,
+            has_more_backward: false,
+            cancel_token: None,
         }
     }
 }
@@ -517,6 +685,19 @@ impl AppAction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_grep_search_state_default() {
+        let state = GrepSearchState::default();
+        assert_eq!(state.query, "");
+        assert!(state.matches.is_empty());
+        assert_eq!(state.active_match_index, None);
+        assert!(!state.is_searching);
+        assert_eq!(state.error, None);
+        assert!(!state.has_more_forward);
+        assert!(!state.has_more_backward);
+        assert!(state.cancel_token.is_none());
+    }
 
     #[test]
     fn test_parse_key_combo_special_keys() {
@@ -594,11 +775,17 @@ mod tests {
     fn test_multi_modifier_loop_parsing() {
         assert_eq!(
             KeyBindings::parse_key_combo("<C-S-A-Esc>"),
-            Some((KeyCode::Esc, KeyModifiers::CONTROL | KeyModifiers::SHIFT | KeyModifiers::ALT))
+            Some((
+                KeyCode::Esc,
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT | KeyModifiers::ALT
+            ))
         );
         assert_eq!(
             KeyBindings::parse_key_combo("<C-A-x>"),
-            Some((KeyCode::Char('x'), KeyModifiers::CONTROL | KeyModifiers::ALT))
+            Some((
+                KeyCode::Char('x'),
+                KeyModifiers::CONTROL | KeyModifiers::ALT
+            ))
         );
     }
 
@@ -622,7 +809,7 @@ mod tests {
     #[test]
     fn test_insert_mode_fallback_priority() {
         let bindings = KeyBindings::default();
-        
+
         // Typing standard character 'a' in insert mode has fallback priority
         let seq_a = vec![(KeyCode::Char('a'), KeyModifiers::NONE)];
         let res_a = bindings.resolve_sequence(InputMode::Insert, &seq_a);
@@ -631,7 +818,10 @@ mod tests {
         // Shift-A in insert mode
         let seq_shift_a = vec![(KeyCode::Char('A'), KeyModifiers::SHIFT)];
         let res_shift_a = bindings.resolve_sequence(InputMode::Insert, &seq_shift_a);
-        assert_eq!(res_shift_a, SequenceResult::Complete(AppAction::TypeChar('A')));
+        assert_eq!(
+            res_shift_a,
+            SequenceResult::Complete(AppAction::TypeChar('A'))
+        );
 
         // Backspace
         let seq_bs = vec![(KeyCode::Backspace, KeyModifiers::NONE)];
