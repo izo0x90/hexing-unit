@@ -3,7 +3,7 @@
 ## 1. Executive Summary
 - **Target Workflow Tree**: `fuzzy_finder_flow`
 - **Validation Status**: `🟢 PASSED (No interface, parenting, or capability mismatches detected)`
-- **Generated At**: `2026-07-16T18:13:36.970561`
+- **Generated At**: `2026-07-17T15:53:45.110254`
 
 > [!NOTE]
 > This is a native AG2.0 review card.
@@ -38,7 +38,7 @@ app_routes_keys_to_picker: ui_app_handle_events ──► fuzzy_finder_handle_ke
 
 ### 3.1 Component: `ui_app_handle_events`
 * **Name**: UIApp Event Handler
-* **Type**: `function` | **Status**: `modifying` | **Stage**: `plan_approved`
+* **Type**: `function` | **Status**: `modifying` | **Stage**: `implemented`
 * **Logical Parent**: `ui_app`
 * **Implements Contract**: `None (Direct Contract)`
 
@@ -47,7 +47,7 @@ app_routes_keys_to_picker: ui_app_handle_events ──► fuzzy_finder_handle_ke
 /**
  * UIApp Event Handler — Processes raw keystrokes into Vim-style multi-key sequences and dispatches resolved AppActions to active components
  * 
- * @type function | @status modifying | @stage plan_approved
+ * @type function | @status modifying | @stage implemented
  * @parent ui_app
  */
 function ui_app_handle_events(): void
@@ -112,7 +112,7 @@ interface ui_app {
 
 ### 3.3 Component: `fuzzy_finder_handle_key`
 * **Name**: Fuzzy Finder Key Handler
-* **Type**: `function` | **Status**: `modifying` | **Stage**: `plan_approved`
+* **Type**: `function` | **Status**: `modifying` | **Stage**: `implemented`
 * **Logical Parent**: `fuzzy_finder_component`
 * **Implements Contract**: `component_handle_key`
 
@@ -121,7 +121,7 @@ interface ui_app {
 /**
  * Fuzzy Finder Key Handler — Stateful key handler that implements component_handle_key for the centered Telescope-style fuzzy finder overlay
  * 
- * @type function | @status modifying | @stage plan_approved
+ * @type function | @status modifying | @stage implemented
  * @parent fuzzy_finder_component
  * @implements component_handle_key
  */
@@ -156,7 +156,7 @@ function fuzzy_finder_handle_key(key_event: KeyEvent, file_view: any, bindings: 
 
 ### 3.4 Component: `component_handle_key`
 * **Name**: Handle Key Event Operation
-* **Type**: `operation` | **Status**: `new` | **Stage**: `plan_approved`
+* **Type**: `operation` | **Status**: `new` | **Stage**: `implemented`
 * **Logical Parent**: `component_trait`
 * **Implements Contract**: `None (Direct Contract)`
 
@@ -165,7 +165,7 @@ function fuzzy_finder_handle_key(key_event: KeyEvent, file_view: any, bindings: 
 /**
  * Handle Key Event Operation — Processes keyboard events and returns true if the keystroke was consumed
  * 
- * @type operation | @status new | @stage plan_approved
+ * @type operation | @status new | @stage implemented
  * @parent component_trait
  */
 function component_handle_key(key_event: KeyEvent, file_view: any, bindings: KeyBindings, ctx: AppContext): boolean
@@ -302,14 +302,14 @@ interface KeyBindings {
 ---
 
 #### `AppContext`
-* **Type**: `data_object` | **Status**: `modifying` | **Stage**: `declared`
+* **Type**: `data_object` | **Status**: `modifying` | **Stage**: `implemented`
 * **Description**: Main state bridge passed between TUI components containing viewport layout dimensions and active input mode references
 
 ```typescript
 /**
  * App Context Bridge — Main state bridge passed between TUI components containing viewport layout dimensions and active input mode references
  * 
- * @type data_object | @status modifying | @stage declared
+ * @type data_object | @status modifying | @stage implemented
  */
 interface AppContext {
     cols: integer
@@ -494,6 +494,7 @@ interface GrepSearchState {
     matches: grep_match[]
     active_match_index?: any
     is_searching: boolean
+    error?: any
     has_more_forward: boolean
     has_more_backward: boolean
 }
@@ -509,19 +510,19 @@ interface GrepSearchState {
 
 ### 5.5 Component: `grep_engine_search`
 * **Name**: Grep Engine Search
-* **Type**: `function` | **Status**: `new` | **Stage**: `implemented`
+* **Type**: `function` | **Status**: `modifying` | **Stage**: `implemented`
 * **Description**: SIMD-optimized content search across giant files using fff_search GrepEngine
 
 ```typescript
 /**
  * Grep Engine Search — SIMD-optimized content search across giant files using fff_search GrepEngine
  * 
- * @type function | @status new | @stage implemented
+ * @type function | @status modifying | @stage implemented
  * @parent grep_search_engine
  * @side_effects
  *   - fs: reads
  */
-function grep_engine_search(file_path: string, query: string): integer[]
+function grep_engine_search(file_path: string, query_str: string, cursor_offset: integer, match_limit: integer): GrepSearchResult
 ```
 
 ##### 💬 Feedback on Component Structure
@@ -534,14 +535,14 @@ function grep_engine_search(file_path: string, query: string): integer[]
 
 ### 5.6 Component: `hex_view_grep_search`
 * **Name**: Hex View Grep Search Handler
-* **Type**: `function` | **Status**: `new` | **Stage**: `plan_approved`
+* **Type**: `function` | **Status**: `modifying` | **Stage**: `implemented`
 * **Description**: Routes / and match navigation keys (n/N), triggers GrepEngine, updates cursor offset, and slides BufferedFileView
 
 ```typescript
 /**
  * Hex View Grep Search Handler — Routes / and match navigation keys (n/N), triggers GrepEngine, updates cursor offset, and slides BufferedFileView
  * 
- * @type function | @status new | @stage plan_approved
+ * @type function | @status modifying | @stage implemented
  * @parent ui_app
  */
 function hex_view_grep_search(key_event: KeyEvent, file_view: BufferedFileView, bindings: KeyBindings, ctx: AppContext): boolean
@@ -605,14 +606,14 @@ interface AppAction {
 
 ### 5.9 Component: `component_handle_action`
 * **Name**: Handle AppAction Operation
-* **Type**: `operation` | **Status**: `modifying` | **Stage**: `declared`
+* **Type**: `operation` | **Status**: `modifying` | **Stage**: `implemented`
 * **Description**: Abstract base operation processing abstract AppActions decoupled from raw key events
 
 ```typescript
 /**
  * Handle AppAction Operation — Abstract base operation processing abstract AppActions decoupled from raw key events
  * 
- * @type operation | @status modifying | @stage declared
+ * @type operation | @status modifying | @stage implemented
  * @parent component_trait
  */
 function component_handle_action(action: AppAction, ctx: AppContext): boolean
@@ -628,14 +629,14 @@ function component_handle_action(action: AppAction, ctx: AppContext): boolean
 
 ### 5.10 Component: `fuzzy_finder_handle_action`
 * **Name**: Fuzzy Finder Action Handler
-* **Type**: `function` | **Status**: `modifying` | **Stage**: `arch_approved`
+* **Type**: `function` | **Status**: `modifying` | **Stage**: `implemented`
 * **Description**: Stateful AppAction handler that implements component_handle_action for the Fuzzy Finder picker overlay
 
 ```typescript
 /**
  * Fuzzy Finder Action Handler — Stateful AppAction handler that implements component_handle_action for the Fuzzy Finder picker overlay
  * 
- * @type function | @status modifying | @stage arch_approved
+ * @type function | @status modifying | @stage implemented
  * @parent fuzzy_finder_component
  * @implements component_handle_action
  */
@@ -781,14 +782,14 @@ interface grep_search_engine {
 
 ### 5.16 Component: `hex_view_component`
 * **Name**: Hex View Component
-* **Type**: `class` | **Status**: `new` | **Stage**: `declared`
+* **Type**: `class` | **Status**: `new` | **Stage**: `implemented`
 * **Description**: Visual component rendering hex and ASCII bytes side-by-side with localized cursor offsets and viewport alignment checks
 
 ```typescript
 /**
  * Hex View Component — Visual component rendering hex and ASCII bytes side-by-side with localized cursor offsets and viewport alignment checks
  * 
- * @type class | @status new | @stage declared
+ * @type class | @status new | @stage implemented
  */
 interface hex_view_component {
     cursor_offset: integer
@@ -805,14 +806,14 @@ interface hex_view_component {
 
 ### 5.17 Component: `hex_view_handle_action`
 * **Name**: Hex View handle_action Method
-* **Type**: `function` | **Status**: `new` | **Stage**: `declared`
+* **Type**: `function` | **Status**: `new` | **Stage**: `implemented`
 * **Description**: Processes localized movement in memory and emits signals for non-local actions
 
 ```typescript
 /**
  * Hex View handle_action Method — Processes localized movement in memory and emits signals for non-local actions
  * 
- * @type function | @status new | @stage declared
+ * @type function | @status new | @stage implemented
  * @parent hex_view_component
  * @implements component_handle_action
  */
@@ -829,14 +830,14 @@ function hex_view_handle_action(action: AppAction, ctx: AppContext): boolean
 
 ### 5.18 Component: `plain_text_view_component`
 * **Name**: Plain Text View Component
-* **Type**: `class` | **Status**: `new` | **Stage**: `declared`
+* **Type**: `class` | **Status**: `new` | **Stage**: `implemented`
 * **Description**: Visual component rendering plain text lines with localized page-up/page-down scrolling behavior decoupled from raw file view sliding
 
 ```typescript
 /**
  * Plain Text View Component — Visual component rendering plain text lines with localized page-up/page-down scrolling behavior decoupled from raw file view sliding
  * 
- * @type class | @status new | @stage declared
+ * @type class | @status new | @stage implemented
  */
 interface plain_text_view_component {
 }
@@ -852,18 +853,122 @@ interface plain_text_view_component {
 
 ### 5.19 Component: `plain_text_view_handle_action`
 * **Name**: Plain Text View handle_action Method
-* **Type**: `function` | **Status**: `new` | **Stage**: `declared`
+* **Type**: `function` | **Status**: `new` | **Stage**: `implemented`
 * **Description**: Processes text viewport actions by bubble signaling up viewport slides
 
 ```typescript
 /**
  * Plain Text View handle_action Method — Processes text viewport actions by bubble signaling up viewport slides
  * 
- * @type function | @status new | @stage declared
+ * @type function | @status new | @stage implemented
  * @parent plain_text_view_component
  * @implements component_handle_action
  */
 function plain_text_view_handle_action(action: AppAction, ctx: AppContext): boolean
+```
+
+##### 💬 Feedback on Component Structure
+- [ ] Approved
+- [ ] Request Changes
+- **Comments & Instructions**:
+  - *Leave your comments, corrections, or design feedback for this component structure here.*
+
+---
+
+### 5.20 Component: `GrepSearchResult`
+* **Name**: Grep Search Result
+* **Type**: `data_object` | **Status**: `new` | **Stage**: `implemented`
+* **Description**: Structure containing the search query, matches, active index, and boundary flags returned by the search engine.
+
+```typescript
+/**
+ * Grep Search Result — Structure containing the search query, matches, active index, and boundary flags returned by the search engine.
+ * 
+ * @type data_object | @status new | @stage implemented
+ * @parent search_module
+ */
+interface GrepSearchResult {
+    query: string
+    matches: grep_match[]
+    active_match_index?: any
+    has_more_forward: boolean
+    has_more_backward: boolean
+}
+```
+
+##### 💬 Feedback on Component Structure
+- [ ] Approved
+- [ ] Request Changes
+- **Comments & Instructions**:
+  - *Leave your comments, corrections, or design feedback for this component structure here.*
+
+---
+
+### 5.21 Component: `buffered_file`
+* **Name**: BufferedFile
+* **Type**: `class` | **Status**: `new` | **Stage**: `implemented`
+* **Description**: Core file reading and sliding cache buffer management class. Keeps the active file window in a thread-safe Arc-wrapped buffer.
+
+```typescript
+/**
+ * BufferedFile — Core file reading and sliding cache buffer management class. Keeps the active file window in a thread-safe Arc-wrapped buffer.
+ * 
+ * @type class | @status new | @stage implemented
+ */
+interface buffered_file {
+    has_data: boolean
+    buffer_start_offset_in_file: integer
+    size: integer
+    buffer: integer[]
+}
+```
+
+##### 💬 Feedback on Component Structure
+- [ ] Approved
+- [ ] Request Changes
+- **Comments & Instructions**:
+  - *Leave your comments, corrections, or design feedback for this component structure here.*
+
+---
+
+### 5.22 Component: `buffered_file_read_at`
+* **Name**: Read At Method
+* **Type**: `function` | **Status**: `new` | **Stage**: `plan_approved`
+* **Description**: Loads data from the file on disk into the sliding memory cache at the specified offset.
+
+```typescript
+/**
+ * Read At Method — Loads data from the file on disk into the sliding memory cache at the specified offset.
+ * 
+ * @type function | @status new | @stage plan_approved
+ * @parent buffered_file
+ * @side_effects
+ *   - fs: read
+ */
+function buffered_file_read_at(offset: integer, len: integer): boolean
+```
+
+##### 💬 Feedback on Component Structure
+- [ ] Approved
+- [ ] Request Changes
+- **Comments & Instructions**:
+  - *Leave your comments, corrections, or design feedback for this component structure here.*
+
+---
+
+### 5.23 Component: `cancel_and_join_search`
+* **Name**: Cancel and Join Search Thread
+* **Type**: `function` | **Status**: `new` | **Stage**: `implemented`
+* **Description**: Forcefully cancels the active background search thread using the atomic token, and block-joins the thread handle to guarantee exclusive buffer access.
+
+```typescript
+/**
+ * Cancel and Join Search Thread — Forcefully cancels the active background search thread using the atomic token, and block-joins the thread handle to guarantee exclusive buffer access.
+ * 
+ * @type function | @status new | @stage implemented
+ * @parent ui_app
+ */
+function cancel_and_join_search(): void
 ```
 
 ##### 💬 Feedback on Component Structure

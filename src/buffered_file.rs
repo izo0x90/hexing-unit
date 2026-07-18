@@ -63,7 +63,7 @@ pub struct BufferedFile {
     has_data: bool,
     buffer_start_offset_in_file: u64,
     size: usize,
-    pub buffer: Vec<u8>,
+    pub buffer: std::sync::Arc<Vec<u8>>,
 }
 
 #[derive(Debug, Default)]
@@ -79,7 +79,7 @@ impl BufferedFile {
             has_data: false,
             buffer_start_offset_in_file: 0,
             size: 0,
-            buffer: vec![0; capacity],
+            buffer: std::sync::Arc::new(vec![0; capacity]),
         }
     }
 
@@ -106,7 +106,9 @@ impl BufferedFile {
             _ => return Err(Error::DebugBuffRangeErr),
         };
 
-        self.buffer.copy_within(overlap_range, dest_usize);
+        let mut_buffer = std::sync::Arc::get_mut(&mut self.buffer)
+            .expect("Concurrency violation: Active search thread still holding buffer reference!");
+        mut_buffer.copy_within(overlap_range, dest_usize);
 
         Ok(())
     }
@@ -227,7 +229,9 @@ impl BufferedFile {
             }
         }
 
-        let new_data_range = &mut self.buffer[new_data_start..new_data_end];
+        let mut_buffer = std::sync::Arc::get_mut(&mut self.buffer)
+            .expect("Concurrency violation: Active search thread still holding buffer reference!");
+        let new_data_range = &mut mut_buffer[new_data_start..new_data_end];
 
         let mut bytes_read: usize = 0;
         if !new_data_range.is_empty() {
@@ -284,7 +288,9 @@ impl BufferedFile {
 
     pub fn load_next(&mut self) -> Result<ReadMeta> {
         let file_offset_before_read = self.file.stream_position()?;
-        let bytes_read = Self::read_fill_buffer(&mut self.file, &mut self.buffer)?;
+        let mut_buffer = std::sync::Arc::get_mut(&mut self.buffer)
+            .expect("Concurrency violation: Active search thread still holding buffer reference!");
+        let bytes_read = Self::read_fill_buffer(&mut self.file, mut_buffer)?;
         self.update_after_read(bytes_read, file_offset_before_read);
         Ok(ReadMeta {
             bytes_read,
@@ -458,30 +464,71 @@ impl BufferedFileView {
     }
 
     pub fn slide_view(&mut self, by_bytes: i64) -> Result<()> {
-        let new_start_of_view = self.start as i64 + by_bytes;
+        let file_len = self.file_size().unwrap_or(0);
+        let max_start = file_len.saturating_sub(self.size as u64) as i64;
+        let current_abs_start = self.buffer_offset() + self.start as u64;
+        let new_abs_start = (current_abs_start as i64 + by_bytes).clamp(0, max_start);
+        let adjusted_by_bytes = new_abs_start - current_abs_start as i64;
+
+        let new_start_of_view = self.start as i64 + adjusted_by_bytes;
         let view_buff_size_i64 = self.size as i64;
-        let new_end_of_view = self.start as i64 + by_bytes + view_buff_size_i64;
+        let new_end_of_view = self.start as i64 + adjusted_by_bytes + view_buff_size_i64;
         let file_buff_size_i64 = self.buff_file.size as i64;
 
-        // TODO: (Hristo) Fix this logic
         if ((new_start_of_view < 0 && !self.buff_file.is_at_top()?)
             || (new_end_of_view > file_buff_size_i64 && !self.buff_file.is_at_bottom()?))
             && !self.buff_file.is_fully_loaded()?
         {
             let read_meta = self
                 .buff_file
-                .load_offset_from_current(self.start as i64 + by_bytes)?;
+                .load_offset_from_current(self.start as i64 + adjusted_by_bytes)?;
             self.start = read_meta.buff_offset;
         } else {
-            if by_bytes >= 0 {
+            if adjusted_by_bytes >= 0 {
                 let limit = self.buff_file.size.saturating_sub(self.size);
-                self.start = std::cmp::min(self.start.saturating_add(by_bytes as usize), limit);
+                self.start =
+                    std::cmp::min(self.start.saturating_add(adjusted_by_bytes as usize), limit);
             } else {
-                self.start = self.start.saturating_sub(by_bytes.unsigned_abs() as usize);
+                self.start = self
+                    .start
+                    .saturating_sub(adjusted_by_bytes.unsigned_abs() as usize);
             }
         }
 
         Ok(())
+    }
+
+    pub fn will_slide_reload(&self, by_bytes: i64) -> Result<bool> {
+        let file_len = self.file_size().unwrap_or(0);
+        let max_start = file_len.saturating_sub(self.size as u64) as i64;
+        let current_abs_start = self.buffer_offset() + self.start as u64;
+        let new_abs_start = (current_abs_start as i64 + by_bytes).clamp(0, max_start);
+        let adjusted_by_bytes = new_abs_start - current_abs_start as i64;
+
+        let new_start_of_view = self.start as i64 + adjusted_by_bytes;
+        let view_buff_size_i64 = self.size as i64;
+        let new_end_of_view = self.start as i64 + adjusted_by_bytes + view_buff_size_i64;
+        let file_buff_size_i64 = self.buff_file.size as i64;
+
+        let triggers_reload = ((new_start_of_view < 0 && !self.buff_file.is_at_top()?)
+            || (new_end_of_view > file_buff_size_i64 && !self.buff_file.is_at_bottom()?))
+            && !self.buff_file.is_fully_loaded()?;
+        Ok(triggers_reload)
+    }
+
+    pub fn slide_view_by_rows(
+        &mut self,
+        row_delta: i64,
+        cols: usize,
+        allow_reload: bool,
+    ) -> Result<bool> {
+        let by_bytes = row_delta * cols as i64;
+        let reload_needed = self.will_slide_reload(by_bytes)?;
+        if reload_needed && !allow_reload {
+            return Ok(false);
+        }
+        self.slide_view(by_bytes)?;
+        Ok(true)
     }
 
     pub fn render_hex(&mut self) {
@@ -982,6 +1029,62 @@ mod tests {
         // Assert that the view start is safely clamped and does not exceed buffer size
         assert!(view.start < view.buff_file.size);
         assert_eq!(view.active_bytes(), b"ghij");
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_slide_view_by_rows_reload_prevention() {
+        // Content larger than capacity (10)
+        let content = b"abcdefghijklmnopqrstuvwxyz0123456789";
+        let path = create_temp_test_file("hexing_test_slide_by_rows.txt", content);
+        let file = OpenOptions::new().read(true).open(&path).unwrap();
+
+        let bf = BufferedFile::new(file, 10);
+        let mut view = BufferedFileView::new(bf, 4).unwrap();
+
+        // Initially we are at the top (abcde...)
+        assert_eq!(view.active_bytes(), b"abcd");
+
+        // Slide within buffer should succeed and reload is NOT needed
+        let res = view.slide_view_by_rows(1, 4, false).unwrap();
+        assert!(res);
+        assert_eq!(view.active_bytes(), b"efgh");
+
+        // Slide that goes beyond buffer limit with allow_reload = false should return Ok(false) and NOT slide
+        let res = view.slide_view_by_rows(5, 4, false).unwrap();
+        assert!(!res);
+        assert_eq!(view.active_bytes(), b"efgh"); // state unmodified
+
+        // Same slide with allow_reload = true should succeed and reload the buffer
+        let res = view.slide_view_by_rows(5, 4, true).unwrap();
+        assert!(res);
+        assert_eq!(view.active_bytes(), b"yz01"); // successfully slid and loaded!
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_concurrency_violation_panic() {
+        let content = b"abcdefghij";
+        let path = create_temp_test_file("concurrency_panic.txt", content);
+        let file = OpenOptions::new().read(true).open(&path).unwrap();
+
+        let mut bf = BufferedFile::new(file, 10);
+
+        // Spawn a thread or simply keep a clone of the buffer in the current scope
+        // to increase the strong reference count of bf.buffer
+        let _buffer_keepalive = bf.buffer.clone();
+
+        // Attempting to load an absolute offset should now panic due to the shared reference
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = bf.load_offset_absolute(0);
+        }));
+
+        assert!(
+            result.is_err(),
+            "Expected load_offset_absolute to panic on concurrency violation"
+        );
 
         let _ = std::fs::remove_file(path);
     }

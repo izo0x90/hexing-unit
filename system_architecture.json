@@ -27,13 +27,17 @@
           },
           "match_limit": {
             "type": "integer"
+          },
+          "search_chunk_size": {
+            "type": "integer"
           }
         },
         "required": [
           "min_preview_width",
           "ignore_patterns",
           "use_gitignore",
-          "match_limit"
+          "match_limit",
+          "search_chunk_size"
         ]
       },
       "inputs": null,
@@ -440,7 +444,7 @@
     "BufferedFileView": {
       "id": "BufferedFileView",
       "name": "Buffered File View",
-      "type": "data_object",
+      "type": "class",
       "parent_id": null,
       "implements_id": null,
       "description": "Handles sliding memory window buffering, UTF-8 mapping, and line splitting for files",
@@ -648,43 +652,19 @@
       },
       "modification_tasks": [
         {
-          "task": "Add `input_mode: InputMode`, `sequence_accumulator: Vec<(KeyCode, KeyModifiers)>`, `ambiguous_fallback: Option<AppAction>`, and `last_key_time: Option<std::time::Instant>` fields to `UIApp` in `src/ui.rs`.",
+          "task": "Add viewport_start_offset and viewport_bytes_len to AppContext and construct them inside UIApp::dispatch_action.",
           "completed": true
         },
         {
-          "task": "In `UIApp::handle_events`, capture key presses and push them into `sequence_accumulator` (symmetrical input capture precondition).",
+          "task": "Handle generic AppSignal::RequestSlide, RequestJumpToTop, and RequestJumpToBottom in UIApp::handle_signal, checking will_slide_reload and prompting on background search active.",
           "completed": true
         },
         {
-          "task": "Call `KeyBindings::resolve_sequence` with `sequence_accumulator` and `input_mode`.",
+          "task": "Implement ensure_cursor_visible(global_cursor_offset) in UIApp using slide_view_by_rows and sync_local_cursor.",
           "completed": true
         },
         {
-          "task": "For `SequenceResult::Complete(action)`: dispatch the action, clear `sequence_accumulator` (flush accumulator postcondition), and clear fallback/timer.",
-          "completed": true
-        },
-        {
-          "task": "For `SequenceResult::Ambiguous(action)`: store `action` in `ambiguous_fallback`, set `last_key_time = Some(Instant::now())`.",
-          "completed": true
-        },
-        {
-          "task": "For `SequenceResult::Pending`: set `last_key_time = Some(Instant::now())`.",
-          "completed": true
-        },
-        {
-          "task": "For `SequenceResult::NoMatch`: if there is an `ambiguous_fallback` action, dispatch it. Then clear the `sequence_accumulator` (flush accumulator postcondition) and execute the Symmetrical Accumulator Fallback Re-evaluation Rule (re-evaluate the final triggering key event as a single-key sequence). Clear fallback/timer.",
-          "completed": true
-        },
-        {
-          "task": "Implement periodic interval polling inside `UIApp::run` to check if `last_key_time` has elapsed more than 500ms. If expired, execute any stored `ambiguous_fallback` action, clear `sequence_accumulator`, and clear fallback/timer (non-overlapping timers state invariant).",
-          "completed": true
-        },
-        {
-          "task": "De-stutter `WelcomeComponent` by tracking the last tick time with an `Instant` inside the main application loop, ensuring physics animation ticks are driven by elapsed time intervals (e.g. 30ms) independently of terminal input poll.",
-          "completed": true
-        },
-        {
-          "task": "Write comprehensive unit tests validating sequence compilation, Symmetrical Accumulator Fallback Re-evaluation, and key timeout action execution.",
+          "task": "Run a subagent to evaluate if the implementation of ui_app_handle_events is fully faithful to the @IMPLEMENTATION_PLAN.md and obtain its formal approval.",
           "completed": true
         }
       ]
@@ -811,7 +791,7 @@
       "parent_id": "grep_search_engine",
       "implements_id": null,
       "description": "SIMD-optimized content search across giant files using fff_search GrepEngine",
-      "status": "new",
+      "status": "modifying",
       "stage": "implemented",
       "location": null,
       "properties": null,
@@ -829,13 +809,17 @@
           },
           "match_limit": {
             "type": "integer"
+          },
+          "search_chunk_size": {
+            "type": "integer"
           }
         },
         "required": [
           "file_path",
           "query_str",
           "cursor_offset",
-          "match_limit"
+          "match_limit",
+          "search_chunk_size"
         ]
       },
       "outputs": {
@@ -856,18 +840,80 @@
           "description": "reads"
         }
       ],
-      "implementation_spec": null,
+      "implementation_spec": {
+        "pattern_or_system": null,
+        "invariants": [
+          {
+            "name": "zero_copy_search",
+            "type": "state_invariant",
+            "description": "The search must be conducted directly on the shared Arc<Vec<u8>> slice without copying the buffer or performing file-system reads."
+          },
+          {
+            "name": "quick_cancellation",
+            "type": "state_invariant",
+            "description": "The custom GrepSink must poll the cancel_token on every single match, and the search loop must check the cancel_token at each chunk boundary to halt instantly."
+          },
+          {
+            "name": "symmetrical_slices",
+            "type": "state_invariant",
+            "description": "The search is split into forward and backward sweeps, with the backward sweep moving right-to-left from the cursor offset to find closest matches first."
+          }
+        ],
+        "logic_steps": [
+          {
+            "sequence": 1,
+            "name": "Prepare Search Slices",
+            "description": "Acquire shared references to the buffer. Retrieve the forward slice (&buffer[cursor..len]) and the backward slice (&buffer[0..cursor]).",
+            "algorithm": null,
+            "complexity": null
+          },
+          {
+            "sequence": 2,
+            "name": "Execute Forward Chunked Scan",
+            "description": "Partition the forward slice into chunks of search_chunk_size. At each chunk boundary, check the cancel_token and exit immediately if true. Run fff_grep forward on each chunk to collect matches up to target_count.",
+            "algorithm": null,
+            "complexity": null
+          },
+          {
+            "sequence": 3,
+            "name": "Execute Backward Chunked Scan",
+            "description": "Partition the backward slice into chunks of search_chunk_size. Scan chunks in reverse order (closest to cursor offset first). At each chunk boundary, check the cancel_token and exit if true. Run fff_grep over each chunk, and terminate early if collected matches satisfy target_count.",
+            "algorithm": null,
+            "complexity": null
+          },
+          {
+            "sequence": 4,
+            "name": "Combine and Sort Results",
+            "description": "Combine forward and backward matches, sort them by start offset, find the active match closest to the starting cursor, and return GrepSearchResult.",
+            "algorithm": null,
+            "complexity": null
+          }
+        ],
+        "validation": []
+      },
       "modification_tasks": [
         {
-          "task": "Import fff_search::grep::{GrepEngine, GrepOptions} in src/ui.rs or a dedicated search module.",
+          "task": "Define pub search_chunk_size: usize in PickerConfig in src/config.rs",
           "completed": true
         },
         {
-          "task": "Implement a search_file helper function wrapping GrepEngine::new().search_file() to return a list of matching offsets.",
+          "task": "Add search_chunk_size argument to Args in src/main.rs and parse it in main()",
           "completed": true
         },
         {
-          "task": "Update GrepSearchEngine::search_file in src/search.rs to transmit the direct Result<GrepSearchResult> over the Sender channel, completely eliminating flat tuple conversions.",
+          "task": "Update GrepSearchEngine::search_file in src/search.rs to accept search_chunk_size",
+          "completed": true
+        },
+        {
+          "task": "Implement chunked forward search loop in GrepSearchEngine::search_file checking cancel_token on each chunk",
+          "completed": true
+        },
+        {
+          "task": "Implement chunked backward search loop in GrepSearchEngine::search_file scanning chunks backwards and terminating early",
+          "completed": true
+        },
+        {
+          "task": "Verify with unit tests in src/search.rs",
           "completed": true
         }
       ]
@@ -928,33 +974,38 @@
           {
             "name": "cursor_match_sync",
             "type": "post_condition",
-            "description": "The cursor offset of the active view must correspond exactly to the offset of the currently selected match index"
+            "description": "The cursor offset of the active view must correspond exactly to the offset of the currently selected match index."
           },
           {
             "name": "safe_empty_matches",
             "type": "pre_condition",
-            "description": "Navigation keys (n/N) must be safely ignored with zero side-effects if the matches array is empty"
+            "description": "Navigation keys (n/N) must be safely ignored with zero side-effects if the matches array is empty."
+          },
+          {
+            "name": "cancel_before_move",
+            "type": "pre_condition",
+            "description": "Any navigation, scrolling, viewport sliding, or new file loading actions must invoke cancel_and_join_search prior to changing any state."
           }
         ],
         "logic_steps": [
           {
             "sequence": 1,
-            "name": "Spawning search triggers",
-            "description": "invoke centralized `spawn_background_search` helper with query and load offset.",
+            "name": "Trigger background search",
+            "description": "When starting a search, cancel any active search, spawn a new thread, set cancel_token, and pass the shared Arc-wrapped buffer.",
             "algorithm": null,
             "complexity": null
           },
           {
             "sequence": 2,
-            "name": "Background Polling Event",
-            "description": "poll Result<GrepSearchResult> via direct channel and handle match jumps/highlighting.",
+            "name": "Cancel on scroll or slide",
+            "description": "If any scrolling, navigation, viewport sliding, or new file loading action is triggered, invoke cancel_and_join_search immediately.",
             "algorithm": null,
             "complexity": null
           },
           {
             "sequence": 3,
-            "name": "UI status rendering",
-            "description": "Format and display [index/total] and errors directly in normal mode status line.",
+            "name": "Handle background result",
+            "description": "Poll the search results from the background channel, updating active selection, highlighting, or displaying search stats and errors.",
             "algorithm": null,
             "complexity": null
           }
@@ -963,19 +1014,31 @@
       },
       "modification_tasks": [
         {
-          "task": "Create or refactor centralized `spawn_background_search` helper inside `UIApp` in `src/ui.rs` accepting the search query and viewport offset.",
+          "task": "In src/ui.rs, update the background search spawner to first cancel any active search using self.cancel_and_join_search().",
           "completed": true
         },
         {
-          "task": "Poll `Result<GrepSearchResult>` via the `grep_receiver` channel in `UIApp::handle_key` or main event loop, and transition footer/status state to normal, handling highlighting and jumping to matches.",
+          "task": "Spawn the search thread using GrepSearchEngine::search_file, passing a clone of the Arc-wrapped buffer, current buffer offset, query, cursor, limits, and a cancel token.",
           "completed": true
         },
         {
-          "task": "Update normal mode status line formatting to dynamically render search stats `[index/total]` and display any search/engine errors gracefully.",
+          "task": "Store the JoinHandle of the spawned thread in self.grep_thread and the cancel token in self.grep_state.cancel_token.",
           "completed": true
         },
         {
-          "task": "Implement unit tests verifying that search trigger and navigation (n/N) behaves correctly under various boundary conditions, keeping cursor offset synchronized.",
+          "task": "Poll self.grep_receiver in the event loop, reset thread/channel variables on completion, and slide/reposition the viewport to the active match offset.",
+          "completed": true
+        },
+        {
+          "task": "In n/N key action handlers, safely ignore the input if the matches array is empty (safe_empty_matches precondition).",
+          "completed": true
+        },
+        {
+          "task": "When navigating matches using n/N, update self.grep_state.active_match_index and align the viewport cursor offset exactly with the selected match offset (cursor_match_sync).",
+          "completed": true
+        },
+        {
+          "task": "Write unit tests in src/ui.rs verifying that keyboard action processing maps n/N correctly, respects empty match checks, and triggers cancellation on view sliding.",
           "completed": true
         }
       ]
@@ -1473,18 +1536,22 @@
       "parent_id": null,
       "implements_id": null,
       "description": "Visual component rendering hex and ASCII bytes side-by-side with localized cursor offsets and viewport alignment checks",
-      "status": "new",
+      "status": "modifying",
       "stage": "implemented",
       "location": null,
       "properties": {
         "type": "object",
         "properties": {
-          "cursor_offset": {
+          "local_row": {
+            "type": "integer"
+          },
+          "local_col": {
             "type": "integer"
           }
         },
         "required": [
-          "cursor_offset"
+          "local_row",
+          "local_col"
         ]
       },
       "inputs": null,
@@ -1493,19 +1560,15 @@
       "implementation_spec": null,
       "modification_tasks": [
         {
-          "task": "Ensure the `HexViewComponent` struct in `src/ui.rs` has the public property `cursor_offset: u64`.",
+          "task": "Update HexViewComponent state structure in src/ui.rs to use local_row: usize and local_col: usize instead of cursor_offset.",
           "completed": true
         },
         {
-          "task": "Implement `Default` for `HexViewComponent` initializing `cursor_offset` to `0`.",
+          "task": "Implement HexViewComponent::sync_local_cursor(&mut self, global_cursor_offset: u64, file_view: &BufferedFileView, cols: usize) in src/ui.rs.",
           "completed": true
         },
         {
-          "task": "Provide helper methods like `ensure_cursor_visible` to calculate viewport window alignment on the `BufferedFileView` based on `cursor_offset` and active rows/cols geometry.",
-          "completed": true
-        },
-        {
-          "task": "Implement correct rendering methods for `HexViewComponent` in `src/ui.rs` to display hex dump columns and decoded ASCII lines.",
+          "task": "Run a subagent to evaluate if the implementation of HexViewComponent is fully faithful to the @IMPLEMENTATION_PLAN.md and obtain its formal approval.",
           "completed": true
         }
       ]
@@ -1528,42 +1591,42 @@
         "pattern_or_system": null,
         "invariants": [
           {
-            "name": "cursor_offset_bounds",
-            "type": "state_invariant",
-            "description": "cursor_offset must be strictly bounded within 0 and ctx.file_size saturating_sub(1)."
-          },
-          {
             "name": "no_direct_file_io",
             "type": "pre_condition",
-            "description": "The component does not have a reference to the active FileView and cannot invoke disk reads."
+            "description": "The component does not have a reference to the active FileView and cannot invoke disk reads or modify absolute offsets directly."
+          },
+          {
+            "name": "local_coordinates_boundary_safety",
+            "type": "state_invariant",
+            "description": "Local row and col values must remain strictly bounded within active viewport dimensions [0..rows) and [0..cols)."
           }
         ],
         "logic_steps": [
           {
             "sequence": 1,
-            "name": "Check Quit or ViewMode Toggle",
-            "description": "If Quit or ToggleViewMode action, emit Quit or ToggleViewMode signal directly up to UIApp.",
+            "name": "Get context boundaries",
+            "description": "Calculate boundaries from AppContext (cols, rows, viewport_bytes_len).",
             "algorithm": null,
             "complexity": null
           },
           {
             "sequence": 2,
-            "name": "Process Localized Movements",
-            "description": "If Arrow keys or Page keys, adjust cursor_offset strictly in-memory using ctx.cols/rows and bounded by ctx.file_size.",
+            "name": "Local movement handling",
+            "description": "Match incoming action and handle local cell movements.",
             "algorithm": null,
             "complexity": null
           },
           {
             "sequence": 3,
-            "name": "Bubble Heavy Jumps",
-            "description": "If ScrollToTop or ScrollToBottom, emit ScrollToTop or ScrollToBottom signal up to UIApp to schedule a DeferredTask.",
+            "name": "Boundary exit signaling",
+            "description": "If arrow keys cross boundary or page-scroll keys are hit, emit RequestSlide or RequestJump signals instead of modifying state locally.",
             "algorithm": null,
             "complexity": null
           },
           {
             "sequence": 4,
-            "name": "Return Consumption State",
-            "description": "Return Ok(true) if action was matched, or Ok(false) otherwise to propagate.",
+            "name": "Verification and validation",
+            "description": "Run a subagent to evaluate if the implementation of hex_view_handle_action is fully faithful to the @IMPLEMENTATION_PLAN.md and obtain its formal approval.",
             "algorithm": null,
             "complexity": null
           }
@@ -1572,27 +1635,15 @@
       },
       "modification_tasks": [
         {
-          "task": "Implement `handle_action` for `HexViewComponent` in `src/ui.rs` conforming to the `component_handle_action` signature.",
+          "task": "Refactor HexViewComponent's handle_action to track movements on a local 2D grid instead of global u64 cursor_offset.",
           "completed": true
         },
         {
-          "task": "Handle `AppAction::Quit` and `AppAction::ToggleViewMode` by emitting the corresponding `AppSignal` and returning `Ok(true)`.",
+          "task": "Emit RequestSlide and RequestJump signals upon boundary exits.",
           "completed": true
         },
         {
-          "task": "Process arrow and page-up/down movements in-memory: adjust `self.cursor_offset` using `ctx.cols`, `ctx.rows`, and clamp it to `[0..ctx.file_size)` to enforce the `cursor_offset_bounds` invariant.",
-          "completed": true
-        },
-        {
-          "task": "For `ScrollToTop` and `ScrollToBottom` actions, emit the appropriate signals (`ScrollToTop`/`ScrollToBottom`) up to `UIApp` to defer disk-seeking, satisfying the `no_direct_file_io` precondition.",
-          "completed": true
-        },
-        {
-          "task": "Update `UIApp`'s `dispatch_action` or `execute_deferred_task` to handle these bubbled signals and run the actual viewport sliding and file seeking logic on `BufferedFileView`.",
-          "completed": true
-        },
-        {
-          "task": "Write unit tests for `HexViewComponent::handle_action` to assert correct cursor boundaries, action consumption, and bubbled signals.",
+          "task": "Run a subagent to evaluate if the implementation of hex_view_handle_action is fully faithful to the @IMPLEMENTATION_PLAN.md and obtain its formal approval.",
           "completed": true
         }
       ]
@@ -1653,22 +1704,15 @@
         "logic_steps": [
           {
             "sequence": 1,
-            "name": "Check Quit or ViewMode Toggle",
-            "description": "If Quit or ToggleViewMode action, emit Quit or ToggleViewMode signal directly up to UIApp.",
+            "name": "Match action",
+            "description": "Match incoming action.",
             "algorithm": null,
             "complexity": null
           },
           {
             "sequence": 2,
-            "name": "Bubble Scroll Signals",
-            "description": "If MoveCursorUp or MoveCursorDown, emit PlainTextScrollUp or PlainTextScrollDown signal up to UIApp to perform slide.",
-            "algorithm": null,
-            "complexity": null
-          },
-          {
-            "sequence": 3,
-            "name": "Return Consumption State",
-            "description": "Return Ok(true) if action was matched, or Ok(false) otherwise to propagate.",
+            "name": "Emit generic sliding signals",
+            "description": "Emit RequestSlide or RequestJump signals up to UIApp on scrolling keys.",
             "algorithm": null,
             "complexity": null
           }
@@ -1677,27 +1721,11 @@
       },
       "modification_tasks": [
         {
-          "task": "Implement `handle_action` for `PlainTextViewComponent` in `src/ui.rs` conforming to the `component_handle_action` signature.",
+          "task": "Update PlainTextViewComponent's handle_action to emit generic RequestSlide or RequestJump signals instead of PlainTextScrollUp/Down.",
           "completed": true
         },
         {
-          "task": "Handle `AppAction::Quit` and `AppAction::ToggleViewMode` by emitting `AppSignal::Quit` and `AppSignal::ToggleViewMode` respectively and returning `Ok(true)`.",
-          "completed": true
-        },
-        {
-          "task": "Handle `MoveCursorUp` and `MoveCursorDown` actions by emitting `AppSignal::PlainTextScrollUp` or `AppSignal::PlainTextScrollDown` up to `UIApp` instead of executing direct file sliding internally, keeping the `no_direct_file_io` precondition.",
-          "completed": true
-        },
-        {
-          "task": "Ensure unmatched actions return `Ok(false)` to permit event bubbling.",
-          "completed": true
-        },
-        {
-          "task": "Update `UIApp`'s event dispatching to handle the scroll-up and scroll-down signals by executing sliding actions on the plain text file view.",
-          "completed": true
-        },
-        {
-          "task": "Write unit tests in `src/ui.rs` or `src/config.rs` to verify that `PlainTextViewComponent::handle_action` correctly maps inputs to bubbled signals.",
+          "task": "Run a subagent to evaluate if the implementation of plain_text_view_handle_action is fully faithful to the @IMPLEMENTATION_PLAN.md and obtain its formal approval.",
           "completed": true
         }
       ]
@@ -1760,6 +1788,347 @@
         },
         {
           "task": "Verify that GrepSearchResult struct implements Debug and Clone traits and perfectly matches the compiled contract properties.",
+          "completed": true
+        }
+      ]
+    },
+    "buffered_file": {
+      "id": "buffered_file",
+      "name": "BufferedFile",
+      "type": "class",
+      "parent_id": null,
+      "implements_id": null,
+      "description": "Core file reading and sliding cache buffer management class. Keeps the active file window in a thread-safe Arc-wrapped buffer.",
+      "status": "new",
+      "stage": "implemented",
+      "location": null,
+      "properties": {
+        "type": "object",
+        "properties": {
+          "has_data": {
+            "type": "boolean"
+          },
+          "buffer_start_offset_in_file": {
+            "type": "integer"
+          },
+          "size": {
+            "type": "integer"
+          },
+          "buffer": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          }
+        },
+        "required": [
+          "has_data",
+          "buffer_start_offset_in_file",
+          "size",
+          "buffer"
+        ]
+      },
+      "inputs": null,
+      "outputs": null,
+      "side_effects": [],
+      "implementation_spec": null,
+      "modification_tasks": [
+        {
+          "task": "Update BufferedFile struct definition in src/buffered_file.rs to wrap buffer in std::sync::Arc<Vec<u8>> instead of Vec<u8>.",
+          "completed": true
+        },
+        {
+          "task": "Update BufferedFile::new to initialize buffer with Arc::new(vec![0; capacity]).",
+          "completed": true
+        },
+        {
+          "task": "Update copy_range_u64 to obtain exclusive mutable access using Arc::get_mut(&mut self.buffer).expect() prior to mutating with copy_within.",
+          "completed": true
+        },
+        {
+          "task": "Update load_offset_absolute to obtain exclusive mutable access using Arc::get_mut(&mut self.buffer).expect() prior to slicing new_data_range mutably.",
+          "completed": true
+        },
+        {
+          "task": "Update load_next to obtain exclusive mutable access using Arc::get_mut(&mut self.buffer).expect() prior to calling read_fill_buffer.",
+          "completed": true
+        },
+        {
+          "task": "Run cargo test --lib buffered_file to verify that all existing cache tests pass successfully with the Arc-wrapped cache buffer.",
+          "completed": true
+        }
+      ]
+    },
+    "buffered_file_read_at": {
+      "id": "buffered_file_read_at",
+      "name": "Read At Method",
+      "type": "function",
+      "parent_id": "buffered_file",
+      "implements_id": null,
+      "description": "Loads data from the file on disk into the sliding memory cache at the specified offset.",
+      "status": "new",
+      "stage": "implemented",
+      "location": null,
+      "properties": null,
+      "inputs": {
+        "type": "object",
+        "properties": {
+          "offset": {
+            "type": "integer"
+          },
+          "len": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "offset",
+          "len"
+        ]
+      },
+      "outputs": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "success"
+        ]
+      },
+      "side_effects": [
+        {
+          "target": "fs",
+          "description": "read"
+        }
+      ],
+      "implementation_spec": {
+        "pattern_or_system": null,
+        "invariants": [
+          {
+            "name": "exclusive_mutation_safety",
+            "type": "pre_condition",
+            "description": "Any active background search thread must be cancelled and joined before mutating the cached scroll buffer, ensuring Arc::get_mut succeeds with exactly 1 strong reference."
+          }
+        ],
+        "logic_steps": [
+          {
+            "sequence": 1,
+            "name": "Acquire exclusive buffer access",
+            "description": "Obtain a mutable reference to the underlying Vec<u8> using Arc::get_mut. Raise an error or panic if exclusive mutation access cannot be acquired.",
+            "algorithm": null,
+            "complexity": null
+          },
+          {
+            "sequence": 2,
+            "name": "Reload data from disk",
+            "description": "Load the specified segment of bytes from disk into the cached memory buffer using the file handle.",
+            "algorithm": null,
+            "complexity": null
+          }
+        ],
+        "validation": []
+      },
+      "modification_tasks": [
+        {
+          "task": "Acquire exclusive mutable access to self.buffer inside load_offset_absolute using Arc::get_mut(&mut self.buffer).expect() to enforce safety preconditions.",
+          "completed": true
+        },
+        {
+          "task": "Panic or error out clearly if Arc::get_mut fails, indicating a concurrency violation where a background search thread was not properly cancelled or joined.",
+          "completed": true
+        },
+        {
+          "task": "Verify file pointer repositioning and disk read operations are fully directed into the acquired mutable buffer segment.",
+          "completed": true
+        },
+        {
+          "task": "Add a unit test in src/buffered_file.rs that spawns a thread holding a clone of self.buffer, and verify that load_offset_absolute correctly panics/errors.",
+          "completed": true
+        }
+      ]
+    },
+    "cancel_and_join_search": {
+      "id": "cancel_and_join_search",
+      "name": "Cancel and Join Search Thread",
+      "type": "function",
+      "parent_id": "ui_app",
+      "implements_id": null,
+      "description": "Forcefully cancels the active background search thread using the atomic token, and block-joins the thread handle to guarantee exclusive buffer access.",
+      "status": "modifying",
+      "stage": "implemented",
+      "location": null,
+      "properties": null,
+      "inputs": null,
+      "outputs": null,
+      "side_effects": [],
+      "implementation_spec": {
+        "pattern_or_system": null,
+        "invariants": [
+          {
+            "name": "quick_thread_reclaim",
+            "type": "post_condition",
+            "description": "Once cancel_and_join_search returns, there must be zero active background threads holding references to the shared buffer, allowing safe mutation via Arc::get_mut."
+          },
+          {
+            "name": "clear_searching_visual",
+            "type": "post_condition",
+            "description": "The visual [SEARCHING...] status message is cleared and footer_state is reset to Normal immediately upon cancellation."
+          }
+        ],
+        "logic_steps": [
+          {
+            "sequence": 1,
+            "name": "Signal cancellation",
+            "description": "Load the cancel token and set it to true so the search sink and chunk scanning loops halt scanning instantly.",
+            "algorithm": null,
+            "complexity": null
+          },
+          {
+            "sequence": 2,
+            "name": "Join thread handle",
+            "description": "Take the grep_thread JoinHandle from UIApp and block-join it to release the reference to the cache buffer.",
+            "algorithm": null,
+            "complexity": null
+          },
+          {
+            "sequence": 3,
+            "name": "Reset search state flags",
+            "description": "Set is_searching to false, clear any active thread/token states on UIApp, and reset footer_state to Normal if it is BackgroundSearch or CancelSearchPrompt.",
+            "algorithm": null,
+            "complexity": null
+          }
+        ],
+        "validation": []
+      },
+      "modification_tasks": [
+        {
+          "task": "Define CancelSearchPrompt variant in FooterState in src/ui.rs",
+          "completed": true
+        },
+        {
+          "task": "Define pending_reload_action in UIApp in src/ui.rs",
+          "completed": true
+        },
+        {
+          "task": "Implement will_slide_reload on BufferedFileView in src/buffered_file.rs",
+          "completed": true
+        },
+        {
+          "task": "Implement action_or_signal_will_reload on UIApp in src/ui.rs",
+          "completed": true
+        },
+        {
+          "task": "Update UIApp::cancel_and_join_search to reset footer_state to Normal",
+          "completed": true
+        },
+        {
+          "task": "Modify UIApp::dispatch_action to intercept reload-triggering actions, show prompt, and handle Y/N",
+          "completed": true
+        },
+        {
+          "task": "Remove aggressive self.cancel_and_join_search from UIApp::handle_signal and normal navigation keys",
+          "completed": true
+        }
+      ]
+    },
+    "buffered_file_view_slide_by_rows": {
+      "id": "buffered_file_view_slide_by_rows",
+      "name": "slide_view_by_rows",
+      "type": "function",
+      "parent_id": "BufferedFileView",
+      "implements_id": null,
+      "description": "Slides the viewport by a given row delta, respecting the allow_reload directive and returning a Result<bool> indicating if a slide actually took place.",
+      "status": "new",
+      "stage": "implemented",
+      "location": null,
+      "properties": null,
+      "inputs": {
+        "type": "object",
+        "properties": {
+          "row_delta": {
+            "type": "integer"
+          },
+          "cols": {
+            "type": "integer"
+          },
+          "allow_reload": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "row_delta",
+          "cols",
+          "allow_reload"
+        ]
+      },
+      "outputs": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "success"
+        ]
+      },
+      "side_effects": [],
+      "implementation_spec": {
+        "pattern_or_system": null,
+        "invariants": [
+          {
+            "name": "no_out_of_bounds_reloads",
+            "type": "pre_condition",
+            "description": "If allow_reload is false and a reload is needed, slide_view_by_rows must return Ok(false) without modifying any state."
+          }
+        ],
+        "logic_steps": [
+          {
+            "sequence": 1,
+            "name": "Calculate byte delta",
+            "description": "Calculate byte offset delta: row_delta * cols.",
+            "algorithm": null,
+            "complexity": null
+          },
+          {
+            "sequence": 2,
+            "name": "Check reload needed",
+            "description": "Query will_slide_reload with computed byte delta.",
+            "algorithm": null,
+            "complexity": null
+          },
+          {
+            "sequence": 3,
+            "name": "Verify authorization",
+            "description": "If reload is needed and allow_reload is false, abort and return Ok(false).",
+            "algorithm": null,
+            "complexity": null
+          },
+          {
+            "sequence": 4,
+            "name": "Slide viewport",
+            "description": "Slide viewport using slide_view with byte delta.",
+            "algorithm": null,
+            "complexity": null
+          },
+          {
+            "sequence": 5,
+            "name": "Return success",
+            "description": "Return Ok(true) indicating a successful slide.",
+            "algorithm": null,
+            "complexity": null
+          }
+        ],
+        "validation": []
+      },
+      "modification_tasks": [
+        {
+          "task": "Implement BufferedFileView::slide_view_by_rows(row_delta: i64, cols: usize, allow_reload: bool) -> Result<bool> in src/buffered_file.rs.",
+          "completed": true
+        },
+        {
+          "task": "Run a subagent to evaluate if the implementation of slide_view_by_rows is fully faithful to the @IMPLEMENTATION_PLAN.md and obtain its formal approval.",
           "completed": true
         }
       ]

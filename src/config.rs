@@ -6,6 +6,9 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader};
 use std::path::Path;
 
+pub const HEX_RADIX: u32 = 16;
+pub const SEARCH_PREVIEW_PADDING: usize = 60;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
     Welcome,
@@ -42,6 +45,7 @@ pub struct PickerConfig {
     pub match_limit: usize,
     pub preview_buffer_capacity: usize,
     pub preview_context_offset: u64,
+    pub search_chunk_size: usize,
 }
 
 impl Default for PickerConfig {
@@ -57,6 +61,7 @@ impl Default for PickerConfig {
             match_limit: 1000,
             preview_buffer_capacity: 4096,
             preview_context_offset: 64,
+            search_chunk_size: 100 * 1024 * 1024,
         }
     }
 }

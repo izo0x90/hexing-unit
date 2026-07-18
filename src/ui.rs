@@ -20,6 +20,7 @@ pub enum FooterState {
     SearchPrompt,
     BackgroundSearch,
     LoadingBlock,
+    CancelSearchPrompt,
 }
 
 #[derive(Debug, Clone)]
@@ -55,6 +56,26 @@ pub mod layout_consts {
 
     // Hex view formatting
     pub const HEX_SECTION_SEPARATOR: &'static str = "-";
+
+    pub const GRID_DIVISION_FACTOR: u16 = 3;
+    pub const HEX_COL_WIDTH_FACTOR: u16 = 2;
+    pub const BYTES_PER_CHAR_FACTOR: u16 = 2;
+    pub const HEADER_HEIGHT_LINES: u16 = 1;
+    pub const FOOTER_HEIGHT_LINES: u16 = 1;
+    pub const FIRST_MATCH_INDEX: usize = 1;
+
+    pub const HEX_BYTE_STR_STRIDE: usize = 2;
+    pub const LARGE_LAYOUT_BREAKPOINT: u16 = 95;
+    pub const MEDIUM_LAYOUT_BREAKPOINT: u16 = 65;
+
+    pub const ADDRESS_PREFIX_PADDING: u16 = 13;
+    pub const FINDER_PREVIEW_COLUMN_DIVISOR: usize = 4;
+    pub const FINDER_PREVIEW_SEPARATOR_STRIDE: u16 = 3;
+
+    pub const MULTI_KEY_TIMEOUT_MS: u64 = 500;
+    pub const ANIMATION_TICK_RATE_MS: u64 = 30;
+    pub const IDLE_LOOP_SLEEP_MS: u64 = 1;
+    pub const EVENT_POLL_TIMEOUT_MS: u64 = 5;
 }
 
 use crate::buffered_file::{classify_byte, special_chars};
@@ -101,6 +122,9 @@ pub enum AppSignal {
     ScrollToBottom,
     PlainTextScrollUp,
     PlainTextScrollDown,
+    RequestSlide(i64, i64),
+    RequestJumpToTop,
+    RequestJumpToBottom,
 }
 
 impl std::fmt::Debug for AppSignal {
@@ -123,6 +147,11 @@ impl std::fmt::Debug for AppSignal {
             AppSignal::ScrollToBottom => write!(f, "ScrollToBottom"),
             AppSignal::PlainTextScrollUp => write!(f, "PlainTextScrollUp"),
             AppSignal::PlainTextScrollDown => write!(f, "PlainTextScrollDown"),
+            AppSignal::RequestSlide(delta, b_delta) => {
+                write!(f, "RequestSlide({}, {})", delta, b_delta)
+            }
+            AppSignal::RequestJumpToTop => write!(f, "RequestJumpToTop"),
+            AppSignal::RequestJumpToBottom => write!(f, "RequestJumpToBottom"),
         }
     }
 }
@@ -131,6 +160,8 @@ pub struct AppContext<'a> {
     pub cols: usize,
     pub rows: usize,
     pub file_size: u64,
+    pub viewport_start_offset: u64,
+    pub viewport_bytes_len: usize,
     pub input_mode: &'a mut InputMode,
     pub signals: &'a mut Vec<AppSignal>,
 }
@@ -147,40 +178,49 @@ pub trait Component {
 
 #[derive(Debug, Clone, Copy)]
 pub struct HexViewComponent {
-    pub cursor_offset: u64,
+    pub local_row: usize,
+    pub local_col: usize,
 }
 
 impl Default for HexViewComponent {
     fn default() -> Self {
-        Self { cursor_offset: 0 }
+        Self {
+            local_row: 0,
+            local_col: 0,
+        }
     }
 }
 
 impl HexViewComponent {
-    pub fn ensure_cursor_visible(
-        cursor_offset: u64,
-        file_view: &mut BufferedFileView,
+    pub fn sync_local_cursor(
+        &mut self,
+        global_cursor_offset: u64,
+        file_view: &BufferedFileView,
         cols: usize,
-    ) -> crate::Result<()> {
+    ) {
         let view_start = file_view.buffer_offset() + file_view.start as u64;
-        let view_end = file_view.buffer_offset() + file_view.data_end() as u64;
-
-        if cursor_offset < view_start {
-            let diff = view_start - cursor_offset;
-            let lines = (diff + cols as u64 - 1) / cols as u64;
-            file_view.slide_view(-(lines as i64 * cols as i64))?;
-        } else if cursor_offset >= view_end {
-            let diff = cursor_offset - view_end + 1;
-            let lines = (diff + cols as u64 - 1) / cols as u64;
-            file_view.slide_view(lines as i64 * cols as i64)?;
+        if global_cursor_offset >= view_start {
+            let relative_offset = (global_cursor_offset - view_start) as usize;
+            if cols > 0 {
+                self.local_row = relative_offset / cols;
+                self.local_col = relative_offset % cols;
+            }
+        } else {
+            self.local_row = 0;
+            self.local_col = 0;
         }
-        Ok(())
     }
 }
 
 impl Component for HexViewComponent {
     fn handle_action(&mut self, action: &AppAction, ctx: &mut AppContext) -> crate::Result<bool> {
         let file_size_val = ctx.file_size;
+        let cols = ctx.cols;
+        let rows = ctx.rows;
+        let viewport_bytes_len = ctx.viewport_bytes_len;
+        let view_start = ctx.viewport_start_offset;
+
+        let local_idx = self.local_row * cols + self.local_col;
 
         match action {
             AppAction::Quit => {
@@ -188,54 +228,65 @@ impl Component for HexViewComponent {
                 Ok(true)
             }
             AppAction::MoveCursorLeft => {
-                if self.cursor_offset > 0 {
-                    self.cursor_offset -= 1;
+                if local_idx > 0 {
+                    let new_idx = local_idx - 1;
+                    self.local_row = new_idx / cols;
+                    self.local_col = new_idx % cols;
                     ctx.emit(AppSignal::MarkDirty);
+                } else if view_start > 0 {
+                    ctx.emit(AppSignal::RequestSlide(-1, -1));
                 }
                 Ok(true)
             }
             AppAction::MoveCursorRight => {
-                if self.cursor_offset < file_size_val.saturating_sub(1) {
-                    self.cursor_offset += 1;
+                if local_idx + 1 < viewport_bytes_len {
+                    let new_idx = local_idx + 1;
+                    self.local_row = new_idx / cols;
+                    self.local_col = new_idx % cols;
                     ctx.emit(AppSignal::MarkDirty);
+                } else if view_start + (viewport_bytes_len as u64) < file_size_val {
+                    ctx.emit(AppSignal::RequestSlide(1, 1));
                 }
                 Ok(true)
             }
             AppAction::MoveCursorUp => {
-                if self.cursor_offset >= ctx.cols as u64 {
-                    self.cursor_offset -= ctx.cols as u64;
+                if self.local_row > 0 {
+                    self.local_row -= 1;
                     ctx.emit(AppSignal::MarkDirty);
+                } else if view_start > 0 {
+                    ctx.emit(AppSignal::RequestSlide(-1, -(cols as i64)));
                 }
                 Ok(true)
             }
             AppAction::MoveCursorDown => {
-                if self.cursor_offset + (ctx.cols as u64) < file_size_val {
-                    self.cursor_offset += ctx.cols as u64;
+                if (self.local_row + 1) * cols + self.local_col < viewport_bytes_len {
+                    self.local_row += 1;
                     ctx.emit(AppSignal::MarkDirty);
+                } else if (self.local_row + 1) * cols < viewport_bytes_len {
+                    self.local_row += 1;
+                    self.local_col = (viewport_bytes_len - 1) % cols;
+                    ctx.emit(AppSignal::MarkDirty);
+                } else if view_start + (viewport_bytes_len as u64) < file_size_val {
+                    ctx.emit(AppSignal::RequestSlide(1, cols as i64));
                 }
                 Ok(true)
             }
             AppAction::ScrollDownPage => {
-                let page_size_bytes = (ctx.rows * ctx.cols) as u64;
-                self.cursor_offset = self
-                    .cursor_offset
-                    .saturating_add(page_size_bytes)
-                    .min(file_size_val.saturating_sub(1));
-                ctx.emit(AppSignal::MarkDirty);
+                let page_size_bytes = (rows * cols) as i64;
+                ctx.emit(AppSignal::RequestSlide(rows as i64, page_size_bytes));
                 Ok(true)
             }
             AppAction::ScrollUpPage => {
-                let page_size_bytes = (ctx.rows * ctx.cols) as u64;
-                self.cursor_offset = self.cursor_offset.saturating_sub(page_size_bytes);
-                ctx.emit(AppSignal::MarkDirty);
+                let page_size_bytes = (rows * cols) as i64;
+                ctx.emit(AppSignal::RequestSlide(-(rows as i64), -page_size_bytes));
                 Ok(true)
             }
             AppAction::ScrollToTop => {
-                ctx.emit(AppSignal::ScrollToTop);
+                ctx.emit(AppSignal::RequestJumpToTop);
                 Ok(true)
             }
             AppAction::ScrollToBottom => {
-                ctx.emit(AppSignal::ScrollToBottom);
+                ctx.emit(AppSignal::RequestJumpToBottom);
                 Ok(true)
             }
             AppAction::ToggleViewMode => {
@@ -252,6 +303,8 @@ pub struct PlainTextViewComponent;
 
 impl Component for PlainTextViewComponent {
     fn handle_action(&mut self, action: &AppAction, ctx: &mut AppContext) -> crate::Result<bool> {
+        let cols = ctx.cols;
+        let rows = ctx.rows;
         match action {
             AppAction::Quit => {
                 ctx.emit(AppSignal::Quit);
@@ -262,11 +315,29 @@ impl Component for PlainTextViewComponent {
                 Ok(true)
             }
             AppAction::MoveCursorUp => {
-                ctx.emit(AppSignal::PlainTextScrollUp);
+                ctx.emit(AppSignal::RequestSlide(-1, -(cols as i64)));
                 Ok(true)
             }
             AppAction::MoveCursorDown => {
-                ctx.emit(AppSignal::PlainTextScrollDown);
+                ctx.emit(AppSignal::RequestSlide(1, cols as i64));
+                Ok(true)
+            }
+            AppAction::ScrollDownPage => {
+                let page_size_bytes = (rows * cols) as i64;
+                ctx.emit(AppSignal::RequestSlide(rows as i64, page_size_bytes));
+                Ok(true)
+            }
+            AppAction::ScrollUpPage => {
+                let page_size_bytes = (rows * cols) as i64;
+                ctx.emit(AppSignal::RequestSlide(-(rows as i64), -page_size_bytes));
+                Ok(true)
+            }
+            AppAction::ScrollToTop => {
+                ctx.emit(AppSignal::RequestJumpToTop);
+                Ok(true)
+            }
+            AppAction::ScrollToBottom => {
+                ctx.emit(AppSignal::RequestJumpToBottom);
                 Ok(true)
             }
             _ => Ok(false),
@@ -292,10 +363,13 @@ pub struct UIApp {
     pub grep_state: crate::search::GrepSearchState,
     pub grep_receiver:
         Option<std::sync::mpsc::Receiver<crate::Result<crate::search::GrepSearchResult>>>,
+    pub grep_thread: Option<std::thread::JoinHandle<()>>,
     pub footer_state: FooterState,
     pub pending_task: Option<DeferredTask>,
     pub search_input: String,
     pub input_mode: InputMode,
+    pub pending_reload_action: Option<AppAction>,
+    pub cursor_offset: u64,
 
     // Caching/State Retention
     is_dirty: bool,                        // True if scroll or resize occurred
@@ -338,6 +412,7 @@ impl UIApp {
         file_path: Option<std::path::PathBuf>,
         picker_config: PickerConfig,
         retained_capacity: usize,
+        initial_size: Rect,
     ) -> UIApp {
         let mut layers = Vec::new();
         if let (Some(fv), Some(fp)) = (file_view, file_path) {
@@ -364,6 +439,9 @@ impl UIApp {
         }
         let _ = shared_picker.trigger_full_rescan_async(&shared_frecency);
 
+        let cached_layout = Some(MainView::calculate_layouts(initial_size));
+        let last_area = Some(initial_size);
+
         Self {
             exit: false,
             theme: Theme::default(),
@@ -378,13 +456,16 @@ impl UIApp {
             shared_frecency,
             grep_state: crate::search::GrepSearchState::default(),
             grep_receiver: None,
+            grep_thread: None,
             footer_state: FooterState::Normal,
             pending_task: None,
             search_input: String::new(),
             input_mode: InputMode::Normal,
+            pending_reload_action: None,
+            cursor_offset: 0,
             is_dirty: true,
-            last_area: None,
-            cached_layout: None,
+            last_area,
+            cached_layout,
             cached_hex_lines: Vec::new(),
             cached_str_lines: Vec::new(),
             cached_address_rows: Vec::new(),
@@ -397,13 +478,13 @@ impl UIApp {
     }
 
     pub fn get_cursor_offset(&self) -> u64 {
-        for layer in &self.layers {
-            match layer {
-                AppLayer::Hex { component, .. } => return component.cursor_offset,
-                _ => {}
-            }
-        }
-        0
+        self.cursor_offset
+    }
+
+    fn bottom_view_start(&self, file_size: u64, cols: usize, rows: usize) -> u64 {
+        let total_rows =
+            file_size.saturating_add(cols as u64).saturating_sub(1) / cols.max(1) as u64;
+        total_rows.saturating_sub(rows as u64) * cols as u64
     }
 
     pub fn replace_base_layer(&mut self, new_base: AppLayer) {
@@ -423,8 +504,8 @@ impl UIApp {
         let cols = self
             .cached_layout
             .as_ref()
-            .map(|l| l.bytes_per_line)
-            .unwrap_or(16);
+            .expect("Layout always initialized")
+            .bytes_per_line;
         let buff_view = BufferedFileView::new(buff_file, cols)?;
 
         let hex_layer = AppLayer::Hex {
@@ -442,15 +523,179 @@ impl UIApp {
         Ok(())
     }
 
+    pub fn cancel_and_join_search(&mut self) {
+        if let Some(ref token) = self.grep_state.cancel_token {
+            token.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(handle) = self.grep_thread.take() {
+            let _ = handle.join();
+        }
+        self.grep_state.is_searching = false;
+        self.grep_state.cancel_token = None;
+        self.grep_receiver = None;
+        if self.footer_state == FooterState::BackgroundSearch
+            || self.footer_state == FooterState::CancelSearchPrompt
+        {
+            self.footer_state = FooterState::Normal;
+        }
+    }
+
+    pub fn handle_signal(
+        &mut self,
+        signal: AppSignal,
+        cols: usize,
+        rows: usize,
+    ) -> crate::Result<()> {
+        match signal {
+            AppSignal::Quit => {
+                self.cancel_and_join_search();
+                self.exit = true;
+            }
+            AppSignal::MarkDirty => {
+                self.is_dirty = true;
+            }
+            AppSignal::PopLayer => {
+                self.layers.pop();
+                self.is_dirty = true;
+            }
+            AppSignal::PushLayer(layer) => {
+                self.layers.push(layer);
+                self.is_dirty = true;
+            }
+            AppSignal::ReplaceBase(new_base) => {
+                self.replace_base_layer(new_base);
+            }
+            AppSignal::ToggleViewMode => {
+                if !self.layers.is_empty() {
+                    let bottom_layer = self.layers.remove(0);
+                    let new_base = match bottom_layer {
+                        AppLayer::Hex {
+                            file_view,
+                            file_path,
+                            ..
+                        } => AppLayer::PlainText {
+                            component: PlainTextViewComponent,
+                            file_view,
+                            file_path,
+                        },
+                        AppLayer::PlainText {
+                            file_view,
+                            file_path,
+                            ..
+                        } => AppLayer::Hex {
+                            component: HexViewComponent::default(),
+                            file_view,
+                            file_path,
+                        },
+                        other => other,
+                    };
+                    self.replace_base_layer(new_base);
+                }
+            }
+            AppSignal::LoadFile(path) => {
+                self.cancel_and_join_search();
+                self.footer_state = FooterState::LoadingBlock;
+                self.pending_task = Some(DeferredTask::LoadFile(path));
+                self.is_dirty = true;
+            }
+            AppSignal::LoadFileAtOffset(path, offset) => {
+                self.cancel_and_join_search();
+                self.footer_state = FooterState::LoadingBlock;
+                self.pending_task = Some(DeferredTask::LoadFileAtOffset(path, offset));
+                self.is_dirty = true;
+            }
+            AppSignal::LoadMoreGrepMatches(forward) => {
+                let active_cursor_offset = self.cursor_offset;
+
+                let load_offset = if forward {
+                    self.grep_state
+                        .matches
+                        .last()
+                        .map(|m| m.end)
+                        .unwrap_or(active_cursor_offset)
+                } else {
+                    self.grep_state
+                        .matches
+                        .first()
+                        .map(|m| m.start)
+                        .unwrap_or(active_cursor_offset)
+                };
+
+                self.pending_task = Some(DeferredTask::StartSearch {
+                    query: self.grep_state.query.clone(),
+                    offset: load_offset,
+                });
+                self.is_dirty = true;
+            }
+            AppSignal::ScrollToTop | AppSignal::RequestJumpToTop => {
+                self.footer_state = FooterState::LoadingBlock;
+                self.pending_task = Some(DeferredTask::ScrollToTop);
+                self.is_dirty = true;
+            }
+            AppSignal::ScrollToBottom | AppSignal::RequestJumpToBottom => {
+                self.footer_state = FooterState::LoadingBlock;
+                self.pending_task = Some(DeferredTask::ScrollToBottom);
+                self.is_dirty = true;
+            }
+            AppSignal::PlainTextScrollUp => {
+                if let Some(AppLayer::PlainText { file_view, .. }) = self.layers.first_mut() {
+                    let page_size_bytes = (rows * cols) as i64;
+                    file_view.slide_view(-page_size_bytes)?;
+                    self.is_dirty = true;
+                }
+            }
+            AppSignal::PlainTextScrollDown => {
+                if let Some(AppLayer::PlainText { file_view, .. }) = self.layers.first_mut() {
+                    let page_size_bytes = (rows * cols) as i64;
+                    file_view.slide_view(page_size_bytes)?;
+                    self.is_dirty = true;
+                }
+            }
+            AppSignal::RequestSlide(row_delta, byte_delta) => {
+                let allow_reload = !self.grep_state.is_searching;
+                let mut slid = false;
+                if let Some(layer) = self.layers.first_mut() {
+                    match layer {
+                        AppLayer::Hex {
+                            component,
+                            file_view,
+                            ..
+                        } => {
+                            slid = file_view.slide_view_by_rows(row_delta, cols, allow_reload)?;
+                            if slid {
+                                self.cursor_offset = (self.cursor_offset as i64 + byte_delta).clamp(
+                                    0,
+                                    file_view.file_size().unwrap_or(0).saturating_sub(1) as i64,
+                                ) as u64;
+                                component.sync_local_cursor(self.cursor_offset, file_view, cols);
+                            }
+                        }
+                        AppLayer::PlainText { file_view, .. } => {
+                            slid = file_view.slide_view_by_rows(row_delta, cols, allow_reload)?;
+                        }
+                        _ => {}
+                    }
+                }
+                if slid {
+                    self.is_dirty = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn spawn_background_search(
         &mut self,
         file_path: std::path::PathBuf,
         query_str: String,
         load_offset: u64,
     ) {
-        if let Some(ref token) = self.grep_state.cancel_token {
-            token.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
+        debug_log(&format!(
+            "spawn_background_search called. query_str: {}, load_offset: {}",
+            query_str, load_offset
+        ));
+        self.cancel_and_join_search();
+
         let cancel_token = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.grep_state.cancel_token = Some(cancel_token.clone());
 
@@ -462,15 +707,44 @@ impl UIApp {
         self.footer_state = FooterState::BackgroundSearch;
         self.is_dirty = true;
 
-        let match_limit = self.picker_config.match_limit;
-        let _engine_handle = crate::search::GrepSearchEngine::search_file(
-            file_path,
-            query_str,
-            load_offset,
-            match_limit,
-            tx,
-            cancel_token,
-        );
+        let mut buffer_info = None;
+        for layer in &self.layers {
+            match layer {
+                AppLayer::Hex { file_view, .. } | AppLayer::PlainText { file_view, .. } => {
+                    buffer_info = Some((
+                        file_view.buff_file.buffer.clone(),
+                        file_view.buffer_offset(),
+                        file_view.buffer_loaded_size(),
+                    ));
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        if let Some((buffer_data, buffer_start_offset, buffer_size)) = buffer_info {
+            let match_limit = self.picker_config.match_limit;
+            debug_log(&format!(
+                "Spawning thread with buffer_start_offset: {}, buffer_size: {}, match_limit: {}",
+                buffer_start_offset, buffer_size, match_limit
+            ));
+            let handle = crate::search::GrepSearchEngine::search_file(
+                file_path,
+                query_str,
+                load_offset,
+                match_limit,
+                tx,
+                cancel_token,
+                buffer_data,
+                buffer_start_offset,
+                buffer_size,
+                self.picker_config.search_chunk_size,
+            );
+            self.grep_thread = Some(handle);
+            debug_log("Search thread spawned successfully");
+        } else {
+            debug_log("Warning: buffer_info was None in spawn_background_search");
+        }
     }
 
     pub fn execute_deferred_task(&mut self, task: DeferredTask) -> crate::Result<()> {
@@ -480,75 +754,59 @@ impl UIApp {
             }
             DeferredTask::LoadFileAtOffset(path, offset) => {
                 self.open_file(path)?;
-                let cols = self
-                    .cached_layout
-                    .as_ref()
-                    .map(|l| l.bytes_per_line)
-                    .unwrap_or(16);
-                if let Some(AppLayer::Hex {
-                    component,
-                    file_view,
-                    ..
-                }) = self.layers.first_mut()
-                {
-                    component.cursor_offset = offset;
-                    HexViewComponent::ensure_cursor_visible(
-                        component.cursor_offset,
-                        file_view,
-                        cols,
-                    )?;
-                }
+                self.cursor_offset = offset;
+                self.ensure_cursor_visible(self.cursor_offset)?;
             }
             DeferredTask::ScrollToTop => {
-                let cols = self
-                    .cached_layout
-                    .as_ref()
-                    .map(|l| l.bytes_per_line)
-                    .unwrap_or(16);
-                if let Some(AppLayer::Hex {
-                    component,
-                    file_view,
-                    ..
-                }) = self.layers.first_mut()
+                self.cursor_offset = 0;
+                if let Some(AppLayer::Hex { .. }) = self.layers.first_mut() {
+                    self.ensure_cursor_visible(self.cursor_offset)?;
+                } else if let Some(AppLayer::PlainText { file_view, .. }) = self.layers.first_mut()
                 {
-                    component.cursor_offset = 0;
                     let current_offset = file_view.buffer_offset() + file_view.start as u64;
-                    file_view.slide_view(-(current_offset as i64))?;
-                    HexViewComponent::ensure_cursor_visible(
-                        component.cursor_offset,
-                        file_view,
-                        cols,
-                    )?;
+                    file_view.slide_view_by_rows(-(current_offset as i64), 1, true)?;
                 }
             }
             DeferredTask::ScrollToBottom => {
-                let cols = self
+                let file_size_val = if let Some(layer) = self.layers.first() {
+                    match layer {
+                        AppLayer::Hex { file_view, .. } | AppLayer::PlainText { file_view, .. } => {
+                            file_view.file_size().unwrap_or(0)
+                        }
+                        _ => 0,
+                    }
+                } else {
+                    0
+                };
+                self.cursor_offset = file_size_val.saturating_sub(1);
+
+                let layout = self
                     .cached_layout
                     .as_ref()
-                    .map(|l| l.bytes_per_line)
-                    .unwrap_or(16);
-                let rows = self
-                    .cached_layout
-                    .as_ref()
-                    .map(|l| l.visible_rows)
-                    .unwrap_or(10);
-                if let Some(AppLayer::Hex {
-                    component,
-                    file_view,
-                    ..
-                }) = self.layers.first_mut()
-                {
-                    let file_size_val = file_view.file_size().unwrap_or(0);
-                    component.cursor_offset = file_size_val.saturating_sub(1);
-                    let page_size = (rows * cols) as u64;
-                    let target_view_start = file_size_val.saturating_sub(page_size);
-                    let current_offset = file_view.buffer_offset() + file_view.start as u64;
-                    file_view.slide_view(target_view_start as i64 - current_offset as i64)?;
-                    HexViewComponent::ensure_cursor_visible(
-                        component.cursor_offset,
-                        file_view,
-                        cols,
-                    )?;
+                    .expect("Layout always initialized");
+                let cols = layout.bytes_per_line;
+                let rows = layout.visible_rows;
+                let target_view_start = self.bottom_view_start(file_size_val, cols, rows);
+
+                if let Some(layer) = self.layers.first_mut() {
+                    match layer {
+                        AppLayer::Hex {
+                            component,
+                            file_view,
+                            ..
+                        } => {
+                            let current_offset = file_view.buffer_offset() + file_view.start as u64;
+                            let diff_bytes = target_view_start as i64 - current_offset as i64;
+                            file_view.slide_view_by_rows(diff_bytes / cols as i64, cols, true)?;
+                            component.sync_local_cursor(self.cursor_offset, file_view, cols);
+                        }
+                        AppLayer::PlainText { file_view, .. } => {
+                            let current_offset = file_view.buffer_offset() + file_view.start as u64;
+                            let diff_bytes = target_view_start as i64 - current_offset as i64;
+                            file_view.slide_view_by_rows(diff_bytes / cols as i64, cols, true)?;
+                        }
+                        _ => {}
+                    }
                 }
             }
             DeferredTask::StartSearch { query, offset } => {
@@ -570,9 +828,84 @@ impl UIApp {
         Ok(())
     }
 
+    pub fn signal_will_reload(
+        &self,
+        signal: &AppSignal,
+        cols: usize,
+        rows: usize,
+    ) -> crate::Result<bool> {
+        if let Some(layer) = self.layers.first() {
+            match layer {
+                AppLayer::Hex { file_view, .. } | AppLayer::PlainText { file_view, .. } => {
+                    let file_size_val = file_view.file_size().unwrap_or(0);
+                    match signal {
+                        AppSignal::PlainTextScrollUp | AppSignal::PlainTextScrollDown => {
+                            let page_size_bytes = (rows * cols) as i64;
+                            let direction = if matches!(signal, AppSignal::PlainTextScrollUp) {
+                                -1
+                            } else {
+                                1
+                            };
+                            Ok(file_view.will_slide_reload(direction * page_size_bytes)?)
+                        }
+                        AppSignal::RequestSlide(row_delta, _) => {
+                            Ok(file_view.will_slide_reload(row_delta * cols as i64)?)
+                        }
+                        AppSignal::RequestJumpToTop | AppSignal::ScrollToTop => {
+                            let current_offset = file_view.buffer_offset() + file_view.start as u64;
+                            Ok(file_view.will_slide_reload(-(current_offset as i64))?)
+                        }
+                        AppSignal::RequestJumpToBottom | AppSignal::ScrollToBottom => {
+                            let target_view_start =
+                                self.bottom_view_start(file_size_val, cols, rows);
+                            let current_offset = file_view.buffer_offset() + file_view.start as u64;
+                            Ok(file_view.will_slide_reload(
+                                target_view_start as i64 - current_offset as i64,
+                            )?)
+                        }
+                        _ => Ok(false),
+                    }
+                }
+                _ => Ok(false),
+            }
+        } else {
+            Ok(false)
+        }
+    }
+
+    pub fn ensure_cursor_visible(&mut self, global_cursor_offset: u64) -> crate::Result<()> {
+        let cols = self
+            .cached_layout
+            .as_ref()
+            .expect("Layout always initialized")
+            .bytes_per_line;
+
+        if let Some(AppLayer::Hex {
+            component,
+            file_view,
+            ..
+        }) = self.layers.first_mut()
+        {
+            let view_start = file_view.buffer_offset() + file_view.start as u64;
+            let view_end = file_view.buffer_offset() + file_view.data_end() as u64;
+
+            if global_cursor_offset < view_start {
+                let diff = view_start - global_cursor_offset;
+                let lines = (diff + cols as u64 - 1) / cols as u64;
+                file_view.slide_view_by_rows(-(lines as i64), cols, true)?;
+            } else if global_cursor_offset >= view_end {
+                let diff = global_cursor_offset - view_end + 1;
+                let lines = (diff + cols as u64 - 1) / cols as u64;
+                file_view.slide_view_by_rows(lines as i64, cols, true)?;
+            }
+            component.sync_local_cursor(global_cursor_offset, file_view, cols);
+        }
+        Ok(())
+    }
+
     pub fn run(&mut self, mut terminal: DefaultTerminal) -> Result<()> {
         let mut last_tick = std::time::Instant::now();
-        let tick_rate = std::time::Duration::from_millis(30);
+        let tick_rate = std::time::Duration::from_millis(layout_consts::ANIMATION_TICK_RATE_MS);
 
         while !self.exit {
             terminal.draw(|frame| self.render_view(frame))?;
@@ -593,63 +926,73 @@ impl UIApp {
 
             // Poll background grep search receiver
             if let Some(ref rx) = self.grep_receiver {
-                if let Ok(result) = rx.try_recv() {
-                    self.grep_state.is_searching = false;
-                    self.footer_state = FooterState::Normal;
-                    self.grep_receiver = None;
-                    self.is_dirty = true;
+                match rx.try_recv() {
+                    Ok(result) => {
+                        debug_log("grep_receiver: try_recv() returned Ok");
+                        self.grep_state.is_searching = false;
+                        self.footer_state = FooterState::Normal;
+                        self.grep_receiver = None;
+                        self.is_dirty = true;
 
-                    match result {
-                        Ok(res) => {
-                            self.grep_state.matches = res.matches;
-                            self.grep_state.has_more_backward = res.has_more_backward;
-                            self.grep_state.has_more_forward = res.has_more_forward;
-                            self.grep_state.error = None;
+                        match result {
+                            Ok(res) => {
+                                debug_log(&format!(
+                                    "Search results Ok. matches count: {}",
+                                    res.matches.len()
+                                ));
+                                self.grep_state.matches = res.matches;
+                                self.grep_state.has_more_backward = res.has_more_backward;
+                                self.grep_state.has_more_forward = res.has_more_forward;
+                                self.grep_state.error = None;
 
-                            // Find active match (closest to initial cursor offset)
-                            let cursor_offset = self.get_cursor_offset();
-                            let mut min_diff = u64::MAX;
-                            let mut active_match_index = None;
-                            for (idx, m) in self.grep_state.matches.iter().enumerate() {
-                                let diff = m.start.abs_diff(cursor_offset);
-                                if diff < min_diff {
-                                    min_diff = diff;
-                                    active_match_index = Some(idx);
+                                // Find active match (closest to initial cursor offset)
+                                let cursor_offset = self.get_cursor_offset();
+                                let mut min_diff = u64::MAX;
+                                let mut active_match_index = None;
+                                for (idx, m) in self.grep_state.matches.iter().enumerate() {
+                                    let diff = m.start.abs_diff(cursor_offset);
+                                    if diff < min_diff {
+                                        min_diff = diff;
+                                        active_match_index = Some(idx);
+                                    }
+                                }
+                                self.grep_state.active_match_index = active_match_index;
+                                debug_log(&format!("active_match_index: {:?}", active_match_index));
+
+                                // Automatically jump the cursor of the active hex view component to that matching offset!
+                                if let Some(idx) = active_match_index {
+                                    let target_offset = self.grep_state.matches[idx].start;
+                                    debug_log(&format!(
+                                        "Jumping to target_offset: {}",
+                                        target_offset
+                                    ));
+                                    self.cursor_offset = target_offset;
+                                    let _ = self.ensure_cursor_visible(target_offset);
                                 }
                             }
-                            self.grep_state.active_match_index = active_match_index;
-
-                            // Automatically jump the cursor of the active hex view component to that matching offset!
-                            if let Some(idx) = active_match_index {
-                                let target_offset = self.grep_state.matches[idx].start;
-                                if let Some(AppLayer::Hex {
-                                    component,
-                                    file_view,
-                                    ..
-                                }) = self.layers.first_mut()
-                                {
-                                    component.cursor_offset = target_offset;
-                                    let cols = self
-                                        .cached_layout
-                                        .as_ref()
-                                        .map(|l| l.bytes_per_line)
-                                        .unwrap_or(16);
-                                    let _ = HexViewComponent::ensure_cursor_visible(
-                                        component.cursor_offset,
-                                        file_view,
-                                        cols,
-                                    );
-                                }
+                            Err(e) => {
+                                debug_log(&format!("Search results returned Err: {}", e));
+                                self.grep_state.error = Some(e.to_string());
+                                self.grep_state.matches.clear();
+                                self.grep_state.active_match_index = None;
+                                self.grep_state.has_more_backward = false;
+                                self.grep_state.has_more_forward = false;
                             }
-                        }
-                        Err(e) => {
-                            self.grep_state.error = Some(e.to_string());
-                            self.grep_state.matches.clear();
-                            self.grep_state.active_match_index = None;
-                            self.grep_state.has_more_backward = false;
-                            self.grep_state.has_more_forward = false;
                         }
                     }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        debug_log("grep_receiver: try_recv() returned Err(Disconnected)!");
+                        self.grep_state.is_searching = false;
+                        self.footer_state = FooterState::Normal;
+                        self.grep_receiver = None;
+                        self.is_dirty = true;
+                        self.grep_state.error = Some("Search thread disconnected".to_string());
+                        self.grep_state.matches.clear();
+                        self.grep_state.active_match_index = None;
+                        self.grep_state.has_more_backward = false;
+                        self.grep_state.has_more_forward = false;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 }
             }
 
@@ -667,7 +1010,9 @@ impl UIApp {
             }
 
             // Small sleep to avoid eating 100% CPU when idle
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            std::thread::sleep(std::time::Duration::from_millis(
+                layout_consts::IDLE_LOOP_SLEEP_MS,
+            ));
         }
         Ok(())
     }
@@ -723,7 +1068,7 @@ impl UIApp {
                 AppLayer::Hex {
                     file_view,
                     file_path,
-                    component,
+                    component: _,
                 } => {
                     if let Some(ref layout) = self.cached_layout {
                         let view_widget = MainView {
@@ -735,7 +1080,7 @@ impl UIApp {
                             layout,
                             file_view,
                             file_path,
-                            cursor_offset: component.cursor_offset,
+                            cursor_offset: self.cursor_offset,
                             grep_state: &self.grep_state,
                             footer_state: self.footer_state,
                             search_input: &self.search_input,
@@ -774,21 +1119,48 @@ impl UIApp {
     }
 
     pub fn dispatch_action(&mut self, action: AppAction) -> crate::Result<()> {
-        if action == AppAction::Quit {
-            self.exit = true;
-            return Ok(());
-        }
-
         let cols = self
             .cached_layout
             .as_ref()
-            .map(|l| l.bytes_per_line)
-            .unwrap_or(16);
+            .expect("Layout always initialized")
+            .bytes_per_line;
         let rows = self
             .cached_layout
             .as_ref()
-            .map(|l| l.visible_rows)
-            .unwrap_or(10);
+            .expect("Layout always initialized")
+            .visible_rows;
+
+        // --- WARNING DIALOG KEY INTERCEPTOR ---
+        if self.footer_state == FooterState::CancelSearchPrompt {
+            match action {
+                AppAction::TypeChar('y') | AppAction::TypeChar('Y') => {
+                    self.cancel_and_join_search();
+                    self.footer_state = FooterState::Normal;
+                    self.is_dirty = true;
+                    if let Some(pending) = self.pending_reload_action.take() {
+                        self.dispatch_action(pending)?;
+                    }
+                    return Ok(());
+                }
+                AppAction::TypeChar('n') | AppAction::TypeChar('N') | AppAction::CancelSearch => {
+                    self.pending_reload_action = None;
+                    self.footer_state = if self.grep_state.is_searching {
+                        FooterState::BackgroundSearch
+                    } else {
+                        FooterState::Normal
+                    };
+                    self.is_dirty = true;
+                    return Ok(());
+                }
+                _ => return Ok(()), // Ignore all other inputs when warning is shown
+            }
+        }
+
+        if action == AppAction::Quit {
+            self.cancel_and_join_search();
+            self.exit = true;
+            return Ok(());
+        }
 
         // --- INTERACTIVE SEARCH INPUT INTERCEPTOR ---
         if self.footer_state == FooterState::SearchPrompt {
@@ -815,16 +1187,7 @@ impl UIApp {
                     self.is_dirty = true;
 
                     if !self.search_input.is_empty() {
-                        let mut active_cursor_offset = 0;
-                        for layer in &self.layers {
-                            match layer {
-                                AppLayer::Hex { component, .. } => {
-                                    active_cursor_offset = component.cursor_offset;
-                                    break;
-                                }
-                                _ => {}
-                            }
-                        }
+                        let active_cursor_offset = self.cursor_offset;
                         self.pending_task = Some(DeferredTask::StartSearch {
                             query: self.search_input.clone(),
                             offset: active_cursor_offset,
@@ -847,6 +1210,19 @@ impl UIApp {
             }
         }
 
+        let mut viewport_start_offset = 0;
+        let mut viewport_bytes_len = 0;
+        for layer in &self.layers {
+            match layer {
+                AppLayer::Hex { file_view, .. } | AppLayer::PlainText { file_view, .. } => {
+                    viewport_start_offset = file_view.buffer_offset() + file_view.start as u64;
+                    viewport_bytes_len = file_view.data_end().saturating_sub(file_view.start);
+                    break;
+                }
+                _ => {}
+            }
+        }
+
         let mut signals = Vec::new();
 
         {
@@ -854,6 +1230,8 @@ impl UIApp {
                 cols,
                 rows,
                 file_size: file_size_val,
+                viewport_start_offset,
+                viewport_bytes_len,
                 input_mode: &mut self.input_mode,
                 signals: &mut signals,
             };
@@ -880,13 +1258,19 @@ impl UIApp {
                 }
             }
 
-            if let Some(AppLayer::Hex {
-                component,
-                file_view,
-                ..
-            }) = self.layers.first_mut()
-            {
-                HexViewComponent::ensure_cursor_visible(component.cursor_offset, file_view, cols)?;
+            if consumed {
+                if let Some(AppLayer::Hex {
+                    component,
+                    file_view,
+                    ..
+                }) = self.layers.first_mut()
+                {
+                    let view_start = file_view.buffer_offset() + file_view.start as u64;
+                    self.cursor_offset =
+                        view_start + (component.local_row * cols + component.local_col) as u64;
+                }
+            } else {
+                self.ensure_cursor_visible(self.cursor_offset)?;
             }
 
             if !consumed {
@@ -950,16 +1334,7 @@ impl UIApp {
                         self.is_dirty = true;
                     }
                     AppAction::NextMatch | AppAction::PrevMatch => {
-                        let mut active_cursor_offset = 0;
-                        for layer in &self.layers {
-                            match layer {
-                                AppLayer::Hex { component, .. } => {
-                                    active_cursor_offset = component.cursor_offset;
-                                    break;
-                                }
-                                _ => {}
-                            }
-                        }
+                        let active_cursor_offset = self.cursor_offset;
 
                         if !self.grep_state.matches.is_empty() {
                             let current_idx = self.grep_state.active_match_index.unwrap_or(0);
@@ -1010,19 +1385,8 @@ impl UIApp {
                             } else {
                                 self.grep_state.active_match_index = Some(next_idx);
                                 let target_offset = self.grep_state.matches[next_idx].start;
-                                if let Some(AppLayer::Hex {
-                                    component,
-                                    file_view,
-                                    ..
-                                }) = self.layers.first_mut()
-                                {
-                                    component.cursor_offset = target_offset;
-                                    let _ = HexViewComponent::ensure_cursor_visible(
-                                        component.cursor_offset,
-                                        file_view,
-                                        cols,
-                                    );
-                                }
+                                self.cursor_offset = target_offset;
+                                self.ensure_cursor_visible(target_offset)?;
                                 self.is_dirty = true;
                             }
                         }
@@ -1032,120 +1396,27 @@ impl UIApp {
             }
         }
 
-        // Process all emitted signals sequentially in one clean block
-        for signal in signals {
-            match signal {
-                AppSignal::Quit => {
-                    self.exit = true;
-                }
-                AppSignal::MarkDirty => {
-                    self.is_dirty = true;
-                }
-                AppSignal::PopLayer => {
-                    self.layers.pop();
-                    self.is_dirty = true;
-                }
-                AppSignal::PushLayer(layer) => {
-                    self.layers.push(layer);
-                    self.is_dirty = true;
-                }
-                AppSignal::ReplaceBase(new_base) => {
-                    self.replace_base_layer(new_base);
-                }
-                AppSignal::ToggleViewMode => {
-                    if !self.layers.is_empty() {
-                        let bottom_layer = self.layers.remove(0);
-                        let new_base = match bottom_layer {
-                            AppLayer::Hex {
-                                file_view,
-                                file_path,
-                                ..
-                            } => AppLayer::PlainText {
-                                component: PlainTextViewComponent,
-                                file_view,
-                                file_path,
-                            },
-                            AppLayer::PlainText {
-                                file_view,
-                                file_path,
-                                ..
-                            } => AppLayer::Hex {
-                                component: HexViewComponent::default(),
-                                file_view,
-                                file_path,
-                            },
-                            other => other,
-                        };
-                        self.replace_base_layer(new_base);
-                    }
-                }
-                AppSignal::LoadFile(path) => {
-                    self.footer_state = FooterState::LoadingBlock;
-                    self.pending_task = Some(DeferredTask::LoadFile(path));
-                    self.is_dirty = true;
-                }
-                AppSignal::LoadFileAtOffset(path, offset) => {
-                    self.footer_state = FooterState::LoadingBlock;
-                    self.pending_task = Some(DeferredTask::LoadFileAtOffset(path, offset));
-                    self.is_dirty = true;
-                }
-                AppSignal::LoadMoreGrepMatches(forward) => {
-                    let mut active_cursor_offset = 0;
-                    for layer in &self.layers {
-                        match layer {
-                            AppLayer::Hex { component, .. } => {
-                                active_cursor_offset = component.cursor_offset;
-                                break;
-                            }
-                            _ => {}
-                        }
-                    }
-
-                    let load_offset = if forward {
-                        self.grep_state
-                            .matches
-                            .last()
-                            .map(|m| m.end)
-                            .unwrap_or(active_cursor_offset)
-                    } else {
-                        self.grep_state
-                            .matches
-                            .first()
-                            .map(|m| m.start)
-                            .unwrap_or(active_cursor_offset)
-                    };
-
-                    self.pending_task = Some(DeferredTask::StartSearch {
-                        query: self.grep_state.query.clone(),
-                        offset: load_offset,
-                    });
-                    self.is_dirty = true;
-                }
-                AppSignal::ScrollToTop => {
-                    self.footer_state = FooterState::LoadingBlock;
-                    self.pending_task = Some(DeferredTask::ScrollToTop);
-                    self.is_dirty = true;
-                }
-                AppSignal::ScrollToBottom => {
-                    self.footer_state = FooterState::LoadingBlock;
-                    self.pending_task = Some(DeferredTask::ScrollToBottom);
-                    self.is_dirty = true;
-                }
-                AppSignal::PlainTextScrollUp => {
-                    if let Some(AppLayer::PlainText { file_view, .. }) = self.layers.first_mut() {
-                        let page_size_bytes = (rows * cols) as i64;
-                        file_view.slide_view(-page_size_bytes)?;
-                        self.is_dirty = true;
-                    }
-                }
-                AppSignal::PlainTextScrollDown => {
-                    if let Some(AppLayer::PlainText { file_view, .. }) = self.layers.first_mut() {
-                        let page_size_bytes = (rows * cols) as i64;
-                        file_view.slide_view(page_size_bytes)?;
-                        self.is_dirty = true;
-                    }
+        // --- INTERCEPT RELOADS AT THE SIGNAL STAGE ---
+        let mut reload_triggered = false;
+        if self.grep_state.is_searching {
+            for sig in &signals {
+                if self.signal_will_reload(sig, cols, rows)? {
+                    reload_triggered = true;
+                    break;
                 }
             }
+        }
+
+        if reload_triggered {
+            self.pending_reload_action = Some(action);
+            self.footer_state = FooterState::CancelSearchPrompt;
+            self.is_dirty = true;
+            return Ok(());
+        }
+
+        // Process all emitted signals sequentially in one clean block
+        for signal in signals {
+            self.handle_signal(signal, cols, rows)?;
         }
 
         Ok(())
@@ -1153,7 +1424,9 @@ impl UIApp {
 
     pub fn check_key_timeout(&mut self) -> crate::Result<()> {
         if let Some(last_time) = self.last_key_time {
-            if last_time.elapsed() >= std::time::Duration::from_millis(500) {
+            if last_time.elapsed()
+                >= std::time::Duration::from_millis(layout_consts::MULTI_KEY_TIMEOUT_MS)
+            {
                 if let Some(action) = self.ambiguous_fallback.take() {
                     self.dispatch_action(action)?;
                 }
@@ -1165,7 +1438,9 @@ impl UIApp {
     }
 
     fn handle_events(&mut self) -> Result<Option<Event>> {
-        if !crossterm::event::poll(std::time::Duration::from_millis(5))? {
+        if !crossterm::event::poll(std::time::Duration::from_millis(
+            layout_consts::EVENT_POLL_TIMEOUT_MS,
+        ))? {
             return Ok(None);
         }
         let event = event::read()?;
@@ -1259,39 +1534,59 @@ impl<'a> MainView<'a> {
         left_block: &'b str,
         left_sub: &'b str,
         right_str: &'b str,
-        padding_str: &'b str,
+        footer_width: usize,
     ) -> Line<'b> {
         match self.footer_state {
             FooterState::SearchPrompt => Line::from(vec![
                 Span::styled(" SEARCH: ", self.theme.title.bold().reversed()),
                 Span::styled(format!(" /{}█", self.search_input), self.theme.title),
             ]),
-            FooterState::BackgroundSearch => Line::from(vec![
-                Span::styled(left_block, self.theme.title.bold().reversed()),
+            FooterState::BackgroundSearch => {
+                let status_label = " [SEARCHING...] ";
+                let used_width =
+                    left_block.len() + left_sub.len() + right_str.len() + status_label.len();
+                let padding_str = " ".repeat(footer_width.saturating_sub(used_width));
+                Line::from(vec![
+                    Span::styled(left_block, self.theme.title.bold().reversed()),
+                    Span::styled(left_sub, self.theme.title),
+                    Span::styled(status_label, self.theme.style_control.bold().reversed()),
+                    Span::styled(padding_str, self.theme.title),
+                    Span::styled(right_str, self.theme.title),
+                ])
+            }
+            FooterState::LoadingBlock => {
+                let status_label = " [LOADING BLOCK...] ";
+                let used_width =
+                    left_block.len() + left_sub.len() + right_str.len() + status_label.len();
+                let padding_str = " ".repeat(footer_width.saturating_sub(used_width));
+                Line::from(vec![
+                    Span::styled(left_block, self.theme.title.bold().reversed()),
+                    Span::styled(left_sub, self.theme.title),
+                    Span::styled(status_label, self.theme.style_digit.bold().reversed()),
+                    Span::styled(padding_str, self.theme.title),
+                    Span::styled(right_str, self.theme.title),
+                ])
+            }
+            FooterState::CancelSearchPrompt => Line::from(vec![
                 Span::styled(
-                    " [SEARCHING...] ",
+                    " SEARCH ACTIVE ",
                     self.theme.style_control.bold().reversed(),
                 ),
-                Span::styled(left_sub, self.theme.title),
-                Span::styled(padding_str, self.theme.title),
-                Span::styled(right_str, self.theme.title),
-            ]),
-            FooterState::LoadingBlock => Line::from(vec![
-                Span::styled(left_block, self.theme.title.bold().reversed()),
                 Span::styled(
-                    " [LOADING BLOCK...] ",
-                    self.theme.style_digit.bold().reversed(),
+                    " Active search running. Load new section and cancel search? (Y/N) ",
+                    self.theme.title.bold(),
                 ),
-                Span::styled(left_sub, self.theme.title),
-                Span::styled(padding_str, self.theme.title),
-                Span::styled(right_str, self.theme.title),
             ]),
-            FooterState::Normal => Line::from(vec![
-                Span::styled(left_block, self.theme.title.bold().reversed()),
-                Span::styled(left_sub, self.theme.title),
-                Span::styled(padding_str, self.theme.title),
-                Span::styled(right_str, self.theme.title),
-            ]),
+            FooterState::Normal => {
+                let used_width = left_block.len() + left_sub.len() + right_str.len();
+                let padding_str = " ".repeat(footer_width.saturating_sub(used_width));
+                Line::from(vec![
+                    Span::styled(left_block, self.theme.title.bold().reversed()),
+                    Span::styled(left_sub, self.theme.title),
+                    Span::styled(padding_str, self.theme.title),
+                    Span::styled(right_str, self.theme.title),
+                ])
+            }
         }
     }
 
@@ -1309,9 +1604,10 @@ impl<'a> MainView<'a> {
 
         let all_data_size = total_width.saturating_sub(ADDRESS_WIDTH_CHAR);
 
-        let data_col_size = all_data_size / 3;
+        let data_col_size = all_data_size / GRID_DIVISION_FACTOR;
 
-        let potential_hex_data_col_size = (data_col_size * 2).saturating_sub(BORDER_CHARS_COUNT);
+        let potential_hex_data_col_size =
+            (data_col_size * HEX_COL_WIDTH_FACTOR).saturating_sub(BORDER_CHARS_COUNT);
 
         let mut hex_section_count = potential_hex_data_col_size / HEX_VIEW_SECTION_WIDTH_CHAR;
         let mut hex_separator_count = hex_section_count.saturating_sub(1);
@@ -1333,7 +1629,7 @@ impl<'a> MainView<'a> {
         // hex_separator_count = hex_section_count - 1;
 
         let hex_data_col_size = hex_section_count * HEX_VIEW_SECTION_WIDTH_CHAR;
-        let str_data_col_size = hex_data_col_size / 2;
+        let str_data_col_size = hex_data_col_size / BYTES_PER_CHAR_FACTOR;
         let hex_data_and_decoration_col_size = hex_data_col_size
             + (hex_separator_count * HEX_VIEW_SEPARATOR_WIDTH_CHAR)
             + BORDER_CHARS_COUNT;
@@ -1348,9 +1644,9 @@ impl<'a> MainView<'a> {
         let root_layout = Layout::default()
             .direction(ratatui::layout::Direction::Vertical)
             .constraints(vec![
-                Constraint::Length(1),
+                Constraint::Length(HEADER_HEIGHT_LINES),
                 Constraint::Min(1),
-                Constraint::Length(1),
+                Constraint::Length(FOOTER_HEIGHT_LINES),
             ])
             .split(area);
 
@@ -1426,7 +1722,7 @@ impl<'a> Widget for &MainView<'a> {
                     .grep_state
                     .active_match_index
                     .map(|i| i + 1)
-                    .unwrap_or(1);
+                    .unwrap_or(layout_consts::FIRST_MATCH_INDEX);
                 let total = self.grep_state.matches.len();
                 let plus = if self.grep_state.has_more_forward {
                     "+"
@@ -1440,7 +1736,7 @@ impl<'a> Widget for &MainView<'a> {
             }
         }
 
-        let right_str = if footer_width >= 95 {
+        let right_str = if footer_width >= layout_consts::LARGE_LAYOUT_BREAKPOINT as usize {
             format!(
                 "View: 0x{:08x}-0x{:08x} │ Buf: {}/{} @ 0x{:08x} │ {} ({}%)  ",
                 view_start,
@@ -1451,7 +1747,7 @@ impl<'a> Widget for &MainView<'a> {
                 crate::buffered_file::size::format_size(file_size_val),
                 percentage
             )
-        } else if footer_width >= 65 {
+        } else if footer_width >= layout_consts::MEDIUM_LAYOUT_BREAKPOINT as usize {
             format!(
                 "0x{:08x}-0x{:08x} │ {} ({}%)  ",
                 view_start,
@@ -1463,12 +1759,7 @@ impl<'a> Widget for &MainView<'a> {
             format!("{}%  ", percentage)
         };
 
-        let left_len = left_block.len() + left_sub.len();
-        let right_len = right_str.len();
-        let padding_len = footer_width.saturating_sub(left_len + right_len);
-        let padding_str = " ".repeat(padding_len);
-
-        let status_line = self.render_status_line(&left_block, &left_sub, &right_str, &padding_str);
+        let status_line = self.render_status_line(&left_block, &left_sub, &right_str, footer_width);
         status_line.render(self.layout.footer, buf);
 
         // Core Block Structs
@@ -1525,7 +1816,7 @@ impl<'a> Widget for &MainView<'a> {
 
             // 2. Draw Hex view line (Paints section-by-section and styles byte-by-byte!)
             let hex_line = &self.cached_hex_lines[r];
-            let section_len_chars = bytes_per_section * 2;
+            let section_len_chars = bytes_per_section * layout_consts::HEX_BYTE_STR_STRIDE;
             let mut hex_x = hex_inner.x;
             let mut char_count = 0;
             let mut char_idx_start = 0;
@@ -1537,10 +1828,15 @@ impl<'a> Widget for &MainView<'a> {
 
                     // Style the hex section's bytes individually!
                     let mut local_x = hex_x;
-                    for byte_col in (0..section_str.len()).step_by(2) {
-                        if byte_col + 2 <= section_str.len() {
-                            let byte_digits = &section_str[byte_col..byte_col + 2];
-                            if let Ok(byte_val) = u8::from_str_radix(byte_digits, 16) {
+                    for byte_col in
+                        (0..section_str.len()).step_by(layout_consts::HEX_BYTE_STR_STRIDE)
+                    {
+                        if byte_col + layout_consts::HEX_BYTE_STR_STRIDE <= section_str.len() {
+                            let byte_digits = &section_str
+                                [byte_col..byte_col + layout_consts::HEX_BYTE_STR_STRIDE];
+                            if let Ok(byte_val) =
+                                u8::from_str_radix(byte_digits, crate::config::HEX_RADIX)
+                            {
                                 let category = classify_byte(byte_val);
                                 let mut style = self.theme.get_style(category);
 
@@ -1576,9 +1872,12 @@ impl<'a> Widget for &MainView<'a> {
                                     style = style.reversed().bold();
                                 }
 
-                                if (local_x - hex_inner.x + 2) <= hex_inner.width {
+                                if (local_x - hex_inner.x
+                                    + layout_consts::HEX_BYTE_STR_STRIDE as u16)
+                                    <= hex_inner.width
+                                {
                                     buf.set_string(local_x, y, byte_digits, style);
-                                    local_x += 2;
+                                    local_x += layout_consts::HEX_BYTE_STR_STRIDE as u16;
                                 }
                                 byte_col_idx += 1;
                             }
@@ -1599,10 +1898,13 @@ impl<'a> Widget for &MainView<'a> {
             if char_idx_start < hex_line.len() {
                 let section_str = &hex_line[char_idx_start..];
                 let mut local_x = hex_x;
-                for byte_col in (0..section_str.len()).step_by(2) {
-                    if byte_col + 2 <= section_str.len() {
-                        let byte_digits = &section_str[byte_col..byte_col + 2];
-                        if let Ok(byte_val) = u8::from_str_radix(byte_digits, 16) {
+                for byte_col in (0..section_str.len()).step_by(layout_consts::HEX_BYTE_STR_STRIDE) {
+                    if byte_col + layout_consts::HEX_BYTE_STR_STRIDE <= section_str.len() {
+                        let byte_digits =
+                            &section_str[byte_col..byte_col + layout_consts::HEX_BYTE_STR_STRIDE];
+                        if let Ok(byte_val) =
+                            u8::from_str_radix(byte_digits, crate::config::HEX_RADIX)
+                        {
                             let category = classify_byte(byte_val);
                             let mut style = self.theme.get_style(category);
 
@@ -1637,9 +1939,11 @@ impl<'a> Widget for &MainView<'a> {
                                 style = style.reversed().bold();
                             }
 
-                            if (local_x - hex_inner.x + 2) <= hex_inner.width {
+                            if (local_x - hex_inner.x + layout_consts::HEX_BYTE_STR_STRIDE as u16)
+                                <= hex_inner.width
+                            {
                                 buf.set_string(local_x, y, byte_digits, style);
-                                local_x += 2;
+                                local_x += layout_consts::HEX_BYTE_STR_STRIDE as u16;
                             }
                             byte_col_idx += 1;
                         }
@@ -1753,7 +2057,7 @@ mod tests {
     #[test]
     fn test_ui_app_init() {
         let picker_config = PickerConfig::default();
-        let app = UIApp::new(None, None, picker_config, 1024);
+        let app = UIApp::new(None, None, picker_config, 1024, Rect::new(0, 0, 80, 24));
 
         assert!(matches!(app.layers[0], AppLayer::Welcome(_)));
         assert_eq!(app.retained_capacity, 1024);
@@ -1769,6 +2073,8 @@ mod tests {
                 cols: 80,
                 rows: 24,
                 file_size: 100,
+                viewport_start_offset: 0,
+                viewport_bytes_len: 0,
                 input_mode: &mut input_mode,
                 signals: &mut signals,
             };
@@ -1780,7 +2086,7 @@ mod tests {
     #[test]
     fn test_ui_app_open_file() {
         let picker_config = PickerConfig::default();
-        let mut app = UIApp::new(None, None, picker_config, 1024);
+        let mut app = UIApp::new(None, None, picker_config, 1024, Rect::new(0, 0, 80, 24));
 
         let path = std::env::temp_dir().join("test_ui_app_open_file.txt");
         {
@@ -1800,7 +2106,16 @@ mod tests {
     #[test]
     fn test_accumulator_no_match_fallback_reevaluation() {
         let picker_config = PickerConfig::default();
-        let mut app = UIApp::new(None, None, picker_config, 1024);
+        let mut app = UIApp::new(None, None, picker_config, 1024, Rect::new(0, 0, 80, 24));
+        app.cached_layout = Some(LayoutSections {
+            header: Rect::default(),
+            address: Rect::default(),
+            hex_view: Rect::default(),
+            str_view: Rect::default(),
+            footer: Rect::default(),
+            bytes_per_line: 16,
+            visible_rows: 10,
+        });
 
         let path = std::env::temp_dir().join("test_ui_reevaluation.txt");
         {
@@ -1812,9 +2127,8 @@ mod tests {
         }
         app.open_file(path.clone()).unwrap();
 
-        if let AppLayer::Hex { component, .. } = &mut app.layers[0] {
-            component.cursor_offset = 16; // Start mid-row
-        }
+        app.cursor_offset = 16; // Start mid-row
+        app.ensure_cursor_visible(16).unwrap();
 
         let j_key = (KeyCode::Char('j'), KeyModifiers::NONE);
         app.bindings.mappings.insert(
@@ -1876,7 +2190,16 @@ mod tests {
     #[test]
     fn test_key_timeout_fallback_execution() {
         let picker_config = PickerConfig::default();
-        let mut app = UIApp::new(None, None, picker_config, 1024);
+        let mut app = UIApp::new(None, None, picker_config, 1024, Rect::new(0, 0, 80, 24));
+        app.cached_layout = Some(LayoutSections {
+            header: Rect::default(),
+            address: Rect::default(),
+            hex_view: Rect::default(),
+            str_view: Rect::default(),
+            footer: Rect::default(),
+            bytes_per_line: 16,
+            visible_rows: 10,
+        });
 
         let path = std::env::temp_dir().join("test_ui_timeout.txt");
         {
@@ -1888,9 +2211,8 @@ mod tests {
         }
         app.open_file(path.clone()).unwrap();
 
-        if let AppLayer::Hex { component, .. } = &mut app.layers[0] {
-            component.cursor_offset = 16;
-        }
+        app.cursor_offset = 16;
+        app.ensure_cursor_visible(16).unwrap();
 
         let j_key = (KeyCode::Char('j'), KeyModifiers::NONE);
         app.bindings.mappings.insert(
@@ -1902,7 +2224,10 @@ mod tests {
             .push((KeyCode::Char('j'), KeyModifiers::NONE));
         app.ambiguous_fallback = Some(AppAction::MoveCursorDown);
 
-        app.last_key_time = Some(std::time::Instant::now() - std::time::Duration::from_millis(600));
+        app.last_key_time = Some(
+            std::time::Instant::now()
+                - std::time::Duration::from_millis(layout_consts::MULTI_KEY_TIMEOUT_MS + 100),
+        );
 
         app.check_key_timeout().unwrap();
 
@@ -1917,7 +2242,7 @@ mod tests {
     #[test]
     fn test_replace_base_layer_signal() {
         let picker_config = PickerConfig::default();
-        let mut app = UIApp::new(None, None, picker_config, 1024);
+        let mut app = UIApp::new(None, None, picker_config, 1024, Rect::new(0, 0, 80, 24));
 
         // Initially we are on the Welcome screen (base layer index 0)
         assert!(matches!(app.layers[0], AppLayer::Welcome(_)));
@@ -1963,7 +2288,7 @@ mod tests {
     #[test]
     fn test_background_signal_and_navigation() {
         let picker_config = PickerConfig::default();
-        let mut app = UIApp::new(None, None, picker_config, 1024);
+        let mut app = UIApp::new(None, None, picker_config, 1024, Rect::new(0, 0, 80, 24));
 
         let path = std::env::temp_dir().join("test_ui_search_navigation.txt");
         {
@@ -2055,24 +2380,8 @@ mod tests {
 
                         if let Some(idx) = active_match_index {
                             let target_offset = app.grep_state.matches[idx].start;
-                            if let Some(AppLayer::Hex {
-                                component,
-                                file_view,
-                                ..
-                            }) = app.layers.first_mut()
-                            {
-                                component.cursor_offset = target_offset;
-                                let cols = app
-                                    .cached_layout
-                                    .as_ref()
-                                    .map(|l| l.bytes_per_line)
-                                    .unwrap_or(16);
-                                let _ = HexViewComponent::ensure_cursor_visible(
-                                    component.cursor_offset,
-                                    file_view,
-                                    cols,
-                                );
-                            }
+                            app.cursor_offset = target_offset;
+                            app.ensure_cursor_visible(target_offset).unwrap();
                         }
                     }
                     Err(e) => {
@@ -2111,5 +2420,187 @@ mod tests {
         assert!(app.grep_state.active_match_index.is_none());
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_cancel_search_warning_prompt_and_free_movement() {
+        let picker_config = PickerConfig::default();
+        let mut app = UIApp::new(None, None, picker_config, 10, Rect::new(0, 0, 80, 24)); // small capacity = 10 bytes
+
+        let path = std::env::temp_dir().join("test_ui_cancel_prompt.txt");
+        {
+            let mut file = std::fs::File::create(&path).unwrap();
+            file.write_all(b"abcdefghijklmnopqrstuvwxyz").unwrap(); // 26 bytes
+        }
+        app.open_file(path.clone()).unwrap();
+
+        // 1. Start background search
+        app.grep_state.is_searching = true;
+        app.footer_state = FooterState::BackgroundSearch;
+        // Mock a grep thread handle and cancel token
+        let token = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        app.grep_state.cancel_token = Some(token);
+        let handle = std::thread::spawn(|| {});
+        app.grep_thread = Some(handle);
+
+        // 2. We should be able to move cursor freely within loaded buffer without cancelling search!
+        app.dispatch_action(AppAction::MoveCursorRight).unwrap();
+        assert!(app.grep_state.is_searching);
+        assert_eq!(app.footer_state, FooterState::BackgroundSearch);
+
+        // 3. Triggering ScrollToBottom on a file of size 26 with buffer capacity 10 MUST cause a reload check!
+        app.dispatch_action(AppAction::ScrollToBottom).unwrap();
+        assert_eq!(app.footer_state, FooterState::CancelSearchPrompt);
+        assert!(app.pending_reload_action.is_some());
+        assert_eq!(
+            app.pending_reload_action.unwrap(),
+            AppAction::ScrollToBottom
+        );
+
+        // 4. Pressing 'n' or 'N' should dismiss the warning and preserve search
+        app.dispatch_action(AppAction::TypeChar('n')).unwrap();
+        assert_eq!(app.footer_state, FooterState::BackgroundSearch);
+        assert!(app.pending_reload_action.is_none());
+
+        // Trigger reload again
+        app.dispatch_action(AppAction::ScrollToBottom).unwrap();
+        assert_eq!(app.footer_state, FooterState::CancelSearchPrompt);
+
+        // 5. Pressing 'y' or 'Y' should cancel search, reload, and execute action
+        app.dispatch_action(AppAction::TypeChar('y')).unwrap();
+        assert_eq!(app.footer_state, FooterState::LoadingBlock);
+        assert!(!app.grep_state.is_searching);
+        assert!(app.grep_thread.is_none());
+        assert!(app.pending_reload_action.is_none());
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_decoupled_viewport_sliding_navigation() {
+        let picker_config = PickerConfig::default();
+        let mut app = UIApp::new(None, None, picker_config, 1024, Rect::new(0, 0, 80, 24));
+
+        let path = std::env::temp_dir().join("test_decoupled_nav.txt");
+        {
+            let mut file = std::fs::File::create(&path).unwrap();
+            file.write_all(b"abcdefghijklmnopqrstuvwxyz0123456789ABCDEF")
+                .unwrap(); // 42 bytes
+        }
+        app.open_file(path.clone()).unwrap();
+
+        // Let's set cache layout so we have cols = 8, rows = 4
+        app.cached_layout = Some(LayoutSections {
+            header: Rect::default(),
+            address: Rect::default(),
+            hex_view: Rect::default(),
+            str_view: Rect::default(),
+            footer: Rect::default(),
+            bytes_per_line: 8,
+            visible_rows: 4,
+        });
+
+        // Initially cursor is at 0
+        assert_eq!(app.cursor_offset, 0);
+
+        if let AppLayer::Hex {
+            component,
+            file_view,
+            ..
+        } = &mut app.layers[0]
+        {
+            file_view.resize(8, 4);
+            component.sync_local_cursor(app.cursor_offset, file_view, 8);
+            assert_eq!(component.local_row, 0);
+            assert_eq!(component.local_col, 0);
+        }
+
+        // Move Right: local_col should become 1, cursor_offset should become 1
+        app.dispatch_action(AppAction::MoveCursorRight).unwrap();
+        assert_eq!(app.cursor_offset, 1);
+        if let AppLayer::Hex { component, .. } = &app.layers[0] {
+            assert_eq!(component.local_row, 0);
+            assert_eq!(component.local_col, 1);
+        }
+
+        // Move Down: local_row should become 1, cursor_offset should become 9
+        app.dispatch_action(AppAction::MoveCursorDown).unwrap();
+        assert_eq!(app.cursor_offset, 9);
+        if let AppLayer::Hex { component, .. } = &app.layers[0] {
+            assert_eq!(component.local_row, 1);
+            assert_eq!(component.local_col, 1);
+        }
+
+        // Move cursor out of boundary downwards. With rows = 4, cols = 8, viewport size is 32.
+        // Let's jump to offset 31 (end of row 3, index 31)
+        app.cursor_offset = 31;
+        app.ensure_cursor_visible(31).unwrap();
+        if let AppLayer::Hex { component, .. } = &app.layers[0] {
+            assert_eq!(component.local_row, 3);
+            assert_eq!(component.local_col, 7);
+        }
+
+        // Now move right. Since 31 + 1 = 32, we cross the bottom boundary of the 32-byte viewport.
+        // It should request slide down (RequestSlide(1)).
+        app.dispatch_action(AppAction::MoveCursorRight).unwrap();
+        // Since we slid down, cursor should become 32, which is now row 4 (or local row 3 on slid view).
+        assert_eq!(app.cursor_offset, 32);
+        if let AppLayer::Hex { component, .. } = &app.layers[0] {
+            assert_eq!(component.local_row, 3); // view slid, so it is on the last row of the viewport
+            assert_eq!(component.local_col, 0);
+        }
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_scroll_to_bottom() {
+        let picker_config = PickerConfig::default();
+        let mut app = UIApp::new(None, None, picker_config, 1024, Rect::new(0, 0, 80, 24));
+
+        let path = std::env::temp_dir().join("test_ui_scroll_to_bottom.txt");
+        {
+            let mut file = std::fs::File::create(&path).unwrap();
+            file.write_all(b"abcdefghijklmnopqrstuvwxyz0123456789ABCDEF")
+                .unwrap(); // 42 bytes
+        }
+        app.open_file(path.clone()).unwrap();
+
+        // Let's set cache layout so we have cols = 8, rows = 4 (page_size = 32)
+        app.cached_layout = Some(LayoutSections {
+            header: Rect::default(),
+            address: Rect::default(),
+            hex_view: Rect::default(),
+            str_view: Rect::default(),
+            footer: Rect::default(),
+            bytes_per_line: 8,
+            visible_rows: 4,
+        });
+
+        // Trigger ScrollToBottom deferred task
+        app.execute_deferred_task(DeferredTask::ScrollToBottom)
+            .unwrap();
+
+        // Cursor should be at the very last byte of the 42-byte file (offset 41)
+        assert_eq!(app.cursor_offset, 41);
+
+        // Viewport start should have slid cleanly to row-aligned bottom offset 16.
+        if let AppLayer::Hex { file_view, .. } = &app.layers[0] {
+            let current_view_start = file_view.buffer_offset() + file_view.start as u64;
+            assert_eq!(current_view_start, 16);
+        }
+
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+fn debug_log(msg: &str) {
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("search_debug.log")
+    {
+        use std::io::Write;
+        let _ = writeln!(file, "[UI Main Thread] {}", msg);
     }
 }

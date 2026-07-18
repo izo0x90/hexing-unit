@@ -404,7 +404,11 @@ impl PickerComponent {
             self.update_preview(16); // Trigger preview loading
 
             if let Some(ref mut preview_view) = self.preview_view {
-                let cols = ((preview_inner.width.saturating_sub(13) / 4) as usize)
+                let cols = ((preview_inner
+                    .width
+                    .saturating_sub(crate::ui::layout_consts::ADDRESS_PREFIX_PADDING)
+                    / crate::ui::layout_consts::FINDER_PREVIEW_COLUMN_DIVISOR as u16)
+                    as usize)
                     .min(16)
                     .max(4);
                 let rows = preview_inner.height as usize;
@@ -443,7 +447,9 @@ impl PickerComponent {
                     for byte_idx in 0..cols {
                         if byte_idx * 2 + 2 <= hex_line.len() {
                             let byte_digits = &hex_line[byte_idx * 2..byte_idx * 2 + 2];
-                            if let Ok(byte_val) = u8::from_str_radix(byte_digits, 16) {
+                            if let Ok(byte_val) =
+                                u8::from_str_radix(byte_digits, crate::config::HEX_RADIX)
+                            {
                                 let category = classify_byte(byte_val);
                                 let mut style = theme.get_style(category);
 
@@ -459,7 +465,7 @@ impl PickerComponent {
                                     style = theme.search;
                                 }
 
-                                let bx = hex_start_x + (byte_idx as u16 * 3);
+                                let bx = hex_start_x + (byte_idx as u16 * crate::ui::layout_consts::FINDER_PREVIEW_SEPARATOR_STRIDE);
                                 if bx + 2 <= preview_inner.x + preview_inner.width {
                                     buf.set_string(bx, y, byte_digits, style);
                                 }
@@ -468,7 +474,8 @@ impl PickerComponent {
                     }
 
                     // Separator 2
-                    let sep_x_2 = hex_start_x + (cols as u16 * 3);
+                    let sep_x_2 = hex_start_x
+                        + (cols as u16 * crate::ui::layout_consts::FINDER_PREVIEW_SEPARATOR_STRIDE);
                     if sep_x_2 < preview_inner.x + preview_inner.width {
                         buf.set_string(sep_x_2, y, "│ ", theme.separator);
                     }
@@ -722,6 +729,8 @@ mod tests {
             cols: 80,
             rows: 24,
             file_size: 0,
+            viewport_start_offset: 0,
+            viewport_bytes_len: 0,
             input_mode: &mut input_mode,
             signals: &mut signals,
         };
@@ -791,6 +800,8 @@ mod tests {
                 cols: 80,
                 rows: 24,
                 file_size: 0,
+                viewport_start_offset: 0,
+                viewport_bytes_len: 0,
                 input_mode: &mut input_mode,
                 signals: &mut signals,
             };
@@ -814,6 +825,8 @@ mod tests {
                 cols: 80,
                 rows: 24,
                 file_size: 0,
+                viewport_start_offset: 0,
+                viewport_bytes_len: 0,
                 input_mode: &mut input_mode,
                 signals: &mut signals,
             };
@@ -837,6 +850,8 @@ mod tests {
                 cols: 80,
                 rows: 24,
                 file_size: 0,
+                viewport_start_offset: 0,
+                viewport_bytes_len: 0,
                 input_mode: &mut input_mode,
                 signals: &mut signals,
             };

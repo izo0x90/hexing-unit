@@ -99,7 +99,7 @@ impl ParsedSearchQuery {
             let decoded = if is_space_separated_hex(&clean_query) {
                 let mut bytes = Vec::new();
                 for part in clean_query.split_whitespace() {
-                    if let Ok(b) = u8::from_str_radix(part, 16) {
+                    if let Ok(b) = u8::from_str_radix(part, crate::config::HEX_RADIX) {
                         bytes.push(b);
                     }
                 }
@@ -175,7 +175,7 @@ fn decode_backslash_hex_escapes(s: &str) -> Vec<u8> {
                 let h2 = bytes[i + 3] as char;
                 if h1.is_ascii_hexdigit() && h2.is_ascii_hexdigit() {
                     let hex_str = format!("{}{}", h1, h2);
-                    if let Ok(b) = u8::from_str_radix(&hex_str, 16) {
+                    if let Ok(b) = u8::from_str_radix(&hex_str, crate::config::HEX_RADIX) {
                         decoded.push(b);
                         i += 4;
                         continue;
@@ -200,6 +200,84 @@ pub struct GrepSearchResult {
     pub has_more_backward: bool,
 }
 
+pub struct RegexMatcher(pub regex::bytes::Regex);
+
+impl fff_grep::Matcher for RegexMatcher {
+    type Error = regex::Error;
+
+    #[inline]
+    fn find_at(&self, haystack: &[u8], at: usize) -> Result<Option<fff_grep::Match>, Self::Error> {
+        Ok(self
+            .0
+            .find_at(haystack, at)
+            .map(|m| fff_grep::Match::new(m.start(), m.end())))
+    }
+}
+
+struct GrepSink {
+    file_path: PathBuf,
+    chunk_start_file_offset: u64,
+    buffer_data: Arc<Vec<u8>>,
+    buffer_start_offset: u64,
+    buffer_size: usize,
+    re: regex::bytes::Regex,
+    matches: Vec<GrepMatch>,
+    target_count: usize,
+    cancel_token: Arc<AtomicBool>,
+}
+
+impl fff_grep::Sink for GrepSink {
+    type Error = std::io::Error;
+
+    fn matched(
+        &mut self,
+        _searcher: &fff_grep::Searcher,
+        mat: &fff_grep::SinkMatch<'_>,
+    ) -> Result<bool, Self::Error> {
+        debug_log(&format!(
+            "GrepSink::matched called. chunk_start_file_offset: {}, absolute_byte_offset: {}, currentMatchesLen: {}",
+            self.chunk_start_file_offset,
+            mat.absolute_byte_offset(),
+            self.matches.len()
+        ));
+        if self.cancel_token.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(false); // Halt fff_grep Searcher instantly
+        }
+
+        let linebuf = mat.bytes();
+        let line_offset_in_haystack = mat.absolute_byte_offset();
+        let line_start_file_offset = self.chunk_start_file_offset + line_offset_in_haystack as u64;
+
+        for m in self.re.find_iter(linebuf) {
+            let start_abs = line_start_file_offset + m.start() as u64;
+            let end_abs = line_start_file_offset + m.end() as u64;
+            let start_buf = start_abs.saturating_sub(self.buffer_start_offset);
+            let end_buf = end_abs.saturating_sub(self.buffer_start_offset);
+            debug_log(&format!(
+                "m.start(): {}, m.end(): {}, start_abs: {}, end_abs: {}, start_buf: {}, end_buf: {}, buffer_size: {}",
+                m.start(),
+                m.end(),
+                start_abs,
+                end_abs,
+                start_buf,
+                end_buf,
+                self.buffer_size
+            ));
+            let preview =
+                extract_preview(&self.buffer_data[0..self.buffer_size], start_buf, end_buf);
+
+            self.matches.push(GrepMatch {
+                file_path: self.file_path.clone(),
+                start: start_abs,
+                end: end_abs,
+                preview,
+            });
+        }
+
+        Ok(self.matches.len() < self.target_count)
+    }
+}
+
 pub struct GrepSearchEngine;
 
 impl GrepSearchEngine {
@@ -210,13 +288,27 @@ impl GrepSearchEngine {
         match_limit: usize,
         tx: std::sync::mpsc::Sender<crate::Result<GrepSearchResult>>,
         cancel_token: Arc<AtomicBool>,
+        buffer_data: Arc<Vec<u8>>,
+        buffer_start_offset: u64,
+        buffer_size: usize,
+        search_chunk_size: usize,
     ) -> std::thread::JoinHandle<()> {
         std::thread::spawn(move || {
+            debug_log(&format!(
+                "Thread started. query: {}, cursor_offset: {}, buffer_start_offset: {}, buffer_size: {}, buffer_data.len(): {}, chunk_size: {}",
+                query_str,
+                cursor_offset,
+                buffer_start_offset,
+                buffer_size,
+                buffer_data.len(),
+                search_chunk_size
+            ));
             let run_search = move || -> crate::Result<GrepSearchResult> {
                 let parsed = ParsedSearchQuery::parse(&query_str)?;
                 let re = match parsed.regex {
                     Some(re) => re,
                     None => {
+                        debug_log("Parsed regex is None");
                         return Ok(GrepSearchResult {
                             query: query_str.clone(),
                             matches: Vec::new(),
@@ -227,74 +319,115 @@ impl GrepSearchEngine {
                     }
                 };
 
-                let bytes = std::fs::read(&file_path)?;
                 let target_count = (match_limit / 2) + 1;
+                let cursor_idx = cursor_offset.saturating_sub(buffer_start_offset) as usize;
+                let cursor_idx = std::cmp::min(cursor_idx, buffer_size);
+                debug_log(&format!(
+                    "target_count: {}, cursor_idx: {}",
+                    target_count, cursor_idx
+                ));
 
-                // Forward scan
-                let mut forward_matches = Vec::new();
-                let scan_start = std::cmp::min(cursor_offset as usize, bytes.len());
-                for m in re.find_iter(&bytes[scan_start..]) {
-                    if cancel_token.load(std::sync::atomic::Ordering::Relaxed) {
-                        return Err(crate::Error::RegexError("Cancelled".to_string()));
-                    }
+                // Forward chunked search
+                let forward_slice = &buffer_data[cursor_idx..buffer_size];
+                debug_log(&format!("forward_slice.len(): {}", forward_slice.len()));
+                let mut forward_sink = GrepSink {
+                    file_path: file_path.clone(),
+                    chunk_start_file_offset: buffer_start_offset + cursor_idx as u64,
+                    buffer_data: buffer_data.clone(),
+                    buffer_start_offset,
+                    buffer_size,
+                    re: re.clone(),
+                    matches: Vec::new(),
+                    target_count,
+                    cancel_token: cancel_token.clone(),
+                };
 
-                    let start_abs = scan_start as u64 + m.start() as u64;
-                    let end_abs = scan_start as u64 + m.end() as u64;
-                    let preview = extract_preview(&bytes, start_abs, end_abs);
+                let matcher = RegexMatcher(re.clone());
+                let searcher = fff_grep::Searcher::new();
 
-                    forward_matches.push(GrepMatch {
-                        file_path: file_path.clone(),
-                        start: start_abs,
-                        end: end_abs,
-                        preview,
-                    });
+                if !forward_slice.is_empty() {
+                    let mut chunk_offset = 0;
+                    while chunk_offset < forward_slice.len() {
+                        if cancel_token.load(std::sync::atomic::Ordering::Relaxed) {
+                            debug_log("Forward search cancelled");
+                            return Err(crate::Error::RegexError("Cancelled".to_string()));
+                        }
+                        let chunk_end =
+                            std::cmp::min(chunk_offset + search_chunk_size, forward_slice.len());
+                        let slice_chunk = &forward_slice[chunk_offset..chunk_end];
 
-                    if forward_matches.len() == target_count {
-                        break;
+                        forward_sink.chunk_start_file_offset =
+                            buffer_start_offset + cursor_idx as u64 + chunk_offset as u64;
+                        let _ = searcher.search_slice(&matcher, slice_chunk, &mut forward_sink);
+
+                        if forward_sink.matches.len() >= target_count {
+                            break;
+                        }
+                        chunk_offset += search_chunk_size;
                     }
                 }
+                debug_log(&format!(
+                    "Forward search done. Found forward matches count: {}",
+                    forward_sink.matches.len()
+                ));
 
-                // Backward scan
-                let mut backward_matches = Vec::new();
-                let mut current_end = scan_start;
-                let chunk_size = 128 * crate::buffered_file::size::KB as usize; // 128KB chunks
+                if cancel_token.load(std::sync::atomic::Ordering::Relaxed) {
+                    debug_log("Forward search cancelled");
+                    return Err(crate::Error::RegexError("Cancelled".to_string()));
+                }
 
-                while current_end > 0 && backward_matches.len() < target_count {
-                    if cancel_token.load(std::sync::atomic::Ordering::Relaxed) {
-                        return Err(crate::Error::RegexError("Cancelled".to_string()));
+                // Backward chunked search
+                let backward_slice = &buffer_data[0..cursor_idx];
+                debug_log(&format!("backward_slice.len(): {}", backward_slice.len()));
+                let mut backward_sink = GrepSink {
+                    file_path: file_path.clone(),
+                    chunk_start_file_offset: buffer_start_offset,
+                    buffer_data: buffer_data.clone(),
+                    buffer_start_offset,
+                    buffer_size,
+                    re: re.clone(),
+                    matches: Vec::new(),
+                    target_count,
+                    cancel_token: cancel_token.clone(),
+                };
+
+                if !backward_slice.is_empty() {
+                    let mut chunk_end = cursor_idx;
+                    while chunk_end > 0 {
+                        if cancel_token.load(std::sync::atomic::Ordering::Relaxed) {
+                            debug_log("Backward search cancelled");
+                            return Err(crate::Error::RegexError("Cancelled".to_string()));
+                        }
+                        let chunk_start = chunk_end.saturating_sub(search_chunk_size);
+                        let slice_chunk = &backward_slice[chunk_start..chunk_end];
+
+                        backward_sink.chunk_start_file_offset =
+                            buffer_start_offset + chunk_start as u64;
+                        let _ = searcher.search_slice(&matcher, slice_chunk, &mut backward_sink);
+
+                        if backward_sink.matches.len() >= target_count {
+                            break;
+                        }
+                        chunk_end = chunk_start;
                     }
+                }
+                debug_log(&format!(
+                    "Backward search done. Found backward matches count: {}",
+                    backward_sink.matches.len()
+                ));
 
-                    let current_start = current_end.saturating_sub(chunk_size);
-                    let mut chunk_matches = Vec::new();
+                if cancel_token.load(std::sync::atomic::Ordering::Relaxed) {
+                    debug_log("Backward search cancelled");
+                    return Err(crate::Error::RegexError("Cancelled".to_string()));
+                }
 
-                    for m in re.find_iter(&bytes[current_start..current_end]) {
-                        let start_abs = (current_start + m.start()) as u64;
-                        let end_abs = (current_start + m.end()) as u64;
-                        let preview = extract_preview(&bytes, start_abs, end_abs);
+                let mut backward_matches = backward_sink.matches;
+                let mut forward_matches = forward_sink.matches;
 
-                        chunk_matches.push(GrepMatch {
-                            file_path: file_path.clone(),
-                            start: start_abs,
-                            end: end_abs,
-                            preview,
-                        });
-                    }
-
-                    let prev_len = backward_matches.len();
-                    let needed = target_count - prev_len;
-
-                    if chunk_matches.len() >= needed {
-                        let keep_start = chunk_matches.len() - needed;
-                        let mut to_add = chunk_matches.split_off(keep_start);
-                        to_add.append(&mut backward_matches);
-                        backward_matches = to_add;
-                        break;
-                    } else {
-                        chunk_matches.append(&mut backward_matches);
-                        backward_matches = chunk_matches;
-                    }
-
-                    current_end = current_start;
+                // For backward sweep, keep the last target_count matches closest to the cursor
+                if backward_matches.len() > target_count {
+                    let keep_start = backward_matches.len() - target_count;
+                    backward_matches = backward_matches.split_off(keep_start);
                 }
 
                 // Apply Limit+1 indicators
@@ -316,6 +449,10 @@ impl GrepSearchEngine {
                 combined.extend(backward_matches);
                 combined.extend(forward_matches);
                 combined.sort_by_key(|m| m.start);
+                debug_log(&format!(
+                    "Combined and sorted matches count: {}",
+                    combined.len()
+                ));
 
                 // Find active match (closest to initial cursor offset)
                 let mut active_match_index = None;
@@ -327,6 +464,7 @@ impl GrepSearchEngine {
                         active_match_index = Some(idx);
                     }
                 }
+                debug_log(&format!("active_match_index: {:?}", active_match_index));
 
                 Ok(GrepSearchResult {
                     query: query_str.clone(),
@@ -337,8 +475,26 @@ impl GrepSearchEngine {
                 })
             };
 
-            let res = run_search();
-            let _ = tx.send(res);
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run_search));
+            let final_res = match res {
+                Ok(inner_res) => {
+                    debug_log("Search run_search finished normally");
+                    inner_res
+                }
+                Err(err) => {
+                    let msg = if let Some(s) = err.downcast_ref::<&str>() {
+                        s.to_string()
+                    } else if let Some(s) = err.downcast_ref::<String>() {
+                        s.clone()
+                    } else {
+                        "Unknown panic".to_string()
+                    };
+                    debug_log(&format!("Search run_search PANICKED! msg: {}", msg));
+                    Err(crate::Error::RegexError(format!("Panic: {}", msg)))
+                }
+            };
+            let _ = tx.send(final_res);
+            debug_log("Sent final_res through channel");
         })
     }
 }
@@ -348,7 +504,7 @@ fn extract_preview(bytes: &[u8], start: u64, end: u64) -> String {
     let end_idx = end as usize;
 
     let mut line_start = start_idx;
-    let limit_back = start_idx.saturating_sub(60);
+    let limit_back = start_idx.saturating_sub(crate::config::SEARCH_PREVIEW_PADDING);
     while line_start > limit_back {
         if line_start == 0 {
             break;
@@ -360,7 +516,7 @@ fn extract_preview(bytes: &[u8], start: u64, end: u64) -> String {
     }
 
     let mut line_end = end_idx;
-    let limit_forward = std::cmp::min(bytes.len(), end_idx + 60);
+    let limit_forward = std::cmp::min(bytes.len(), end_idx + crate::config::SEARCH_PREVIEW_PADDING);
     while line_end < limit_forward {
         if bytes[line_end] == b'\n' || bytes[line_end] == b'\r' {
             break;
@@ -461,14 +617,13 @@ mod tests {
     fn test_bidirectional_search() {
         let temp_dir = std::env::temp_dir();
         let file_path = temp_dir.join("hexing_test_grep.txt");
-        std::fs::write(
-            &file_path,
-            b"line 1\nmatch here\nline 3\nmatch here again\nline 5\n",
-        )
-        .unwrap();
+        let content = b"line 1\nmatch here\nline 3\nmatch here again\nline 5\n";
+        std::fs::write(&file_path, content).unwrap();
 
         let (tx, rx) = std::sync::mpsc::channel();
         let cancel_token = Arc::new(AtomicBool::new(false));
+        let buffer_data = Arc::new(content.to_vec());
+        let buffer_size = content.len();
 
         // Start search at cursor_offset = 12 (right at "match here\n")
         let handle = GrepSearchEngine::search_file(
@@ -478,6 +633,10 @@ mod tests {
             10,
             tx,
             cancel_token,
+            buffer_data,
+            0,
+            buffer_size,
+            100 * 1024 * 1024,
         );
 
         handle.join().unwrap();
@@ -489,5 +648,58 @@ mod tests {
         assert!(!result.has_more_backward);
 
         let _ = std::fs::remove_file(file_path);
+    }
+
+    #[test]
+    fn test_panic_catching_search() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cancel_token = Arc::new(AtomicBool::new(false));
+        // Intentionally mismatched buffer size vs data length to trigger a panic inside run_search slicing
+        let buffer_data = Arc::new(vec![0, 1, 2]);
+        let buffer_size = 10;
+
+        let handle = GrepSearchEngine::search_file(
+            PathBuf::from("dummy.txt"),
+            "test".to_string(),
+            8,
+            10,
+            tx,
+            cancel_token,
+            buffer_data,
+            0,
+            buffer_size,
+            100 * 1024 * 1024,
+        );
+
+        handle.join().unwrap();
+        let result = rx.recv().unwrap();
+
+        // Ensure the panic was caught and mapped to a RegexError containing the panic info
+        match result {
+            Err(crate::Error::RegexError(msg)) => {
+                assert!(
+                    msg.contains("Panic:"),
+                    "Expected error to contain Panic:, got: {}",
+                    msg
+                );
+                assert!(
+                    msg.contains("range end"),
+                    "Expected error to mention bounds or slice panic, got: {}",
+                    msg
+                );
+            }
+            other => panic!("Expected a caught panic RegexError, got: {:?}", other),
+        }
+    }
+}
+
+pub fn debug_log(msg: &str) {
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("search_debug.log")
+    {
+        use std::io::Write;
+        let _ = writeln!(file, "[Thread {:?}] {}", std::thread::current().id(), msg);
     }
 }

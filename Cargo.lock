@@ -938,6 +938,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "crossterm",
+ "fff-grep",
  "fff-search",
  "ratatui",
  "regex",

@@ -46,6 +46,10 @@ struct Args {
     /// Maximum number of search matches to load
     #[arg(long, value_name = "LIMIT")]
     match_limit: Option<usize>,
+
+    /// Chunk size for search threads (e.g., "100MB", "10KB", or raw bytes)
+    #[arg(long, value_name = "SIZE")]
+    search_chunk_size: Option<String>,
 }
 
 /// Robust, cross-platform query for free system memory.
@@ -82,7 +86,17 @@ fn run_tui(
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
 
     let terminal = ratatui::init();
-    let mut app = ui::UIApp::new(Some(buff_view), Some(file_path), picker_config, capacity);
+    let size = terminal
+        .size()
+        .unwrap_or(ratatui::layout::Size::new(80, 24));
+    let initial_size = ratatui::layout::Rect::new(0, 0, size.width, size.height);
+    let mut app = ui::UIApp::new(
+        Some(buff_view),
+        Some(file_path),
+        picker_config,
+        capacity,
+        initial_size,
+    );
     if let Err(e) = app.load_theme("./assets/shades_of_purple.vim") {
         ratatui::restore();
         return Err(std::io::Error::new(
@@ -99,10 +113,14 @@ fn run_tui(
 
 fn run_tui_welcome(picker_config: hexing_unit::config::PickerConfig) -> std::io::Result<()> {
     let terminal = ratatui::init();
+    let size = terminal
+        .size()
+        .unwrap_or(ratatui::layout::Size::new(80, 24));
+    let initial_size = ratatui::layout::Rect::new(0, 0, size.width, size.height);
     let free_mem = get_free_system_memory().unwrap_or(FALLBACK_FREE_MEM_LIMIT);
     let target_size = (free_mem as f64 * DEFAULT_FREE_MEM_PERCENTAGE) as u64;
     let capacity_bytes = std::cmp::max(MIN_SENSIBLE_BUFFER_SIZE, target_size) as usize;
-    let mut app = ui::UIApp::new(None, None, picker_config, capacity_bytes);
+    let mut app = ui::UIApp::new(None, None, picker_config, capacity_bytes, initial_size);
     if let Err(e) = app.load_theme("./assets/shades_of_purple.vim") {
         ratatui::restore();
         return Err(std::io::Error::new(
@@ -139,6 +157,10 @@ fn utf_tst() {
 
 fn ui_test() -> std::io::Result<()> {
     let terminal = ratatui::init();
+    let size = terminal
+        .size()
+        .unwrap_or(ratatui::layout::Size::new(80, 24));
+    let initial_size = ratatui::layout::Rect::new(0, 0, size.width, size.height);
     const DEBUG_LINE_LEN: usize = 140;
     let file_path = std::path::PathBuf::from("test_data/text3.txt");
     let file = OpenOptions::new().read(true).open(&file_path).unwrap();
@@ -149,6 +171,7 @@ fn ui_test() -> std::io::Result<()> {
         Some(file_path),
         hexing_unit::config::PickerConfig::default(),
         DEBUG_LINE_LEN * 10,
+        initial_size,
     );
     if let Err(e) = app.load_theme("./assets/shades_of_purple.vim") {
         ratatui::restore();
@@ -231,6 +254,11 @@ fn main() -> std::io::Result<()> {
     }
     if let Some(limit) = args.match_limit {
         picker_config.match_limit = limit;
+    }
+    if let Some(ref chunk_size_str) = args.search_chunk_size {
+        if let Some(bytes) = hexing_unit::buffered_file::size::parse_size(chunk_size_str) {
+            picker_config.search_chunk_size = bytes as usize;
+        }
     }
 
     if let Some(file_path) = args.file_path {
