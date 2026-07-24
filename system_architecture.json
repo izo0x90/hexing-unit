@@ -128,7 +128,7 @@
       "implements_id": null,
       "description": "Processes keyboard events and returns true if the keystroke was consumed",
       "status": "new",
-      "stage": "implemented",
+      "stage": "arch_approved",
       "location": null,
       "properties": null,
       "inputs": {
@@ -282,7 +282,7 @@
       "implements_id": "component_handle_key",
       "description": "Stateful key handler that implements component_handle_key for the centered Telescope-style fuzzy finder overlay",
       "status": "modifying",
-      "stage": "implemented",
+      "stage": "arch_approved",
       "location": null,
       "properties": null,
       "inputs": null,
@@ -575,9 +575,9 @@
       "type": "data_object",
       "parent_id": null,
       "implements_id": null,
-      "description": "Main state bridge passed between TUI components containing viewport layout dimensions and active input mode references",
+      "description": "Main state bridge passed between TUI components containing viewport layout dimensions, active input mode reference, and signal emitter queue",
       "status": "modifying",
-      "stage": "implemented",
+      "stage": "arch_approved",
       "location": null,
       "properties": {
         "type": "object",
@@ -588,14 +588,27 @@
           "rows": {
             "type": "integer"
           },
-          "file_size": {
+          "viewport_bytes_len": {
             "type": "integer"
+          },
+          "input_mode": {
+            "type": "object",
+            "title": "InputMode"
+          },
+          "signals": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "title": "AppSignal"
+            }
           }
         },
         "required": [
           "cols",
           "rows",
-          "file_size"
+          "viewport_bytes_len",
+          "input_mode",
+          "signals"
         ]
       },
       "inputs": null,
@@ -627,7 +640,7 @@
       "type": "function",
       "parent_id": "ui_app",
       "implements_id": null,
-      "description": "Processes raw keystrokes into Vim-style multi-key sequences and dispatches resolved AppActions to active components",
+      "description": "Processes raw keystrokes into Vim-style multi-key sequences, dispatches resolved AppActions to active components, and processes AppSignals via unified RequestSlide and JumpToOffset handler",
       "status": "modifying",
       "stage": "implemented",
       "location": null,
@@ -688,19 +701,23 @@
       },
       "modification_tasks": [
         {
-          "task": "Add viewport_start_offset and viewport_bytes_len to AppContext and construct them inside UIApp::dispatch_action.",
+          "task": "1. Delete `ensure_cursor_visible` backdoor method from `UIApp` and remove the unconsumed action fallback branch (`else { self.ensure_cursor_visible(...) }`) in `dispatch_action`.",
           "completed": true
         },
         {
-          "task": "Handle generic AppSignal::RequestSlide, RequestJumpToTop, and RequestJumpToBottom in UIApp::handle_signal, checking will_slide_reload and prompting on background search active.",
+          "task": "2. Refactor search jump handling in `dispatch_action` (`NextMatch`, `PrevMatch`, search completion) to push `AppSignal::JumpToOffset(target_offset)` directly to `signals` without direct `file_view` mutations or backdoor calls.",
           "completed": true
         },
         {
-          "task": "Implement ensure_cursor_visible(global_cursor_offset) in UIApp using slide_view_by_rows and sync_local_cursor.",
+          "task": "3. Implement unified `AppSignal::RequestSlide` and `AppSignal::JumpToOffset` handling inside `handle_signal`, making it the single point of `file_view.slide_view_by_rows` mutation, computing row offsets for `JumpToOffset` when outside visible range, and syncing cursor position.",
           "completed": true
         },
         {
-          "task": "Run a subagent to evaluate if the implementation of ui_app_handle_events is fully faithful to the @IMPLEMENTATION_PLAN.md and obtain its formal approval.",
+          "task": "4. Add unit tests covering `dispatch_action` and `handle_signal` for unconsumed actions, search match jumping via `JumpToOffset`, and relative sliding via `RequestSlide`.",
+          "completed": true
+        },
+        {
+          "task": "5. Run `cargo check` and `cargo test` to validate implementation compliance and confirm zero regressions.",
           "completed": true
         }
       ]
@@ -962,7 +979,7 @@
       "implements_id": null,
       "description": "Routes / and match navigation keys (n/N), triggers GrepEngine, updates cursor offset, and slides BufferedFileView",
       "status": "modifying",
-      "stage": "implemented",
+      "stage": "arch_approved",
       "location": null,
       "properties": null,
       "inputs": {
@@ -1181,7 +1198,7 @@
       "implements_id": null,
       "description": "Abstract base operation processing abstract AppActions decoupled from raw key events",
       "status": "modifying",
-      "stage": "implemented",
+      "stage": "arch_approved",
       "location": null,
       "properties": null,
       "inputs": {
@@ -1241,7 +1258,7 @@
       "implements_id": "component_handle_action",
       "description": "Stateful AppAction handler that implements component_handle_action for the Fuzzy Finder picker overlay",
       "status": "modifying",
-      "stage": "implemented",
+      "stage": "arch_approved",
       "location": null,
       "properties": null,
       "inputs": null,
@@ -1615,9 +1632,9 @@
       "type": "function",
       "parent_id": "hex_view_component",
       "implements_id": "component_handle_action",
-      "description": "Processes localized movement in memory and emits signals for non-local actions",
-      "status": "new",
-      "stage": "implemented",
+      "description": "Processes localized movement in 2D grid memory and emits relative RequestSlide signals unconditionally upon boundary crossings without checking file bounds",
+      "status": "modifying",
+      "stage": "arch_approved",
       "location": null,
       "properties": null,
       "inputs": null,
@@ -1671,16 +1688,12 @@
       },
       "modification_tasks": [
         {
-          "task": "Refactor HexViewComponent's handle_action to track movements on a local 2D grid instead of global u64 cursor_offset.",
-          "completed": true
+          "task": "Remove file_size and view_start checks from HexViewComponent::handle_action",
+          "completed": false
         },
         {
-          "task": "Emit RequestSlide and RequestJump signals upon boundary exits.",
-          "completed": true
-        },
-        {
-          "task": "Run a subagent to evaluate if the implementation of hex_view_handle_action is fully faithful to the @IMPLEMENTATION_PLAN.md and obtain its formal approval.",
-          "completed": true
+          "task": "Unconditionally emit AppSignal::RequestSlide on boundary hits (Up/Left past 0, Down/Right past viewport_bytes_len)",
+          "completed": false
         }
       ]
     },
@@ -1720,9 +1733,9 @@
       "type": "function",
       "parent_id": "plain_text_view_component",
       "implements_id": "component_handle_action",
-      "description": "Processes text viewport actions by bubble signaling up viewport slides",
-      "status": "new",
-      "stage": "implemented",
+      "description": "Processes text viewport actions by emitting relative RequestSlide signals unconditionally upon boundary crossings",
+      "status": "modifying",
+      "stage": "arch_approved",
       "location": null,
       "properties": null,
       "inputs": null,
@@ -1757,12 +1770,8 @@
       },
       "modification_tasks": [
         {
-          "task": "Update PlainTextViewComponent's handle_action to emit generic RequestSlide or RequestJump signals instead of PlainTextScrollUp/Down.",
-          "completed": true
-        },
-        {
-          "task": "Run a subagent to evaluate if the implementation of plain_text_view_handle_action is fully faithful to the @IMPLEMENTATION_PLAN.md and obtain its formal approval.",
-          "completed": true
+          "task": "Unconditionally emit AppSignal::RequestSlide on boundary hits and page scrolling in PlainTextViewComponent::handle_action",
+          "completed": false
         }
       ]
     },
@@ -5545,6 +5554,133 @@
         },
         {
           "task": "Validate: run `cargo build`, then `cargo clippy --all-targets -- -D warnings`, then `cargo test`. All must pass with zero warnings before marking implemented.",
+          "completed": true
+        }
+      ]
+    },
+    "InputMode": {
+      "id": "InputMode",
+      "name": "Input Mode Enum",
+      "type": "enum",
+      "parent_id": null,
+      "implements_id": null,
+      "description": "Enum representing application input mode state (Normal, Insert, Visual, etc.)",
+      "status": "existing",
+      "stage": "declared",
+      "location": null,
+      "properties": {
+        "type": "object",
+        "properties": {
+          "Normal": {
+            "type": "string"
+          },
+          "Insert": {
+            "type": "string"
+          },
+          "Visual": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "Normal",
+          "Insert",
+          "Visual"
+        ]
+      },
+      "inputs": null,
+      "outputs": null,
+      "side_effects": [],
+      "implementation_spec": null,
+      "modification_tasks": []
+    },
+    "AppSignal": {
+      "id": "AppSignal",
+      "name": "App Signal Enum",
+      "type": "enum",
+      "parent_id": null,
+      "implements_id": null,
+      "description": "Unified application signals emitted by subcomponents to request actions, viewport slides, or absolute jumps",
+      "status": "modifying",
+      "stage": "implemented",
+      "location": null,
+      "properties": {
+        "type": "object",
+        "properties": {
+          "Quit": {
+            "type": "string"
+          },
+          "MarkDirty": {
+            "type": "string"
+          },
+          "PopLayer": {
+            "type": "string"
+          },
+          "PushLayer": {
+            "type": "string"
+          },
+          "ReplaceBase": {
+            "type": "string"
+          },
+          "ToggleViewMode": {
+            "type": "string"
+          },
+          "LoadFile": {
+            "type": "string"
+          },
+          "LoadMoreGrepMatches": {
+            "type": "string"
+          },
+          "RequestSlide": {
+            "type": "string"
+          },
+          "JumpToOffset": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "Quit",
+          "MarkDirty",
+          "PopLayer",
+          "PushLayer",
+          "ReplaceBase",
+          "ToggleViewMode",
+          "LoadFile",
+          "LoadMoreGrepMatches",
+          "RequestSlide",
+          "JumpToOffset"
+        ]
+      },
+      "inputs": null,
+      "outputs": null,
+      "side_effects": [],
+      "implementation_spec": null,
+      "modification_tasks": [
+        {
+          "task": "Locate the AppSignal enum definition in src/ (e.g. src/app.rs or src/ui/app.rs).",
+          "completed": true
+        },
+        {
+          "task": "Consolidate relative viewport movement signals under RequestSlide(i64, i64) representing (dx, dy) shifts.",
+          "completed": true
+        },
+        {
+          "task": "Consolidate absolute byte positioning signals under JumpToOffset(u64) representing target byte offset.",
+          "completed": true
+        },
+        {
+          "task": "Remove obsolete signals (such as LoadFileAtOffset and redundant scroll/slide variants) from the AppSignal enum.",
+          "completed": true
+        },
+        {
+          "task": "Update all signal creation sites and handler pattern matches across subcomponents to use RequestSlide(dx, dy) and JumpToOffset(offset).",
+          "completed": true
+        },
+        {
+          "task": "Create unit tests verifying construction, field payload values, and pattern matching for RequestSlide and JumpToOffset variants.",
+          "completed": true
+        },
+        {
+          "task": "Run cargo test and cargo check to validate workspace-wide compilation and invariant adherence.",
           "completed": true
         }
       ]

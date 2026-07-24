@@ -318,6 +318,17 @@ pub mod special_chars {
     ];
 }
 
+fn is_bidi_or_zero_width(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
 fn get_special_char_replacement(ch: char) -> Option<&'static str> {
     match ch {
         '\n' => Some(special_chars::NEWLINE),
@@ -330,6 +341,8 @@ fn get_special_char_replacement(ch: char) -> Option<&'static str> {
             let val = ch as u32;
             if val < 0x20 {
                 Some(special_chars::CONTROL_PICTURES[val as usize])
+            } else if ch.is_control() || is_bidi_or_zero_width(ch) {
+                Some(special_chars::OTHER)
             } else {
                 None
             }
@@ -1824,6 +1837,33 @@ mod tests {
         assert_eq!(lines.len(), 3); // header + 2 data rows
         assert_eq!(lines[1], "1\thello");
         assert_eq!(lines[2], "2\tworld");
+    }
+
+    #[test]
+    fn test_c1_control_and_bidi_character_replacement() {
+        // C1 control code \u{0084} (IND)
+        assert_eq!(
+            get_special_char_replacement('\u{0084}'),
+            Some(special_chars::OTHER)
+        );
+
+        // Bidi directional override \u{202E}
+        assert_eq!(
+            get_special_char_replacement('\u{202E}'),
+            Some(special_chars::OTHER)
+        );
+
+        // Zero-width space \u{200B}
+        assert_eq!(
+            get_special_char_replacement('\u{200B}'),
+            Some(special_chars::OTHER)
+        );
+
+        // Zero-width no-break space (BOM) \u{FEFF}
+        assert_eq!(
+            get_special_char_replacement('\u{FEFF}'),
+            Some(special_chars::OTHER)
+        );
     }
 
     #[test]

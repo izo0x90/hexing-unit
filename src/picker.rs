@@ -729,8 +729,6 @@ mod tests {
         let mut ctx = AppContext {
             cols: 80,
             rows: 24,
-            file_size: 0,
-            viewport_start_offset: 0,
             viewport_bytes_len: 0,
             input_mode: &mut input_mode,
             signals: &mut signals,
@@ -800,8 +798,6 @@ mod tests {
             let mut ctx = AppContext {
                 cols: 80,
                 rows: 24,
-                file_size: 0,
-                viewport_start_offset: 0,
                 viewport_bytes_len: 0,
                 input_mode: &mut input_mode,
                 signals: &mut signals,
@@ -825,8 +821,6 @@ mod tests {
             let mut ctx = AppContext {
                 cols: 80,
                 rows: 24,
-                file_size: 0,
-                viewport_start_offset: 0,
                 viewport_bytes_len: 0,
                 input_mode: &mut input_mode,
                 signals: &mut signals,
@@ -850,8 +844,6 @@ mod tests {
             let mut ctx = AppContext {
                 cols: 80,
                 rows: 24,
-                file_size: 0,
-                viewport_start_offset: 0,
                 viewport_bytes_len: 0,
                 input_mode: &mut input_mode,
                 signals: &mut signals,
