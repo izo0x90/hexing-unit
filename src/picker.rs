@@ -1,4 +1,4 @@
-use crate::buffered_file::{BufferedFileView, classify_byte, special_chars};
+use crate::buffered_file::{BufferedFileView, classify_byte, special_chars, HexSymbolTransformer, ViewTransformer};
 use crate::config::{AppAction, PickerConfig, Theme};
 use crate::ui::{AppContext, AppSignal, Component};
 use fff_search::SharedFilePicker;
@@ -83,6 +83,7 @@ pub struct PickerComponent {
     pub preview_mode: PreviewMode,
     pub preview_path: Option<PathBuf>,
     pub preview_view: Option<BufferedFileView>,
+    pub preview_transformer: HexSymbolTransformer,
     pub file_picker: Option<SharedFilePicker>,
     pub has_more_backward: bool,
     pub has_more_forward: bool,
@@ -100,6 +101,7 @@ impl PickerComponent {
             preview_mode: PreviewMode::default(),
             preview_path: None,
             preview_view: None,
+            preview_transformer: HexSymbolTransformer::new(),
             file_picker: Some(shared_picker),
             has_more_backward: false,
             has_more_forward: false,
@@ -142,6 +144,7 @@ impl PickerComponent {
             preview_mode: PreviewMode::default(),
             preview_path: None,
             preview_view: None,
+            preview_transformer: HexSymbolTransformer::new(),
             file_picker: None,
             has_more_backward,
             has_more_forward,
@@ -153,39 +156,38 @@ impl PickerComponent {
         if self.mode != PickerMode::FileSearch {
             return;
         }
-        if let Some(ref shared_picker) = self.file_picker {
-            if let Ok(picker_guard) = shared_picker.read() {
-                if let Some(ref p) = *picker_guard {
-                    let parser = fff_search::QueryParser::default();
-                    let query = parser.parse(&self.query);
-                    let search_results = p.fuzzy_search(
-                        &query,
-                        None,
-                        fff_search::FuzzySearchOptions {
-                            max_threads: 0,
-                            current_file: None,
-                            pagination: fff_search::PaginationArgs {
-                                offset: 0,
-                                limit: 100,
-                            },
-                            ..Default::default()
-                        },
-                    );
-                    self.items = search_results
-                        .items
-                        .iter()
-                        .map(|item| PickerItem::File {
-                            path: PathBuf::from(item.relative_path(p)),
-                            relative_display: item.relative_path(p),
-                        })
-                        .collect();
-                    self.cursor = if self.items.is_empty() {
-                        0
-                    } else {
-                        self.cursor.min(self.items.len() - 1)
-                    };
-                }
-            }
+        if let Some(ref shared_picker) = self.file_picker
+            && let Ok(picker_guard) = shared_picker.read()
+            && let Some(ref p) = *picker_guard
+        {
+            let parser = fff_search::QueryParser::default();
+            let query = parser.parse(&self.query);
+            let search_results = p.fuzzy_search(
+                &query,
+                None,
+                fff_search::FuzzySearchOptions {
+                    max_threads: 0,
+                    current_file: None,
+                    pagination: fff_search::PaginationArgs {
+                        offset: 0,
+                        limit: 100,
+                    },
+                    ..Default::default()
+                },
+            );
+            self.items = search_results
+                .items
+                .iter()
+                .map(|item| PickerItem::File {
+                    path: PathBuf::from(item.relative_path(p)),
+                    relative_display: item.relative_path(p),
+                })
+                .collect();
+            self.cursor = if self.items.is_empty() {
+                0
+            } else {
+                self.cursor.min(self.items.len() - 1)
+            };
         }
     }
 
@@ -206,12 +208,11 @@ impl PickerComponent {
         }
 
         let mut base_path = PathBuf::from(".");
-        if let Some(ref shared_picker) = self.file_picker {
-            if let Ok(picker_guard) = shared_picker.read() {
-                if let Some(ref p) = *picker_guard {
-                    base_path = p.base_path().to_path_buf();
-                }
-            }
+        if let Some(ref shared_picker) = self.file_picker
+            && let Ok(picker_guard) = shared_picker.read()
+            && let Some(ref p) = *picker_guard
+        {
+            base_path = p.base_path().to_path_buf();
         }
         let full_path = selected_item.target_path(&base_path);
 
@@ -416,7 +417,8 @@ impl PickerComponent {
                 preview_view.resize(cols, rows);
 
                 let viewport_abs_start = preview_view.buffer_offset() + preview_view.start as u64;
-                let (str_lines, hex_lines) = preview_view.split_to_lines(cols);
+                self.preview_transformer.transform(preview_view.active_bytes(), cols, viewport_abs_start as usize);
+                let line_count = self.preview_transformer.line_count();
                 let buf = frame.buffer_mut();
 
                 let highlight_range = self
@@ -425,7 +427,7 @@ impl PickerComponent {
                     .and_then(|item| item.highlight_range());
 
                 for r in 0..rows {
-                    if r >= str_lines.len() || r >= hex_lines.len() {
+                    if r >= line_count {
                         break;
                     }
                     let y = preview_inner.y + r as u16;
@@ -442,7 +444,7 @@ impl PickerComponent {
                     }
 
                     // 2. Draw Hex bytes
-                    let hex_line = hex_lines[r];
+                    let hex_line = self.preview_transformer.get_pane_line(1, r).unwrap_or("");
                     let hex_start_x = preview_inner.x + 11;
                     for byte_idx in 0..cols {
                         if byte_idx * 2 + 2 <= hex_line.len() {
@@ -481,7 +483,7 @@ impl PickerComponent {
                     }
 
                     // 3. Draw ASCII characters
-                    let str_line = str_lines[r];
+                    let str_line = self.preview_transformer.get_pane_line(2, r).unwrap_or("");
                     let ascii_start_x = sep_x_2 + 2;
                     let mut char_idx = 0;
                     for ch in str_line.chars() {
@@ -534,7 +536,7 @@ impl PickerComponent {
             } else {
                 let msg = if self.items.is_empty() {
                     "No files matched"
-                } else if self.preview_path.as_ref().map_or(false, |p| p.is_dir()) {
+                } else if self.preview_path.as_ref().is_some_and(|p| p.is_dir()) {
                     "Directory selected"
                 } else {
                     "Permission Denied or Unreadable"
@@ -618,12 +620,11 @@ impl Component for PickerComponent {
                                 ctx.emit(AppSignal::PopLayer);
                             } else {
                                 let mut base_path = PathBuf::from(".");
-                                if let Some(ref shared_picker) = self.file_picker {
-                                    if let Ok(picker_guard) = shared_picker.read() {
-                                        if let Some(ref p) = *picker_guard {
-                                            base_path = p.base_path().to_path_buf();
-                                        }
-                                    }
+                                if let Some(ref shared_picker) = self.file_picker
+                                    && let Ok(picker_guard) = shared_picker.read()
+                                    && let Some(ref p) = *picker_guard
+                                {
+                                    base_path = p.base_path().to_path_buf();
                                 }
                                 let full_path = base_path.join(path);
                                 ctx.emit(AppSignal::LoadFile(full_path));

@@ -10,7 +10,7 @@ use hexing_unit::ui;
 // Memory buffer allocation defaults
 const DEFAULT_FREE_MEM_PERCENTAGE: f64 = 0.50; // Allocates up to 50% of available free RAM
 const FALLBACK_FREE_MEM_LIMIT: u64 = 256 * hexing_unit::buffered_file::size::MB; // 256 MB fallback if system query fails
-const MIN_SENSIBLE_BUFFER_SIZE: u64 = 1 * hexing_unit::buffered_file::size::MB; // 1 MB buffer floor for constrained environments
+const MIN_SENSIBLE_BUFFER_SIZE: u64 = hexing_unit::buffered_file::size::MB; // 1 MB buffer floor for constrained environments
 
 // Viewport layout defaults
 const DEFAULT_LINE_LEN: usize = 140; // Number of columns for hex parsing
@@ -83,7 +83,7 @@ fn run_tui(
     let file = OpenOptions::new().read(true).open(&file_path)?;
     let buff_file = BufferedFile::new(file, capacity);
     let buff_view = BufferedFileView::new(buff_file, DEFAULT_LINE_LEN)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
 
     let terminal = ratatui::init();
     let size = terminal
@@ -99,14 +99,11 @@ fn run_tui(
     );
     if let Err(e) = app.load_theme("./assets/shades_of_purple.vim") {
         ratatui::restore();
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            e.to_string(),
-        ));
+        return Err(std::io::Error::other(e.to_string()));
     }
     let result = app
         .run(terminal)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()));
+        .map_err(|e| std::io::Error::other(e.to_string()));
     ratatui::restore();
     result
 }
@@ -123,14 +120,11 @@ fn run_tui_welcome(picker_config: hexing_unit::config::PickerConfig) -> std::io:
     let mut app = ui::UIApp::new(None, None, picker_config, capacity_bytes, initial_size);
     if let Err(e) = app.load_theme("./assets/shades_of_purple.vim") {
         ratatui::restore();
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            e.to_string(),
-        ));
+        return Err(std::io::Error::other(e.to_string()));
     }
     let result = app
         .run(terminal)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()));
+        .map_err(|e| std::io::Error::other(e.to_string()));
     ratatui::restore();
     result
 }
@@ -175,14 +169,11 @@ fn ui_test() -> std::io::Result<()> {
     );
     if let Err(e) = app.load_theme("./assets/shades_of_purple.vim") {
         ratatui::restore();
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            e.to_string(),
-        ));
+        return Err(std::io::Error::other(e.to_string()));
     }
     let result = app
         .run(terminal)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()));
+        .map_err(|e| std::io::Error::other(e.to_string()));
     ratatui::restore();
     result?;
     Ok(())
@@ -209,34 +200,6 @@ fn read_test() {
 }
 
 fn view_test() {
-    const DEBUG_LINE_LEN: usize = 140;
-    let file = OpenOptions::new()
-        .read(true)
-        .open("test_data/text3.txt")
-        .unwrap();
-    let mut buff_file = BufferedFile::new(file, DEBUG_LINE_LEN * 10);
-    let mut buff_view = BufferedFileView::new(buff_file, DEBUG_LINE_LEN).unwrap();
-    // buff_view.slide_view(DEBUG_LINE_LEN as i64);
-    // let (lines, hex_lines) = buff_view.split_to_lines(DEBUG_LINE_LEN / 10);
-    let (lines, hex_lines) = buff_view.split_to_lines(108);
-    println!(
-        "----------------------------------------------------------------------------------------------------"
-    );
-    println!("{:?}", lines);
-    println!(
-        "----------------------------------------------------------------------------------------------------"
-    );
-    hexing_unit::buffered_file::debug_print_lines(&lines, &hex_lines);
-    println!(
-        "----------------------------------------------------------------------------------------------------"
-    );
-    println!("{}", String::from_utf8_lossy(&buff_view.buff_file.buffer));
-
-    // println!("DEC: {}, HEX: {:02x}", buff_file.buffer[0], buff_file.buffer[0]);
-    // println!("Prev: {} {}", buff_file.load_prev(), 50_u64);
-    // println!("DEC: {}, HEX: {:02x}", buff_file.buffer[0], buff_file.buffer[0]);
-    // buff_view.render_hex(&buff_file);
-    // println!("HEX Str: {}", &buff_view.hex_buffer);
 }
 
 fn main() -> std::io::Result<()> {
@@ -255,10 +218,10 @@ fn main() -> std::io::Result<()> {
     if let Some(limit) = args.match_limit {
         picker_config.match_limit = limit;
     }
-    if let Some(ref chunk_size_str) = args.search_chunk_size {
-        if let Some(bytes) = hexing_unit::buffered_file::size::parse_size(chunk_size_str) {
-            picker_config.search_chunk_size = bytes as usize;
-        }
+    if let Some(ref chunk_size_str) = args.search_chunk_size
+        && let Some(bytes) = hexing_unit::buffered_file::size::parse_size(chunk_size_str)
+    {
+        picker_config.search_chunk_size = bytes as usize;
     }
 
     if let Some(file_path) = args.file_path {
@@ -285,13 +248,11 @@ fn main() -> std::io::Result<()> {
         } else {
             run_tui(file_path, final_capacity, picker_config)?;
         }
+    } else if args.cli {
+        eprintln!("Error: CLI hex dump mode requires a file path argument.");
+        std::process::exit(1);
     } else {
-        if args.cli {
-            eprintln!("Error: CLI hex dump mode requires a file path argument.");
-            std::process::exit(1);
-        } else {
-            run_tui_welcome(picker_config)?;
-        }
+        run_tui_welcome(picker_config)?;
     }
 
     Ok(())

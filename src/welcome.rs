@@ -188,7 +188,7 @@ impl HydrologyAnimation {
             }
 
             // Periodically cycle active code blocks to make streams flicker elegantly
-            if self.tick % 4 == 0
+            if self.tick.is_multiple_of(4)
                 && (p.p_type == ParticleType::Rain || matches!(p.p_type, ParticleType::Flow { .. }))
             {
                 p.symbol = Self::rand_hex_char(&mut self.rng);
@@ -223,12 +223,10 @@ impl HydrologyAnimation {
                             1
                         } else if right_blocked && !left_blocked {
                             -1
+                        } else if self.rng.next_range(0, 2) == 0 {
+                            -1
                         } else {
-                            if self.rng.next_range(0, 2) == 0 {
-                                -1
-                            } else {
-                                1
-                            }
+                            1
                         };
 
                         p.p_type = ParticleType::Flow { slide_dir };
@@ -400,6 +398,12 @@ pub struct WelcomeComponent {
     pub animation: Option<HydrologyAnimation>,
 }
 
+impl Default for WelcomeComponent {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl WelcomeComponent {
     pub fn new() -> Self {
         Self { animation: None }
@@ -437,40 +441,42 @@ impl WelcomeComponent {
                 let out_x = start_x + col as u16;
                 let out_y = start_y + row as u16;
 
-                if out_x < area.right() && out_y < area.bottom() {
-                    if cell_data.fg.is_some() || cell_data.bg.is_some() {
-                        let mut style = Style::default();
+                if out_x < area.right()
+                    && out_y < area.bottom()
+                    && (cell_data.fg.is_some() || cell_data.bg.is_some())
+                {
+                    let mut style = Style::default();
 
-                        let mut has_wet_glow = false;
-                        for p in &anim.particles {
-                            if (p.x as i16) == out_x as i16 && (p.y as i16) == out_y as i16 {
-                                if let ParticleType::Flow { .. } = p.p_type {
-                                    has_wet_glow = true;
-                                    break;
-                                }
-                            }
+                    let mut has_wet_glow = false;
+                    for p in &anim.particles {
+                        if (p.x as i16) == out_x as i16
+                            && (p.y as i16) == out_y as i16
+                            && let ParticleType::Flow { .. } = p.p_type
+                        {
+                            has_wet_glow = true;
+                            break;
                         }
+                    }
 
-                        let glow_boost = if has_wet_glow { 75u16 } else { 0u16 };
+                    let glow_boost = if has_wet_glow { 75u16 } else { 0u16 };
 
-                        if let Some((r, g, b)) = cell_data.fg {
-                            let fg_r = (r as u16 + glow_boost).min(255) as u8;
-                            let fg_g = (g as u16 + glow_boost).min(255) as u8;
-                            let fg_b = (b as u16 + glow_boost).min(255) as u8;
-                            style = style.fg(Color::Rgb(fg_r, fg_g, fg_b));
-                        }
+                    if let Some((r, g, b)) = cell_data.fg {
+                        let fg_r = (r as u16 + glow_boost).min(255) as u8;
+                        let fg_g = (g as u16 + glow_boost).min(255) as u8;
+                        let fg_b = (b as u16 + glow_boost).min(255) as u8;
+                        style = style.fg(Color::Rgb(fg_r, fg_g, fg_b));
+                    }
 
-                        if let Some((r, g, b)) = cell_data.bg {
-                            let bg_r = (r as u16 + glow_boost / 2).min(255) as u8;
-                            let bg_g = (g as u16 + glow_boost / 2).min(255) as u8;
-                            let bg_b = (b as u16 + glow_boost / 2).min(255) as u8;
-                            style = style.bg(Color::Rgb(bg_r, bg_g, bg_b));
-                        }
+                    if let Some((r, g, b)) = cell_data.bg {
+                        let bg_r = (r as u16 + glow_boost / 2).min(255) as u8;
+                        let bg_g = (g as u16 + glow_boost / 2).min(255) as u8;
+                        let bg_b = (b as u16 + glow_boost / 2).min(255) as u8;
+                        style = style.bg(Color::Rgb(bg_r, bg_g, bg_b));
+                    }
 
-                        if let Some(cell) = buf.cell_mut((out_x, out_y)) {
-                            cell.set_symbol(cell_data.symbol);
-                            cell.set_style(style);
-                        }
+                    if let Some(cell) = buf.cell_mut((out_x, out_y)) {
+                        cell.set_symbol(cell_data.symbol);
+                        cell.set_style(style);
                     }
                 }
             }

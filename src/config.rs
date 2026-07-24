@@ -17,16 +17,82 @@ pub enum ViewMode {
     FuzzyFinder,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum InputMode {
+    #[default]
     Normal,
     Insert,
 }
 
-impl Default for InputMode {
-    fn default() -> Self {
-        InputMode::Normal
+// ---------------------------------------------------------------------------
+// Pluggable viewer layout schema types
+//
+// These declarative types describe the structure of a rendered viewer as a set
+// of horizontal columns (panes). They are hosted at config module scope so both
+// the ui_module render loop and the buffered_file_module transformers can name
+// and consume them. NOTE: layout_consts (e.g. ADDRESS_WIDTH_CHAR) intentionally
+// remains in src/ui.rs and is NOT redefined here.
+// ---------------------------------------------------------------------------
+
+/// Semantic role of a visual layout column (pane).
+///
+/// `Header` = navigation/offset/address label panes (e.g. Address, Line Number,
+/// File Offset). `Content` = actual file byte content panes (e.g. Hex Bytes,
+/// printable ASCII characters, parsed fields).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PaneKind {
+    /// Decorative / indexing / navigation label pane.
+    Header,
+    /// Main printable content pane.
+    Content,
+}
+
+impl PaneKind {
+    /// Returns true when this pane represents a navigation/offset/address label.
+    pub const fn is_header(&self) -> bool {
+        match self {
+            PaneKind::Header => true,
+            PaneKind::Content => false,
+        }
     }
+
+    /// Returns true when this pane represents actual file byte content.
+    pub const fn is_content(&self) -> bool {
+        match self {
+            PaneKind::Header => false,
+            PaneKind::Content => true,
+        }
+    }
+}
+
+/// Horizontal sizing behavior for a pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneWidth {
+    /// Exact reserved character-column count
+    /// (e.g. `layout_consts::ADDRESS_WIDTH_CHAR`).
+    Fixed(usize),
+    /// Relative weight of the remaining horizontal space
+    /// (e.g. Hex weight 2 vs Symbol weight 1 => Hex receives 2x residual width).
+    Proportional(u16),
+}
+
+/// Declarative description of a single visual column (pane): its layout, header
+/// label, programmatic identifier, and semantic role. Enables zero-cost,
+/// declarative per-row size capacity calculations.
+#[derive(Debug, Clone, Copy)]
+pub struct PaneMetadata {
+    /// Unique programmatic identifier (e.g. "address", "hex", "symbol").
+    pub id: &'static str,
+    /// Human-readable header label displayed on the panel border.
+    pub header: &'static str,
+    /// Horizontal sizing behavior.
+    pub suggested_width: PaneWidth,
+    /// Semantic role of the pane.
+    pub kind: PaneKind,
+    /// Pure, deterministic function mapping a per-row column count (`cols`, e.g.
+    /// bytes-per-row) to the worst-case formatted character width this pane
+    /// occupies on one row. Used for zero-allocation capacity pre-sizing.
+    pub worst_case_chars_per_row: fn(cols: usize) -> usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +154,8 @@ pub enum AppAction {
     PrevMatch,
     CancelSearch,
     ToggleMatchesPicker,
+    JumpToBufferTop,
+    JumpToBufferBottom,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -287,6 +355,30 @@ impl Default for KeyBindings {
             AppAction::ScrollToBottom,
         );
 
+        // Map gb to JumpToBufferTop
+        map.insert(
+            (
+                n,
+                vec![
+                    (KeyCode::Char('g'), KeyModifiers::NONE),
+                    (KeyCode::Char('b'), KeyModifiers::NONE),
+                ],
+            ),
+            AppAction::JumpToBufferTop,
+        );
+
+        // Map gB to JumpToBufferBottom
+        map.insert(
+            (
+                n,
+                vec![
+                    (KeyCode::Char('g'), KeyModifiers::NONE),
+                    (KeyCode::Char('B'), KeyModifiers::SHIFT),
+                ],
+            ),
+            AppAction::JumpToBufferBottom,
+        );
+
         map.insert(
             (n, vec![(KeyCode::Char('q'), KeyModifiers::NONE)]),
             AppAction::Quit,
@@ -369,6 +461,24 @@ impl Default for KeyBindings {
 }
 
 impl KeyBindings {
+    /// Normalizes raw Crossterm key events into standardized Vim-style mappings.
+    /// Standardizes all shift-modifier combinations and removes lock flags from lookups.
+    pub fn normalize_key_event(code: KeyCode, mods: KeyModifiers) -> (KeyCode, KeyModifiers) {
+        match code {
+            KeyCode::Char(c) => {
+                if c.is_uppercase() {
+                    (KeyCode::Char(c), mods | KeyModifiers::SHIFT)
+                } else if mods.contains(KeyModifiers::SHIFT) {
+                    let upper = c.to_uppercase().next().unwrap_or(c);
+                    (KeyCode::Char(upper), mods | KeyModifiers::SHIFT)
+                } else {
+                    (KeyCode::Char(c), mods)
+                }
+            }
+            _ => (code, mods),
+        }
+    }
+
     pub fn from_file<P: AsRef<Path>>(path: P) -> io::Result<Self> {
         let file = File::open(path)?;
         let reader = BufReader::new(file);
@@ -457,7 +567,7 @@ impl KeyBindings {
                 chars.next(); // consume '<'
                 combo.push('<');
                 let mut closed = false;
-                while let Some(nc) = chars.next() {
+                for nc in chars.by_ref() {
                     combo.push(nc);
                     if nc == '>' {
                         closed = true;
@@ -557,6 +667,8 @@ impl KeyBindings {
             "PrevMatch" => Some(AppAction::PrevMatch),
             "CancelSearch" => Some(AppAction::CancelSearch),
             "ToggleMatchesPicker" => Some(AppAction::ToggleMatchesPicker),
+            "JumpToBufferTop" => Some(AppAction::JumpToBufferTop),
+            "JumpToBufferBottom" => Some(AppAction::JumpToBufferBottom),
             _ => None,
         }
     }
@@ -656,11 +768,13 @@ impl AppAction {
             AppAction::PrevMatch => "Jump to Previous Match",
             AppAction::CancelSearch => "Cancel Search or Clear Highlights",
             AppAction::ToggleMatchesPicker => "Toggle Matches Picker",
+            AppAction::JumpToBufferTop => "Jump to Top of Active Loaded Buffer",
+            AppAction::JumpToBufferBottom => "Jump to Bottom of Active Loaded Buffer",
         }
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct GrepSearchState {
     pub query: String,
     pub matches: Vec<crate::search::GrepMatch>,
@@ -672,24 +786,98 @@ pub struct GrepSearchState {
     pub cancel_token: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
-impl Default for GrepSearchState {
-    fn default() -> Self {
-        Self {
-            query: String::new(),
-            matches: Vec::new(),
-            active_match_index: None,
-            is_searching: false,
-            error: None,
-            has_more_forward: false,
-            has_more_backward: false,
-            cancel_token: None,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_wc(cols: usize) -> usize {
+        cols * 3
+    }
+
+    #[test]
+    fn test_pane_kind_variants_and_classification() {
+        assert!(PaneKind::Header.is_header());
+        assert!(!PaneKind::Header.is_content());
+        assert!(PaneKind::Content.is_content());
+        assert!(!PaneKind::Content.is_header());
+    }
+
+    #[test]
+    fn test_pane_kind_copy_eq_hash() {
+        let a = PaneKind::Header;
+        let b = a; // Copy: a is still usable below
+        assert_eq!(a, b);
+        assert_eq!(PaneKind::Header, PaneKind::Header);
+        assert_ne!(PaneKind::Header, PaneKind::Content);
+
+        let mut set = std::collections::HashSet::new();
+        set.insert(PaneKind::Header);
+        set.insert(PaneKind::Content);
+        assert_eq!(set.len(), 2);
+    }
+
+    #[test]
+    fn test_pane_width_variants_and_semantics() {
+        // (a) Construct Fixed from the symbolic layout constant (Zero Magic
+        // Numbers): a reserved character-column count sourced from
+        // crate::ui::layout_consts, not a hardcoded literal.
+        let expected = crate::ui::layout_consts::ADDRESS_WIDTH_CHAR as usize;
+        let fixed = PaneWidth::Fixed(expected);
+        match fixed {
+            PaneWidth::Fixed(w) => assert_eq!(w, expected),
+            _ => panic!("expected Fixed"),
+        }
+
+        // (b) Proportional equality / inequality via PartialEq.
+        let two = PaneWidth::Proportional(2);
+        let one = PaneWidth::Proportional(1);
+        assert_eq!(two, PaneWidth::Proportional(2));
+        assert_ne!(two, one);
+
+        // (c) Copy semantics: original still usable after copy.
+        let copy = two;
+        assert_eq!(two, copy);
+
+        // (d) Debug formatting is non-empty for both variants.
+        assert!(!format!("{fixed:?}").is_empty());
+        assert!(!format!("{two:?}").is_empty());
+    }
+
+    #[test]
+    fn test_pane_metadata_construction_and_access() {
+        let pm = PaneMetadata {
+            id: "hex",
+            header: "Hex Bytes",
+            suggested_width: PaneWidth::Proportional(2),
+            kind: PaneKind::Content,
+            worst_case_chars_per_row: sample_wc,
+        };
+        assert_eq!(pm.id, "hex");
+        assert_eq!(pm.header, "Hex Bytes");
+        assert_eq!(pm.suggested_width, PaneWidth::Proportional(2));
+        assert_eq!(pm.kind, PaneKind::Content);
+        assert_eq!((pm.worst_case_chars_per_row)(16), 48);
+    }
+
+    #[test]
+    fn test_pane_metadata_purity_and_copy() {
+        let pm = PaneMetadata {
+            id: "address",
+            header: "Address",
+            suggested_width: PaneWidth::Fixed(10),
+            kind: PaneKind::Header,
+            worst_case_chars_per_row: sample_wc,
+        };
+        // Determinism across identical inputs.
+        assert_eq!(
+            (pm.worst_case_chars_per_row)(16),
+            (pm.worst_case_chars_per_row)(16)
+        );
+        // Copy semantics: re-invoke the pointer on the copy.
+        let copy = pm;
+        assert_eq!((copy.worst_case_chars_per_row)(8), 24);
+        assert_eq!((pm.worst_case_chars_per_row)(8), 24);
+    }
 
     #[test]
     fn test_grep_search_state_default() {

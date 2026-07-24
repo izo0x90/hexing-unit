@@ -150,13 +150,11 @@ fn contains_backslash_hex_escape(s: &str) -> bool {
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'x' {
-            if i + 3 < bytes.len() {
-                let h1 = bytes[i + 2] as char;
-                let h2 = bytes[i + 3] as char;
-                if h1.is_ascii_hexdigit() && h2.is_ascii_hexdigit() {
-                    return true;
-                }
+        if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'x' && i + 3 < bytes.len() {
+            let h1 = bytes[i + 2] as char;
+            let h2 = bytes[i + 3] as char;
+            if h1.is_ascii_hexdigit() && h2.is_ascii_hexdigit() {
+                return true;
             }
         }
         i += 1;
@@ -169,17 +167,15 @@ fn decode_backslash_hex_escapes(s: &str) -> Vec<u8> {
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'x' {
-            if i + 3 < bytes.len() {
-                let h1 = bytes[i + 2] as char;
-                let h2 = bytes[i + 3] as char;
-                if h1.is_ascii_hexdigit() && h2.is_ascii_hexdigit() {
-                    let hex_str = format!("{}{}", h1, h2);
-                    if let Ok(b) = u8::from_str_radix(&hex_str, crate::config::HEX_RADIX) {
-                        decoded.push(b);
-                        i += 4;
-                        continue;
-                    }
+        if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'x' && i + 3 < bytes.len() {
+            let h1 = bytes[i + 2] as char;
+            let h2 = bytes[i + 3] as char;
+            if h1.is_ascii_hexdigit() && h2.is_ascii_hexdigit() {
+                let hex_str = format!("{}{}", h1, h2);
+                if let Ok(b) = u8::from_str_radix(&hex_str, crate::config::HEX_RADIX) {
+                    decoded.push(b);
+                    i += 4;
+                    continue;
                 }
             }
         }
@@ -246,7 +242,7 @@ impl fff_grep::Sink for GrepSink {
 
         let linebuf = mat.bytes();
         let line_offset_in_haystack = mat.absolute_byte_offset();
-        let line_start_file_offset = self.chunk_start_file_offset + line_offset_in_haystack as u64;
+        let line_start_file_offset = self.chunk_start_file_offset + line_offset_in_haystack;
 
         for m in self.re.find_iter(linebuf) {
             let start_abs = line_start_file_offset + m.start() as u64;

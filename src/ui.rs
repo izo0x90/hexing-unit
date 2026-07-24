@@ -8,7 +8,7 @@ use ratatui::{
     style::Stylize,
     symbols::border,
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Widget},
+    widgets::{Block, Widget},
 };
 
 use crate::buffered_file::BufferedFileView;
@@ -55,7 +55,7 @@ pub mod layout_consts {
     pub const BLOCK_HORIZONTAL_OVERHEAD: u16 = 2; // Border left + right columns
 
     // Hex view formatting
-    pub const HEX_SECTION_SEPARATOR: &'static str = "-";
+    pub const HEX_SECTION_SEPARATOR: &str = "-";
 
     pub const GRID_DIVISION_FACTOR: u16 = 3;
     pub const HEX_COL_WIDTH_FACTOR: u16 = 2;
@@ -67,6 +67,10 @@ pub mod layout_consts {
     pub const HEX_BYTE_STR_STRIDE: usize = 2;
     pub const LARGE_LAYOUT_BREAKPOINT: u16 = 95;
     pub const MEDIUM_LAYOUT_BREAKPOINT: u16 = 65;
+
+    /// The absolute minimum number of file bytes displayed per line.
+    /// Prevents layout collapse and division-by-zero on ultra-narrow terminal screens.
+    pub const MIN_BYTES_PER_LINE: usize = 8;
 
     pub const ADDRESS_PREFIX_PADDING: u16 = 13;
     pub const FINDER_PREVIEW_COLUMN_DIVISOR: usize = 4;
@@ -81,6 +85,28 @@ pub mod layout_consts {
 use crate::buffered_file::{classify_byte, special_chars};
 
 use crate::config::{AppAction, InputMode, KeyBindings, PickerConfig, SequenceResult, Theme};
+// Pluggable viewer layout schema types consumed by the render loop to drive
+// dynamic, transformer-supplied column (pane) layouts. Imported (not re-exported)
+// from the config module to avoid namespace shadowing in the ui controller layer.
+use crate::config::PaneWidth;
+
+/// Maps a declarative [`PaneWidth`] sizing hint into a concrete ratatui
+/// [`Constraint`] used when building one horizontal column block per pane.
+///
+/// * [`PaneWidth::Fixed`] reserves an exact character-column count via
+///   [`Constraint::Length`] (saturating into ratatui's `u16` width domain).
+/// * [`PaneWidth::Proportional`] distributes residual horizontal space by
+///   relative weight via [`Constraint::Ratio`]-style proportional sizing,
+///   expressed with [`Constraint::Fill`].
+pub fn pane_width_to_constraint(width: PaneWidth) -> Constraint {
+    match width {
+        PaneWidth::Fixed(chars) => {
+            let clamped = chars.min(u16::MAX as usize) as u16;
+            Constraint::Length(clamped)
+        }
+        PaneWidth::Proportional(weight) => Constraint::Fill(weight),
+    }
+}
 
 pub enum AppLayer {
     Welcome(WelcomeComponent),
@@ -88,13 +114,15 @@ pub enum AppLayer {
         component: HexViewComponent,
         file_view: BufferedFileView,
         file_path: std::path::PathBuf,
+        transformer: Box<dyn crate::buffered_file::ViewTransformer>,
     },
     PlainText {
         component: PlainTextViewComponent,
         file_view: BufferedFileView,
         file_path: std::path::PathBuf,
+        transformer: Box<dyn crate::buffered_file::ViewTransformer>,
     },
-    FuzzyFinder(crate::picker::PickerComponent),
+    FuzzyFinder(Box<crate::picker::PickerComponent>),
 }
 
 impl AppLayer {
@@ -125,6 +153,8 @@ pub enum AppSignal {
     RequestSlide(i64, i64),
     RequestJumpToTop,
     RequestJumpToBottom,
+    JumpToBufferTop,
+    JumpToBufferBottom,
 }
 
 impl std::fmt::Debug for AppSignal {
@@ -152,6 +182,8 @@ impl std::fmt::Debug for AppSignal {
             }
             AppSignal::RequestJumpToTop => write!(f, "RequestJumpToTop"),
             AppSignal::RequestJumpToBottom => write!(f, "RequestJumpToBottom"),
+            AppSignal::JumpToBufferTop => write!(f, "JumpToBufferTop"),
+            AppSignal::JumpToBufferBottom => write!(f, "JumpToBufferBottom"),
         }
     }
 }
@@ -176,19 +208,10 @@ pub trait Component {
     fn handle_action(&mut self, action: &AppAction, ctx: &mut AppContext) -> crate::Result<bool>;
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct HexViewComponent {
     pub local_row: usize,
     pub local_col: usize,
-}
-
-impl Default for HexViewComponent {
-    fn default() -> Self {
-        Self {
-            local_row: 0,
-            local_col: 0,
-        }
-    }
 }
 
 impl HexViewComponent {
@@ -289,6 +312,14 @@ impl Component for HexViewComponent {
                 ctx.emit(AppSignal::RequestJumpToBottom);
                 Ok(true)
             }
+            AppAction::JumpToBufferTop => {
+                ctx.emit(AppSignal::JumpToBufferTop);
+                Ok(true)
+            }
+            AppAction::JumpToBufferBottom => {
+                ctx.emit(AppSignal::JumpToBufferBottom);
+                Ok(true)
+            }
             AppAction::ToggleViewMode => {
                 ctx.emit(AppSignal::ToggleViewMode);
                 Ok(true)
@@ -340,6 +371,14 @@ impl Component for PlainTextViewComponent {
                 ctx.emit(AppSignal::RequestJumpToBottom);
                 Ok(true)
             }
+            AppAction::JumpToBufferTop => {
+                ctx.emit(AppSignal::JumpToBufferTop);
+                Ok(true)
+            }
+            AppAction::JumpToBufferBottom => {
+                ctx.emit(AppSignal::JumpToBufferBottom);
+                Ok(true)
+            }
             _ => Ok(false),
         }
     }
@@ -375,17 +414,11 @@ pub struct UIApp {
     is_dirty: bool,                        // True if scroll or resize occurred
     last_area: Option<Rect>,               // Tracks screen area changes
     cached_layout: Option<LayoutSections>, // Remembers previous layout
-    cached_hex_lines: Vec<String>,         // Retained formatted hex lines
-    cached_str_lines: Vec<String>,         // Retained formatted ASCII lines
-    cached_address_rows: Vec<String>,      // Retained formatted address rows
 }
 
 pub struct MainView<'a> {
     theme: &'a Theme,
     bindings: &'a KeyBindings,
-    cached_address_rows: &'a [String],
-    cached_hex_lines: &'a [String],
-    cached_str_lines: &'a [String],
     layout: &'a LayoutSections,
     file_view: &'a BufferedFileView,
     file_path: &'a std::path::Path,
@@ -393,9 +426,11 @@ pub struct MainView<'a> {
     grep_state: &'a crate::search::GrepSearchState,
     footer_state: FooterState,
     search_input: &'a str,
+    transformer: &'a dyn crate::buffered_file::ViewTransformer,
 }
 
 #[derive(Debug)]
+#[allow(dead_code)]
 struct LayoutSections {
     header: Rect,
     address: Rect,
@@ -420,6 +455,7 @@ impl UIApp {
                 component: HexViewComponent::default(),
                 file_view: fv,
                 file_path: fp,
+                transformer: Box::new(crate::buffered_file::HexSymbolTransformer::new()),
             });
         } else {
             layers.push(AppLayer::Welcome(WelcomeComponent::new()));
@@ -466,9 +502,6 @@ impl UIApp {
             is_dirty: true,
             last_area,
             cached_layout,
-            cached_hex_lines: Vec::new(),
-            cached_str_lines: Vec::new(),
-            cached_address_rows: Vec::new(),
         }
     }
 
@@ -479,6 +512,22 @@ impl UIApp {
 
     pub fn get_cursor_offset(&self) -> u64 {
         self.cursor_offset
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.is_dirty
+    }
+
+    pub fn set_dirty(&mut self, dirty: bool) {
+        self.is_dirty = dirty;
+    }
+
+    pub fn bytes_per_line(&self) -> Option<usize> {
+        self.cached_layout.as_ref().map(|l| l.bytes_per_line)
+    }
+
+    pub fn visible_rows(&self) -> Option<usize> {
+        self.cached_layout.as_ref().map(|l| l.visible_rows)
     }
 
     fn bottom_view_start(&self, file_size: u64, cols: usize, rows: usize) -> u64 {
@@ -512,13 +561,11 @@ impl UIApp {
             component: HexViewComponent::default(),
             file_view: buff_view,
             file_path: path,
+            transformer: Box::new(crate::buffered_file::HexSymbolTransformer::new()),
         };
 
         self.replace_base_layer(hex_layer);
 
-        self.cached_hex_lines.clear();
-        self.cached_str_lines.clear();
-        self.cached_address_rows.clear();
         self.is_dirty = true;
         Ok(())
     }
@@ -577,6 +624,7 @@ impl UIApp {
                             component: PlainTextViewComponent,
                             file_view,
                             file_path,
+                            transformer: Box::new(crate::buffered_file::PlainTextTransformer::new()),
                         },
                         AppLayer::PlainText {
                             file_view,
@@ -586,6 +634,7 @@ impl UIApp {
                             component: HexViewComponent::default(),
                             file_view,
                             file_path,
+                            transformer: Box::new(crate::buffered_file::HexSymbolTransformer::new()),
                         },
                         other => other,
                     };
@@ -678,6 +727,43 @@ impl UIApp {
                 }
                 if slid {
                     self.is_dirty = true;
+                }
+            }
+            AppSignal::JumpToBufferTop => {
+                match self.layers.first_mut() {
+                    Some(AppLayer::Hex { file_view, .. }) => {
+                        let target_offset = file_view.buffer_offset();
+                        self.cursor_offset = target_offset;
+                        self.ensure_cursor_visible(target_offset)?;
+                        self.is_dirty = true;
+                    }
+                    Some(AppLayer::PlainText { file_view, .. }) => {
+                        let current_offset = file_view.buffer_offset() + file_view.start as u64;
+                        let diff = file_view.buffer_offset() as i64 - current_offset as i64;
+                        file_view.slide_view_by_rows(diff / cols as i64, cols, true)?;
+                        self.is_dirty = true;
+                    }
+                    _ => {}
+                }
+            }
+            AppSignal::JumpToBufferBottom => {
+                match self.layers.first_mut() {
+                    Some(AppLayer::Hex { file_view, .. }) => {
+                        let target_offset = file_view.buffer_offset() + file_view.buffer_loaded_size() as u64;
+                        let target_offset = target_offset.saturating_sub(1);
+                        self.cursor_offset = target_offset;
+                        self.ensure_cursor_visible(target_offset)?;
+                        self.is_dirty = true;
+                    }
+                    Some(AppLayer::PlainText { file_view, .. }) => {
+                        let current_offset = file_view.buffer_offset() + file_view.start as u64;
+                        let target_offset = file_view.buffer_offset() + file_view.buffer_loaded_size() as u64;
+                        let target_offset = target_offset.saturating_sub(1);
+                        let diff = target_offset as i64 - current_offset as i64;
+                        file_view.slide_view_by_rows(diff / cols as i64, cols, true)?;
+                        self.is_dirty = true;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -891,11 +977,11 @@ impl UIApp {
 
             if global_cursor_offset < view_start {
                 let diff = view_start - global_cursor_offset;
-                let lines = (diff + cols as u64 - 1) / cols as u64;
+                let lines = diff.div_ceil(cols as u64);
                 file_view.slide_view_by_rows(-(lines as i64), cols, true)?;
             } else if global_cursor_offset >= view_end {
                 let diff = global_cursor_offset - view_end + 1;
-                let lines = (diff + cols as u64 - 1) / cols as u64;
+                let lines = diff.div_ceil(cols as u64);
                 file_view.slide_view_by_rows(lines as i64, cols, true)?;
             }
             component.sync_local_cursor(global_cursor_offset, file_view, cols);
@@ -1027,36 +1113,26 @@ impl UIApp {
             self.cached_layout = Some(MainView::calculate_layouts(current_area));
         }
 
-        // 2. Refresh viewport size inside the active Hex/PlainText layers only if dirty
-        if self.is_dirty {
-            if let Some(ref layout) = self.cached_layout {
-                let cols = layout.bytes_per_line;
-                let rows = layout.visible_rows;
+        let is_dirty = self.is_dirty;
+        self.is_dirty = false;
 
-                for layer in &mut self.layers {
-                    match layer {
-                        AppLayer::Hex { file_view, .. } | AppLayer::PlainText { file_view, .. } => {
-                            file_view.resize(cols, rows);
+        if let Some(ref layout) = self.cached_layout {
+            let cols = layout.bytes_per_line;
+            let rows = layout.visible_rows;
 
-                            let (str_slices, hex_slices) = file_view.split_to_lines(cols);
-                            self.cached_hex_lines =
-                                hex_slices.iter().map(|s| s.to_string()).collect();
-                            self.cached_str_lines =
-                                str_slices.iter().map(|s| s.to_string()).collect();
-
-                            self.cached_address_rows = (0..rows)
-                                .map(|r| {
-                                    let start = file_view.row_start_offset(r, cols);
-                                    let end = start + (cols as u64).saturating_sub(1);
-                                    format!("{:016x}-{:016x}", start, end)
-                                })
-                                .collect();
+            for layer in &mut self.layers {
+                match layer {
+                    AppLayer::Hex { file_view, transformer, .. } | AppLayer::PlainText { file_view, transformer, .. } => {
+                        file_view.resize(cols, rows);
+                        if is_dirty {
+                            let bytes = file_view.active_bytes();
+                            let start_offset = (file_view.buffer_offset() + file_view.start as u64) as usize;
+                            transformer.transform(bytes, cols, start_offset);
                         }
-                        _ => {}
                     }
+                    _ => {}
                 }
             }
-            self.is_dirty = false;
         }
 
         // 3. Painter's Algorithm: Draw from bottom to top layer
@@ -1068,15 +1144,13 @@ impl UIApp {
                 AppLayer::Hex {
                     file_view,
                     file_path,
+                    transformer,
                     component: _,
                 } => {
                     if let Some(ref layout) = self.cached_layout {
                         let view_widget = MainView {
                             theme: &self.theme,
                             bindings: &self.bindings,
-                            cached_address_rows: &self.cached_address_rows,
-                            cached_hex_lines: &self.cached_hex_lines,
-                            cached_str_lines: &self.cached_str_lines,
                             layout,
                             file_view,
                             file_path,
@@ -1084,6 +1158,7 @@ impl UIApp {
                             grep_state: &self.grep_state,
                             footer_state: self.footer_state,
                             search_input: &self.search_input,
+                            transformer: transformer.as_ref(),
                         };
                         frame.render_widget(&view_widget, current_area);
                     }
@@ -1091,15 +1166,13 @@ impl UIApp {
                 AppLayer::PlainText {
                     file_view,
                     file_path,
+                    transformer,
                     ..
                 } => {
                     if let Some(ref layout) = self.cached_layout {
                         let view_widget = MainView {
                             theme: &self.theme,
                             bindings: &self.bindings,
-                            cached_address_rows: &self.cached_address_rows,
-                            cached_hex_lines: &self.cached_hex_lines,
-                            cached_str_lines: &self.cached_str_lines,
                             layout,
                             file_view,
                             file_path,
@@ -1107,6 +1180,7 @@ impl UIApp {
                             grep_state: &self.grep_state,
                             footer_state: self.footer_state,
                             search_input: &self.search_input,
+                            transformer: transformer.as_ref(),
                         };
                         frame.render_widget(&view_widget, current_area);
                     }
@@ -1293,7 +1367,7 @@ impl UIApp {
                                 .trigger_full_rescan_async(&self.shared_frecency);
                             finder.update_search();
                             finder.update_preview(cols);
-                            signals.push(AppSignal::PushLayer(AppLayer::FuzzyFinder(finder)));
+                            signals.push(AppSignal::PushLayer(AppLayer::FuzzyFinder(Box::new(finder))));
                         }
                     }
                     AppAction::ToggleMatchesPicker => {
@@ -1311,7 +1385,7 @@ impl UIApp {
                                 self.grep_state.has_more_forward,
                                 &self.picker_config,
                             );
-                            signals.push(AppSignal::PushLayer(AppLayer::FuzzyFinder(picker)));
+                            signals.push(AppSignal::PushLayer(AppLayer::FuzzyFinder(Box::new(picker))));
                         }
                     }
                     AppAction::Search => {
@@ -1423,16 +1497,15 @@ impl UIApp {
     }
 
     pub fn check_key_timeout(&mut self) -> crate::Result<()> {
-        if let Some(last_time) = self.last_key_time {
-            if last_time.elapsed()
+        if let Some(last_time) = self.last_key_time
+            && last_time.elapsed()
                 >= std::time::Duration::from_millis(layout_consts::MULTI_KEY_TIMEOUT_MS)
-            {
-                if let Some(action) = self.ambiguous_fallback.take() {
-                    self.dispatch_action(action)?;
-                }
-                self.sequence_accumulator.clear();
-                self.last_key_time = None;
+        {
+            if let Some(action) = self.ambiguous_fallback.take() {
+                self.dispatch_action(action)?;
             }
+            self.sequence_accumulator.clear();
+            self.last_key_time = None;
         }
         Ok(())
     }
@@ -1446,8 +1519,7 @@ impl UIApp {
         let event = event::read()?;
         match event {
             Event::Key(key_event) if key_event.kind == KeyEventKind::Press => {
-                let code = key_event.code;
-                let mods = key_event.modifiers;
+                let (code, mods) = KeyBindings::normalize_key_event(key_event.code, key_event.modifiers);
 
                 let input_mode = if self.footer_state == FooterState::SearchPrompt {
                     InputMode::Insert
@@ -1634,13 +1706,6 @@ impl<'a> MainView<'a> {
             + (hex_separator_count * HEX_VIEW_SEPARATOR_WIDTH_CHAR)
             + BORDER_CHARS_COUNT;
 
-        println!(
-            "Total W: {total_width}, Addr W: {ADDRESS_WIDTH_CHAR}, Initial Data W: {all_data_size}, Hex W: {}, Str W: {}, Leftover W: {}",
-            hex_data_col_size,
-            str_data_col_size,
-            all_data_size - (hex_data_and_decoration_col_size + str_data_col_size)
-        );
-
         let root_layout = Layout::default()
             .direction(ratatui::layout::Direction::Vertical)
             .constraints(vec![
@@ -1665,7 +1730,8 @@ impl<'a> MainView<'a> {
             hex_view: data_layout[1],
             str_view: data_layout[2],
             footer: root_layout[2],
-            bytes_per_line: hex_data_col_size.saturating_div(CHARS_PER_HEX_BYTE) as usize,
+            bytes_per_line: (hex_data_col_size.saturating_div(CHARS_PER_HEX_BYTE) as usize)
+                .max(layout_consts::MIN_BYTES_PER_LINE),
             visible_rows: (data_layout[1].height)
                 .saturating_sub(layout_consts::BLOCK_VERTICAL_OVERHEAD)
                 as usize,
@@ -1762,171 +1828,156 @@ impl<'a> Widget for &MainView<'a> {
         let status_line = self.render_status_line(&left_block, &left_sub, &right_str, footer_width);
         status_line.render(self.layout.footer, buf);
 
-        // Core Block Structs
-        let address_block = Block::default()
-            .title("Address")
-            .borders(Borders::TOP | Borders::BOTTOM)
-            .border_type(BorderType::Thick);
+        // Core Block Structs (Dynamic layout derived from transformer panes!)
+        let data_area = Rect {
+            x: self.layout.header.x,
+            y: self.layout.header.y + self.layout.header.height,
+            width: self.layout.header.width,
+            height: self.layout.footer.y - (self.layout.header.y + self.layout.header.height),
+        };
 
-        let hex_block = Block::bordered()
-            .title("Hex view")
-            .border_set(border::THICK);
+        let constraints: Vec<Constraint> = self.transformer.panes().iter()
+            .map(|pane| pane_width_to_constraint(pane.suggested_width))
+            .collect();
 
-        let str_block = Block::default()
-            .title("String view")
-            .borders(Borders::TOP | Borders::BOTTOM)
-            .border_type(BorderType::Thick);
+        let column_rects = Layout::default()
+            .direction(ratatui::layout::Direction::Horizontal)
+            .constraints(constraints)
+            .split(data_area);
 
-        // Extract Safe Inner Viewports (Decoupled coordinates!)
-        let addr_inner = address_block.inner(self.layout.address);
-        let hex_inner = hex_block.inner(self.layout.hex_view);
-        let str_inner = str_block.inner(self.layout.str_view);
+        let max_draw_rows = self.layout.visible_rows.min(
+            column_rects.iter()
+                .map(|r| r.height.saturating_sub(2) as usize)
+                .min()
+                .unwrap_or(0)
+        );
 
-        // Render Panel Boundaries (Borders & Titles)
-        address_block.render(self.layout.address, buf);
-        hex_block.render(self.layout.hex_view, buf);
-        str_block.render(self.layout.str_view, buf);
+        for pane_idx in 0..self.transformer.panes().len() {
+            let pane = &self.transformer.panes()[pane_idx];
+            let col_rect = column_rects[pane_idx];
 
-        let rows_count = self.layout.visible_rows;
+            let block = Block::bordered()
+                .title(pane.header)
+                .border_set(border::THICK)
+                .border_style(self.theme.title);
 
-        let max_draw_rows = rows_count
-            .min(addr_inner.height as usize)
-            .min(hex_inner.height as usize)
-            .min(str_inner.height as usize);
+            let inner_rect = block.inner(col_rect);
+            block.render(col_rect, buf);
 
-        let separator_str = layout_consts::HEX_SECTION_SEPARATOR;
-        let separator_width = separator_str.chars().count();
-        let bytes_per_section = layout_consts::HEX_VIEW_SECTION_WIDTH_BYTES as usize;
+            for line_idx in 0..max_draw_rows {
+                if let Some(line_str) = self.transformer.get_pane_line(pane_idx, line_idx) {
+                    let y = inner_rect.y + line_idx as u16;
+                    let line_cols = self.layout.bytes_per_line;
+                    let row_start_offset = self.file_view.row_start_offset(line_idx, line_cols);
 
-        for r in 0..max_draw_rows {
-            if r >= self.cached_address_rows.len()
-                || r >= self.cached_hex_lines.len()
-                || r >= self.cached_str_lines.len()
-            {
-                break;
-            }
-            let y = addr_inner.y + r as u16;
-            let cols = self.layout.bytes_per_line;
-            let row_start_offset = self.file_view.row_start_offset(r, cols);
-
-            // 1. Draw Address (Dynamic, no magic offsets!)
-            let addr_str = &self.cached_address_rows[r];
-            let text = &addr_str[..addr_str.len().min(addr_inner.width as usize)];
-            buf.set_string(addr_inner.x, y, text, self.theme.address);
-
-            // 2. Draw Hex view line (Paints section-by-section and styles byte-by-byte!)
-            let hex_line = &self.cached_hex_lines[r];
-            let section_len_chars = bytes_per_section * layout_consts::HEX_BYTE_STR_STRIDE;
-            let mut hex_x = hex_inner.x;
-            let mut char_count = 0;
-            let mut char_idx_start = 0;
-            let mut byte_col_idx = 0;
-
-            for (byte_index, _) in hex_line.char_indices() {
-                if char_count > 0 && char_count % section_len_chars == 0 {
-                    let section_str = &hex_line[char_idx_start..byte_index];
-
-                    // Style the hex section's bytes individually!
-                    let mut local_x = hex_x;
-                    for byte_col in
-                        (0..section_str.len()).step_by(layout_consts::HEX_BYTE_STR_STRIDE)
-                    {
-                        if byte_col + layout_consts::HEX_BYTE_STR_STRIDE <= section_str.len() {
-                            let byte_digits = &section_str
-                                [byte_col..byte_col + layout_consts::HEX_BYTE_STR_STRIDE];
-                            if let Ok(byte_val) =
-                                u8::from_str_radix(byte_digits, crate::config::HEX_RADIX)
-                            {
-                                let category = classify_byte(byte_val);
-                                let mut style = self.theme.get_style(category);
-
-                                let byte_file_offset = row_start_offset + byte_col_idx as u64;
-                                let mut in_match = false;
-                                let mut is_active_match = false;
-
-                                if let Some(active_idx) = self.grep_state.active_match_index {
-                                    if let Some(active_match) =
-                                        self.grep_state.matches.get(active_idx)
-                                    {
-                                        if byte_file_offset >= active_match.start
-                                            && byte_file_offset < active_match.end
-                                        {
-                                            is_active_match = true;
-                                        }
-                                    }
+                    if pane.id == "address" || pane.id == "line_num" {
+                        let truncated = &line_str[..line_str.len().min(inner_rect.width as usize)];
+                        buf.set_string(inner_rect.x, y, truncated, self.theme.address);
+                    } else if pane.id == "hex" {
+                        let mut local_x = inner_rect.x;
+                        for byte_idx in 0..line_cols {
+                            // Section separator logic
+                            if byte_idx > 0 && byte_idx % layout_consts::HEX_VIEW_SECTION_WIDTH_BYTES as usize == 0 {
+                                let sep_str = layout_consts::HEX_SECTION_SEPARATOR;
+                                let sep_w = sep_str.chars().count() as u16;
+                                if (local_x - inner_rect.x + sep_w) <= inner_rect.width {
+                                    buf.set_string(local_x, y, sep_str, self.theme.separator);
+                                    local_x += sep_w;
                                 }
-
-                                if !is_active_match {
-                                    in_match = self.grep_state.matches.iter().any(|m| {
-                                        byte_file_offset >= m.start && byte_file_offset < m.end
-                                    });
-                                }
-
-                                if is_active_match {
-                                    style = self.theme.inc_search;
-                                } else if in_match {
-                                    style = self.theme.search;
-                                }
-
-                                if byte_file_offset == cursor_offset {
-                                    style = style.reversed().bold();
-                                }
-
-                                if (local_x - hex_inner.x
-                                    + layout_consts::HEX_BYTE_STR_STRIDE as u16)
-                                    <= hex_inner.width
-                                {
-                                    buf.set_string(local_x, y, byte_digits, style);
-                                    local_x += layout_consts::HEX_BYTE_STR_STRIDE as u16;
-                                }
-                                byte_col_idx += 1;
                             }
-                        }
-                    }
-                    hex_x += section_str.len() as u16;
 
-                    // Render Section Separator if space permits
-                    if (hex_x - hex_inner.x + separator_width as u16) <= hex_inner.width {
-                        buf.set_string(hex_x, y, separator_str, self.theme.separator);
-                        hex_x += separator_width as u16;
-                    }
-                    char_idx_start = byte_index;
-                }
-                char_count += 1;
-            }
-            // Paint trailing section bytes
-            if char_idx_start < hex_line.len() {
-                let section_str = &hex_line[char_idx_start..];
-                let mut local_x = hex_x;
-                for byte_col in (0..section_str.len()).step_by(layout_consts::HEX_BYTE_STR_STRIDE) {
-                    if byte_col + layout_consts::HEX_BYTE_STR_STRIDE <= section_str.len() {
-                        let byte_digits =
-                            &section_str[byte_col..byte_col + layout_consts::HEX_BYTE_STR_STRIDE];
-                        if let Ok(byte_val) =
-                            u8::from_str_radix(byte_digits, crate::config::HEX_RADIX)
-                        {
-                            let category = classify_byte(byte_val);
-                            let mut style = self.theme.get_style(category);
+                            if byte_idx * 2 + 2 <= line_str.len() {
+                                let byte_digits = &line_str[byte_idx * 2..byte_idx * 2 + 2];
+                                if let Ok(byte_val) = u8::from_str_radix(byte_digits, crate::config::HEX_RADIX) {
+                                    let category = classify_byte(byte_val);
+                                    let mut style = self.theme.get_style(category);
 
-                            let byte_file_offset = row_start_offset + byte_col_idx as u64;
-                            let mut in_match = false;
-                            let mut is_active_match = false;
+                                    let byte_file_offset = row_start_offset + byte_idx as u64;
+                                    let mut in_match = false;
+                                    let mut is_active_match = false;
 
-                            if let Some(active_idx) = self.grep_state.active_match_index {
-                                if let Some(active_match) = self.grep_state.matches.get(active_idx)
-                                {
-                                    if byte_file_offset >= active_match.start
+                                    if let Some(active_idx) = self.grep_state.active_match_index
+                                        && let Some(active_match) = self.grep_state.matches.get(active_idx)
+                                        && byte_file_offset >= active_match.start
                                         && byte_file_offset < active_match.end
                                     {
                                         is_active_match = true;
                                     }
+
+                                    if !is_active_match {
+                                        in_match = self.grep_state.matches.iter().any(|m| {
+                                            byte_file_offset >= m.start && byte_file_offset < m.end
+                                        });
+                                    }
+
+                                    if is_active_match {
+                                        style = self.theme.inc_search;
+                                    } else if in_match {
+                                        style = self.theme.search;
+                                    }
+
+                                    if byte_file_offset == cursor_offset {
+                                        style = style.reversed().bold();
+                                    }
+
+                                    if (local_x - inner_rect.x + 2) <= inner_rect.width {
+                                        buf.set_string(local_x, y, byte_digits, style);
+                                        local_x += 2;
+                                    }
                                 }
+                            }
+                        }
+                    } else if pane.id == "symbol" || pane.id == "content" {
+                        let mut local_x = inner_rect.x;
+                        let mut char_idx_in_line = 0;
+                        for ch in line_str.chars() {
+                            if (local_x - inner_rect.x) >= inner_rect.width {
+                                break;
+                            }
+
+                            let mut b = [0; 4];
+                            let ch_str: &str = ch.encode_utf8(&mut b);
+
+                            let mut style = if ch_str == special_chars::CONTINUATION {
+                                self.theme.style_continuation
+                            } else if ch_str == special_chars::NULL {
+                                self.theme.style_null
+                            } else if ch_str == special_chars::OTHER {
+                                self.theme.style_other
+                            } else if ch_str == special_chars::NEWLINE
+                                || ch_str == special_chars::CR
+                                || ch_str == special_chars::TAB
+                                || ch_str == special_chars::SPACE
+                                || ch_str == special_chars::DEL
+                                || special_chars::CONTROL_PICTURES.contains(&ch_str)
+                            {
+                                self.theme.style_control
+                            } else if ch.is_ascii_digit() {
+                                self.theme.style_digit
+                            } else if ch.is_ascii_graphic() {
+                                self.theme.style_printable
+                            } else {
+                                self.theme.style_printable
+                            };
+
+                            let char_file_offset = row_start_offset + char_idx_in_line as u64;
+                            let mut in_match = false;
+                            let mut is_active_match = false;
+
+                            if let Some(active_idx) = self.grep_state.active_match_index
+                                && let Some(active_match) = self.grep_state.matches.get(active_idx)
+                                && char_file_offset >= active_match.start
+                                && char_file_offset < active_match.end
+                            {
+                                is_active_match = true;
                             }
 
                             if !is_active_match {
-                                in_match = self.grep_state.matches.iter().any(|m| {
-                                    byte_file_offset >= m.start && byte_file_offset < m.end
-                                });
+                                in_match = self
+                                    .grep_state
+                                    .matches
+                                    .iter()
+                                    .any(|m| char_file_offset >= m.start && char_file_offset < m.end);
                             }
 
                             if is_active_match {
@@ -1935,110 +1986,16 @@ impl<'a> Widget for &MainView<'a> {
                                 style = self.theme.search;
                             }
 
-                            if byte_file_offset == cursor_offset {
+                            if pane.id == "symbol" && char_file_offset == cursor_offset {
                                 style = style.reversed().bold();
                             }
 
-                            if (local_x - hex_inner.x + layout_consts::HEX_BYTE_STR_STRIDE as u16)
-                                <= hex_inner.width
-                            {
-                                buf.set_string(local_x, y, byte_digits, style);
-                                local_x += layout_consts::HEX_BYTE_STR_STRIDE as u16;
-                            }
-                            byte_col_idx += 1;
+                            buf.set_string(local_x, y, ch_str, style);
+                            local_x += 1;
+                            char_idx_in_line += 1;
                         }
                     }
                 }
-            }
-
-            // 3. Draw String view line (Styled character-by-character for perfect emoji/whitespace styling!)
-            let str_line = &self.cached_str_lines[r];
-            let mut str_x = str_inner.x;
-            let mut char_idx_in_line = 0;
-
-            for ch in str_line.chars() {
-                if (str_x - str_inner.x) >= str_inner.width {
-                    break;
-                }
-
-                let global_char_idx = (r * cols) + char_idx_in_line;
-
-                let is_continuation = self
-                    .file_view
-                    .str_continuation_mask
-                    .get(global_char_idx)
-                    .copied()
-                    .unwrap_or(false);
-
-                let is_parent_of_multi_byte = !is_continuation && ch.len_utf8() > 1;
-
-                // Encode UTF-8 character safely to buffer (zero heap allocation)
-                let mut b = [0; 4];
-                let ch_str: &str = ch.encode_utf8(&mut b);
-
-                // Classify character to apply matching style using central special_chars
-                let mut style = if ch_str == special_chars::CONTINUATION {
-                    self.theme.style_continuation
-                } else if ch_str == special_chars::NULL {
-                    self.theme.style_null
-                } else if ch_str == special_chars::OTHER {
-                    self.theme.style_other
-                } else if ch_str == special_chars::NEWLINE
-                    || ch_str == special_chars::CR
-                    || ch_str == special_chars::TAB
-                    || ch_str == special_chars::SPACE
-                    || ch_str == special_chars::DEL
-                    || special_chars::CONTROL_PICTURES.contains(&ch_str)
-                {
-                    self.theme.style_control
-                } else if ch.is_ascii_digit() {
-                    self.theme.style_digit
-                } else if ch.is_ascii_graphic() {
-                    self.theme.style_printable
-                } else {
-                    // Multi-byte character like an emoji
-                    self.theme.style_printable
-                };
-
-                if is_continuation || is_parent_of_multi_byte {
-                    style = style.underlined();
-                }
-
-                let char_file_offset = row_start_offset + char_idx_in_line as u64;
-                let mut in_match = false;
-                let mut is_active_match = false;
-
-                if let Some(active_idx) = self.grep_state.active_match_index {
-                    if let Some(active_match) = self.grep_state.matches.get(active_idx) {
-                        if char_file_offset >= active_match.start
-                            && char_file_offset < active_match.end
-                        {
-                            is_active_match = true;
-                        }
-                    }
-                }
-
-                if !is_active_match {
-                    in_match = self
-                        .grep_state
-                        .matches
-                        .iter()
-                        .any(|m| char_file_offset >= m.start && char_file_offset < m.end);
-                }
-
-                if is_active_match {
-                    style = self.theme.inc_search;
-                } else if in_match {
-                    style = self.theme.search;
-                }
-
-                if char_file_offset == cursor_offset {
-                    style = style.reversed().bold();
-                }
-
-                buf.set_string(str_x, y, ch_str, style);
-                str_x += 1;
-                char_idx_in_line += 1;
             }
         }
     }
@@ -2053,6 +2010,49 @@ mod tests {
     use super::*;
     use crate::config::PickerConfig;
     use std::io::Write;
+
+    #[test]
+    fn test_pane_width_to_constraint_fixed_maps_to_length() {
+        let c =
+            pane_width_to_constraint(PaneWidth::Fixed(layout_consts::ADDRESS_WIDTH_CHAR as usize));
+        assert_eq!(c, Constraint::Length(layout_consts::ADDRESS_WIDTH_CHAR));
+    }
+
+    #[test]
+    fn test_pane_width_to_constraint_fixed_saturates_u16() {
+        // A Fixed width exceeding u16 must saturate rather than overflow-panic.
+        let c = pane_width_to_constraint(PaneWidth::Fixed(usize::MAX));
+        assert_eq!(c, Constraint::Length(u16::MAX));
+    }
+
+    #[test]
+    fn test_pane_width_to_constraint_proportional_maps_to_fill() {
+        // Proportional weights preserve their relative magnitude as Fill weights.
+        assert_eq!(
+            pane_width_to_constraint(PaneWidth::Proportional(2)),
+            Constraint::Fill(2)
+        );
+        assert_eq!(
+            pane_width_to_constraint(PaneWidth::Proportional(1)),
+            Constraint::Fill(1)
+        );
+    }
+
+    #[test]
+    fn test_layout_consts_resident_and_visible() {
+        // layout_consts must remain resident in src/ui.rs and publicly visible so
+        // downstream consumers (and the render loop) can reference it here. Read
+        // the constants through a runtime binding so the assertion is not folded
+        // away as a compile-time constant comparison.
+        let chars_per_hex_byte = std::hint::black_box(layout_consts::CHARS_PER_HEX_BYTE);
+        let address_width = std::hint::black_box(layout_consts::ADDRESS_WIDTH_CHAR);
+        let bytes_per_char_factor = std::hint::black_box(layout_consts::BYTES_PER_CHAR_FACTOR);
+        let hex_byte_str_stride = std::hint::black_box(layout_consts::HEX_BYTE_STR_STRIDE);
+        assert_eq!(chars_per_hex_byte, 2);
+        assert_eq!(address_width, 33);
+        assert_eq!(bytes_per_char_factor, 2);
+        assert_eq!(hex_byte_str_stride, 2);
+    }
 
     #[test]
     fn test_ui_app_init() {
@@ -2268,6 +2268,7 @@ mod tests {
             component: HexViewComponent::default(),
             file_view: buff_view,
             file_path: path.clone(),
+            transformer: Box::new(crate::buffered_file::HexSymbolTransformer::new()),
         };
 
         // Replace base using our helper

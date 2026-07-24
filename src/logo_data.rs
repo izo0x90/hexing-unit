@@ -10,7 +10,7 @@ pub struct LogoCell {
 pub const LOGO_WIDTH: usize = 96;
 pub const LOGO_HEIGHT: usize = 26;
 
-pub const LOGO_CELLS: [[LogoCell; LOGO_WIDTH]; LOGO_HEIGHT] = [
+pub static LOGO_CELLS: [[LogoCell; LOGO_WIDTH]; LOGO_HEIGHT] = [
     [
         LogoCell {
             symbol: " ",

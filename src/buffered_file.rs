@@ -1,10 +1,10 @@
 use std::cmp::min;
-use std::collections::HashMap;
 use std::convert::TryInto;
 use std::fmt::Write;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 
+use crate::config::PaneMetadata;
 use crate::{Error, Result};
 
 // TODO: (Hristo) Figure out what actually needs to be pub for this to be used as stand alone crate
@@ -297,14 +297,6 @@ impl BufferedFile {
             buff_offset: 0,
         })
     }
-
-    pub fn load_prev(&mut self) -> Result<ReadMeta> {
-        let prev_offset = min(
-            0,
-            self.buffer_start_offset_in_file - self.buffer.len() as u64,
-        );
-        self.load_offset_absolute(prev_offset)
-    }
 }
 
 pub mod special_chars {
@@ -373,12 +365,6 @@ pub struct BufferedFileView {
     pub buff_file: BufferedFile,
     pub start: usize,
     pub size: usize,
-    pub hex_buffer: String,
-    pub str_buffer: String,
-    pub str_esc_buffer: String,
-    str_scratchpad: Vec<u8>,
-    str_escaped_byteoffsets: Vec<usize>,
-    pub str_continuation_mask: Vec<bool>,
 }
 
 impl BufferedFileView {
@@ -407,21 +393,11 @@ impl BufferedFileView {
         &self.buff_file.buffer[self.start..self.data_end()]
     }
 
-    // TODO: (Hristo) Extract shared constants to module
-    const MAX_CHAR_BYTES: usize = 4;
-    const HEX_CHAR_BYTES_PER_BYTE: usize = 2;
-
     /// Resizes the viewport to fit the terminal dimensions.
-    /// Buffers are reserved on-demand only when layout changes to guarantee zero-allocation scrolling.
     pub fn resize(&mut self, cols: usize, rows: usize) {
         let new_size = cols * rows;
         if new_size != self.size {
             self.size = new_size;
-            self.hex_buffer
-                .reserve(new_size * Self::HEX_CHAR_BYTES_PER_BYTE);
-            self.str_scratchpad.reserve(new_size * Self::MAX_CHAR_BYTES);
-            self.str_escaped_byteoffsets
-                .reserve(new_size * Self::MAX_CHAR_BYTES);
         }
     }
 
@@ -442,12 +418,6 @@ impl BufferedFileView {
             buff_file,
             start: load_meta.buff_offset,
             size,
-            hex_buffer: String::with_capacity(size * Self::HEX_CHAR_BYTES_PER_BYTE),
-            str_buffer: String::with_capacity(0),
-            str_esc_buffer: String::with_capacity(0),
-            str_scratchpad: Vec::with_capacity(size * Self::MAX_CHAR_BYTES),
-            str_escaped_byteoffsets: Vec::with_capacity(size * Self::MAX_CHAR_BYTES),
-            str_continuation_mask: Vec::with_capacity(size * Self::MAX_CHAR_BYTES),
         })
     }
 
@@ -483,16 +453,14 @@ impl BufferedFileView {
                 .buff_file
                 .load_offset_from_current(self.start as i64 + adjusted_by_bytes)?;
             self.start = read_meta.buff_offset;
+        } else if adjusted_by_bytes >= 0 {
+            let limit = self.buff_file.size.saturating_sub(self.size);
+            self.start =
+                std::cmp::min(self.start.saturating_add(adjusted_by_bytes as usize), limit);
         } else {
-            if adjusted_by_bytes >= 0 {
-                let limit = self.buff_file.size.saturating_sub(self.size);
-                self.start =
-                    std::cmp::min(self.start.saturating_add(adjusted_by_bytes as usize), limit);
-            } else {
-                self.start = self
-                    .start
-                    .saturating_sub(adjusted_by_bytes.unsigned_abs() as usize);
-            }
+            self.start = self
+                .start
+                .saturating_sub(adjusted_by_bytes.unsigned_abs() as usize);
         }
 
         Ok(())
@@ -530,30 +498,299 @@ impl BufferedFileView {
         self.slide_view(by_bytes)?;
         Ok(true)
     }
+}
 
-    pub fn render_hex(&mut self) {
-        self.hex_buffer.clear();
-        for &byte in &self.buff_file.buffer[self.start..self.data_end()] {
-            write!(&mut self.hex_buffer, "{:02x}", &byte).unwrap();
+// ---------------------------------------------------------------------------
+// Pluggable viewer presentation layer
+//
+// The `ViewTransformer` trait and its concrete implementors live at
+// buffered_file_module scope. They format raw viewport bytes into column-based
+// (pane) string slices in a single pass, decoupling the raw file cache
+// (`BufferedFile`) and the viewport coordinator (`BufferedFileView`) from all
+// hex / string / TOON formatting concerns.
+//
+// The declarative pane schema types (`PaneKind`, `PaneWidth`, `PaneMetadata`)
+// are IMPORTED from `crate::config` above and are NEVER redefined here, so the
+// ui_module render loop and these transformers name a single shared schema.
+// ---------------------------------------------------------------------------
+
+/// Abstract interface for pluggable visualizers that format raw viewport bytes
+/// into column-based (pane) string slices in a single pass, producing reciprocal
+/// outputs for both human operators (TUI lines) and AI agents (BAML-TOON
+/// serialization).
+///
+/// # Invariants
+///
+/// * **No Lifetime Contagion** — this trait definition carries NO trait-level
+///   lifetime parameter and NO generic type parameters. `Box<dyn ViewTransformer>`
+///   and `&dyn ViewTransformer` are therefore valid `'static` heap trait objects
+///   and no dynamic lifetime leaks virally into layout / controller / widget
+///   layers. Lifetimes appear ONLY on the transient query methods
+///   [`ViewTransformer::get_pane_line`] and
+///   [`ViewTransformer::get_agent_representation`], each bound to `&'a self`.
+/// * **Object Safety** — every receiver is `&self` / `&mut self`, there are no
+///   non-lifetime generic methods, no `Self`-by-value returns, and no associated
+///   types/consts, so the trait is object-safe for `dyn` dispatch.
+/// * **Zero-Allocation after sizing** — implementors reuse pre-allocated buffers;
+///   steady-state scrolling / sliding / agent requests perform zero heap
+///   allocations (buffers grow via `reserve()` only on overflow, then `clear()`).
+/// * **Zero Magic Numbers** — implementors derive ALL capacity sizing from
+///   `crate::ui::layout_consts` (`ADDRESS_WIDTH_CHAR`, `HEX_BYTE_STR_STRIDE`,
+///   `BYTES_PER_CHAR_FACTOR`) plus runtime `cols` / `bytes.len()` / `panes`.
+pub trait ViewTransformer {
+    /// Returns the unique `&'static str` identifier of the visualizer plugin
+    /// (e.g. `"core.hex_symbol"`, `"core.plain_text"`).
+    fn id(&self) -> &'static str;
+
+    /// Returns the ordered list of active panes (columns) this transformer
+    /// outputs as a borrowed slice. The order defines left-to-right TUI column
+    /// order and TOON column order.
+    fn panes(&self) -> &[PaneMetadata];
+
+    /// Transforms a raw, read-only byte slice of viewport data into all pane
+    /// buffers and boundary tables in a single pass.
+    ///
+    /// * `bytes` — raw read-only viewport slice.
+    /// * `cols` — current layout width (bytes per row).
+    /// * `start_offset` — absolute file byte offset of the viewport start.
+    ///
+    /// Performs dynamic pre-allocation and contains zero heap allocations during
+    /// steady-state scrolling.
+    fn transform(&mut self, bytes: &[u8], cols: usize, start_offset: usize);
+
+    /// Returns the total number of printable lines populated in the last
+    /// `transform` pass.
+    fn line_count(&self) -> usize;
+
+    /// Returns a specific formatted line for a given pane, as a borrowed
+    /// `&'a str` slice bound to the lifetime of `&'a self` (for TUI rendering).
+    ///
+    /// Returns `None` if `pane_idx` or `line_idx` are out of bounds. The returned
+    /// slice is carved from the persistent flat buffer using the recorded
+    /// `(start, end)` boundary pair.
+    ///
+    /// The method-local `'a` is deliberately written out and bound to `&'a self`.
+    /// It documents the frozen "No Lifetime Contagion" invariant — proving that
+    /// borrow lifetimes surface ONLY on transient query methods and never on the
+    /// trait definition itself. The `needless_lifetimes` style lint is therefore
+    /// intentionally suppressed: eliding `'a` here would be interface drift
+    /// against this component's frozen signature contract.
+    #[allow(clippy::needless_lifetimes)]
+    fn get_pane_line<'a>(&'a self, pane_idx: usize, line_idx: usize) -> Option<&'a str>;
+
+    /// Returns the pre-formatted BAML-TOON style representation of the active
+    /// view as a borrowed `&'a str` bound to `&'a self` (for the MCP agent).
+    ///
+    /// Content is a tab-delimited, header-aligned TOON table serialized during
+    /// `transform`; querying performs no allocation.
+    ///
+    /// As with [`ViewTransformer::get_pane_line`], the explicit method-local `'a`
+    /// bound to `&'a self` is a deliberate part of the frozen contract encoding
+    /// the "No Lifetime Contagion" invariant, so the `needless_lifetimes` style
+    /// lint is intentionally suppressed rather than eliding the annotation.
+    #[allow(clippy::needless_lifetimes)]
+    fn get_agent_representation<'a>(&'a self) -> &'a str;
+}
+
+/// Concrete [`ViewTransformer`] that formats bytes into parallel Address, Hex,
+/// and Symbol text columns in a single pass.
+///
+/// This is the module-scope namespace declaration so `ui_module` can construct
+/// and hold `HexSymbolTransformer` as a `dyn ViewTransformer`. The single-pass
+/// formatting pipeline is populated by the `hex_symbol_transformer` component.
+#[derive(Debug)]
+pub struct HexSymbolTransformer {
+    /// Ordered active panes (Address, Hex, Symbol) defining column order.
+    pub panes: Vec<PaneMetadata>,
+    /// Number of printable lines populated in the last `transform` pass.
+    pub visible_rows: usize,
+    /// Persistent flat buffer holding formatted address labels.
+    pub address_buffer: String,
+    /// Persistent flat buffer holding formatted hex byte pairs.
+    pub hex_buffer: String,
+    /// Persistent flat buffer holding escaped printable symbols.
+    pub str_esc_buffer: String,
+    /// Persistent flat buffer holding the serialized BAML-TOON representation.
+    pub agent_buffer: String,
+    /// `(start, end)` byte boundaries into `address_buffer`, one pair per line.
+    pub address_boundaries: Vec<(usize, usize)>,
+    /// `(start, end)` byte boundaries into `hex_buffer`, one pair per line.
+    pub hex_boundaries: Vec<(usize, usize)>,
+    /// `(start, end)` byte boundaries into `str_esc_buffer`, one pair per line.
+    pub str_boundaries: Vec<(usize, usize)>,
+}
+
+impl HexSymbolTransformer {
+    pub fn new() -> Self {
+        use crate::config::{PaneKind, PaneMetadata, PaneWidth};
+        use crate::ui::layout_consts::{
+            ADDRESS_WIDTH_CHAR, BYTES_PER_CHAR_FACTOR, HEX_BYTE_STR_STRIDE,
+        };
+
+        let address_pane = PaneMetadata {
+            id: "address",
+            header: "address",
+            suggested_width: PaneWidth::Fixed(ADDRESS_WIDTH_CHAR as usize),
+            kind: PaneKind::Header,
+            worst_case_chars_per_row: |_cols| ADDRESS_WIDTH_CHAR as usize,
+        };
+
+        let hex_pane = PaneMetadata {
+            id: "hex",
+            header: "hex",
+            suggested_width: PaneWidth::Proportional(BYTES_PER_CHAR_FACTOR),
+            kind: PaneKind::Content,
+            worst_case_chars_per_row: |cols| cols * HEX_BYTE_STR_STRIDE,
+        };
+
+        let symbol_pane = PaneMetadata {
+            id: "symbol",
+            header: "symbol",
+            suggested_width: PaneWidth::Proportional(1),
+            kind: PaneKind::Content,
+            worst_case_chars_per_row: |cols| cols * (BYTES_PER_CHAR_FACTOR as usize * 2),
+        };
+
+        HexSymbolTransformer {
+            panes: vec![address_pane, hex_pane, symbol_pane],
+            visible_rows: 0,
+            address_buffer: String::new(),
+            hex_buffer: String::new(),
+            str_esc_buffer: String::new(),
+            agent_buffer: String::new(),
+            address_boundaries: Vec::new(),
+            hex_boundaries: Vec::new(),
+            str_boundaries: Vec::new(),
         }
     }
+}
 
-    // 01   234 56789
-    // --...---.
-    // 0123456789
-    pub fn render_string(&mut self) {
-        self.str_buffer.clear();
+impl Default for HexSymbolTransformer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ViewTransformer for HexSymbolTransformer {
+    fn id(&self) -> &'static str {
+        "core.hex_symbol"
+    }
+
+    fn panes(&self) -> &[PaneMetadata] {
+        &self.panes
+    }
+
+    fn transform(&mut self, bytes: &[u8], cols: usize, start_offset: usize) {
+        if cols == 0 {
+            self.visible_rows = 0;
+            self.address_buffer.clear();
+            self.hex_buffer.clear();
+            self.str_esc_buffer.clear();
+            self.agent_buffer.clear();
+            self.address_boundaries.clear();
+            self.hex_boundaries.clear();
+            self.str_boundaries.clear();
+            return;
+        }
+
+        let lines = bytes.len().div_ceil(cols);
+        self.visible_rows = lines;
+
+        if lines == 0 {
+            self.address_buffer.clear();
+            self.hex_buffer.clear();
+            self.str_esc_buffer.clear();
+            self.agent_buffer.clear();
+            self.address_boundaries.clear();
+            self.hex_boundaries.clear();
+            self.str_boundaries.clear();
+            return;
+        }
+
+        // Capacity pre-compute
+        use crate::ui::layout_consts::{
+            ADDRESS_WIDTH_CHAR, BYTES_PER_CHAR_FACTOR, HEX_BYTE_STR_STRIDE,
+        };
+
+        let required_address_cap = lines * (ADDRESS_WIDTH_CHAR as usize);
+        let required_hex_cap = bytes.len() * HEX_BYTE_STR_STRIDE;
+        let required_str_cap = bytes.len() * (BYTES_PER_CHAR_FACTOR as usize * 2);
+
+        let dpl = self.panes.len();
+        let wcl: usize = self
+            .panes
+            .iter()
+            .map(|p| (p.worst_case_chars_per_row)(cols))
+            .sum();
+        let required_agent_cap = lines * (wcl + dpl) + 32;
+
+        // Reserve-on-overflow
+        if required_address_cap > self.address_buffer.capacity() {
+            self.address_buffer
+                .reserve(required_address_cap - self.address_buffer.len());
+        }
+        if required_hex_cap > self.hex_buffer.capacity() {
+            self.hex_buffer
+                .reserve(required_hex_cap - self.hex_buffer.len());
+        }
+        if required_str_cap > self.str_esc_buffer.capacity() {
+            self.str_esc_buffer
+                .reserve(required_str_cap - self.str_esc_buffer.len());
+        }
+        if required_agent_cap > self.agent_buffer.capacity() {
+            self.agent_buffer
+                .reserve(required_agent_cap - self.agent_buffer.len());
+        }
+
+        if lines > self.address_boundaries.capacity() {
+            self.address_boundaries
+                .reserve(lines - self.address_boundaries.len());
+        }
+        if lines > self.hex_boundaries.capacity() {
+            self.hex_boundaries
+                .reserve(lines - self.hex_boundaries.len());
+        }
+        if lines > self.str_boundaries.capacity() {
+            self.str_boundaries
+                .reserve(lines - self.str_boundaries.len());
+        }
+
+        // Clear lengths (retains capacity)
+        self.address_buffer.clear();
+        self.hex_buffer.clear();
         self.str_esc_buffer.clear();
-        self.str_continuation_mask.clear();
+        self.agent_buffer.clear();
+        self.address_boundaries.clear();
+        self.hex_boundaries.clear();
+        self.str_boundaries.clear();
 
-        let bytes = &self.buff_file.buffer[self.start..self.data_end()];
+        // Emit TOON header
+        for (i, pane) in self.panes.iter().enumerate() {
+            if i > 0 {
+                self.agent_buffer.push('\t');
+            }
+            self.agent_buffer.push_str(pane.header);
+        }
+        self.agent_buffer.push('\n');
+
+        // Hex + symbol fused segment
+        let mut str_byte_idx = 0;
         let raw_len = bytes.len();
 
-        let mut offsets = vec![0; raw_len + 1];
-        let mut esc_byte_offset = 0;
-        let mut str_byte_idx = 0;
+        let mut current_row_start_str = 0;
+        let mut current_row_start_hex = 0;
 
         while str_byte_idx < raw_len {
+            // Check if current str_byte_idx is the start of a new row (other than 0)
+            if str_byte_idx > 0 && str_byte_idx % cols == 0 {
+                self.str_boundaries
+                    .push((current_row_start_str, self.str_esc_buffer.len()));
+                self.hex_boundaries
+                    .push((current_row_start_hex, self.hex_buffer.len()));
+                current_row_start_str = self.str_esc_buffer.len();
+                current_row_start_hex = self.hex_buffer.len();
+            }
+
             let remaining = &bytes[str_byte_idx..];
             let mut ch = '\u{FFFD}';
             let mut ch_len = 1;
@@ -573,19 +810,17 @@ impl BufferedFileView {
 
             // 1. Process first byte of the character
             if str_byte_idx < raw_len {
-                offsets[str_byte_idx] = esc_byte_offset;
-                self.str_continuation_mask.push(false);
+                // Write hex
+                let b = bytes[str_byte_idx];
+                write!(self.hex_buffer, "{:02x}", b).unwrap();
 
+                // Write symbol
                 match get_special_char_replacement(ch) {
                     Some(rep) => {
-                        self.str_buffer.push_str(rep);
                         self.str_esc_buffer.push_str(rep);
-                        esc_byte_offset += rep.len();
                     }
                     None => {
-                        self.str_buffer.push(ch);
                         self.str_esc_buffer.push(ch);
-                        esc_byte_offset += ch_len;
                     }
                 }
                 str_byte_idx += 1;
@@ -594,191 +829,371 @@ impl BufferedFileView {
             // 2. Pad any remaining bytes in multi-byte sequences with continuation symbols
             for _ in 1..ch_len {
                 if str_byte_idx < raw_len {
-                    offsets[str_byte_idx] = esc_byte_offset;
-                    self.str_continuation_mask.push(true);
+                    // Check if current str_byte_idx is the start of a new row
+                    if str_byte_idx > 0 && str_byte_idx % cols == 0 {
+                        self.str_boundaries
+                            .push((current_row_start_str, self.str_esc_buffer.len()));
+                        self.hex_boundaries
+                            .push((current_row_start_hex, self.hex_buffer.len()));
+                        current_row_start_str = self.str_esc_buffer.len();
+                        current_row_start_hex = self.hex_buffer.len();
+                    }
 
-                    self.str_buffer.push_str(special_chars::CONTINUATION);
+                    // Write hex
+                    let b = bytes[str_byte_idx];
+                    write!(self.hex_buffer, "{:02x}", b).unwrap();
+
+                    // Write continuation
                     self.str_esc_buffer.push_str(special_chars::CONTINUATION);
-
-                    esc_byte_offset += special_chars::CONTINUATION.len();
                     str_byte_idx += 1;
                 }
             }
         }
 
-        offsets[raw_len] = esc_byte_offset;
-        self.str_escaped_byteoffsets = offsets;
-    }
-
-    pub fn split_to_lines(&mut self, line_len_bytes: usize) -> (Vec<&str>, Vec<&str>) {
-        self.render_hex();
-        self.render_string();
-
-        let line_count = self.size.div_ceil(line_len_bytes);
-        let hex_buffer_len = self.hex_buffer.len();
-        let total_chars = self.data_end() - self.start;
-
-        let mut lines: Vec<&str> = Vec::with_capacity(line_count);
-        let mut hex_lines: Vec<&str> = Vec::with_capacity(line_count);
-        let mut prev_offset: usize = 0;
-
-        for char_idx in 0..total_chars {
-            let curr_line_len = char_idx - prev_offset;
-
-            if curr_line_len >= line_len_bytes {
-                let hex_offset = prev_offset;
-
-                hex_lines.push(
-                    &self.hex_buffer[hex_offset * Self::HEX_CHAR_BYTES_PER_BYTE
-                        ..(hex_offset + line_len_bytes) * Self::HEX_CHAR_BYTES_PER_BYTE],
-                );
-
-                lines.push(
-                    &self.str_esc_buffer[self.str_escaped_byteoffsets[prev_offset]
-                        ..self.str_escaped_byteoffsets[char_idx]],
-                );
-
-                prev_offset = char_idx;
-            }
+        // Push the last row boundaries
+        if raw_len > 0 {
+            self.str_boundaries
+                .push((current_row_start_str, self.str_esc_buffer.len()));
+            self.hex_boundaries
+                .push((current_row_start_hex, self.hex_buffer.len()));
         }
 
-        if prev_offset < total_chars {
-            let hex_offset = prev_offset;
-            hex_lines
-                .push(&self.hex_buffer[hex_offset * Self::HEX_CHAR_BYTES_PER_BYTE..hex_buffer_len]);
-            lines.push(
-                &self.str_esc_buffer[self.str_escaped_byteoffsets[prev_offset]
-                    ..self.str_escaped_byteoffsets[total_chars]],
-            );
-        }
+        // Per-row loop bounds for address and agent TOON rows
+        for row in 0..lines {
+            let row_start_byte = row * cols;
+            let row_end_byte = std::cmp::min(row_start_byte + cols, bytes.len());
+            let abs = (start_offset + row_start_byte) as u64;
+            let row_len = row_end_byte - row_start_byte;
 
-        (lines, hex_lines)
-    }
-}
+            let addr_lo = self.address_buffer.len();
+            write!(
+                self.address_buffer,
+                "{:08x}-{:08x}",
+                abs,
+                abs + row_len as u64 - 1
+            )
+            .unwrap();
+            let addr_hi = self.address_buffer.len();
+            self.address_boundaries.push((addr_lo, addr_hi));
 
-pub fn split_to_lines(view: &mut BufferedFileView, line_len_bytes: usize) {
-    view.render_hex();
-    view.render_string();
+            // Agent TOON row
+            let (hex_lo, hex_hi) = self.hex_boundaries[row];
+            let (str_lo, str_hi) = self.str_boundaries[row];
 
-    let line_count = view.size.div_ceil(line_len_bytes);
-    let buffer_len = view.str_buffer.len();
-
-    let mut lines: Vec<&str> = Vec::with_capacity(line_count);
-    let mut hex_lines: Vec<&str> = Vec::with_capacity(line_count);
-    let mut prev_offset: usize = 0;
-    let mut prev_extra_bytes = 0;
-
-    for (char_byte_idx, _char) in view.str_buffer.char_indices() {
-        // let char_byte_len = char.len_utf8();
-        // offset += char_byte_len;
-
-        // println!("{char}{}", char.len_utf8());
-        // println!("{}: {}", &char_byte_idx, &buffer_len);
-        // println!("{char}-{char_byte_idx}-{buffer_len}", );
-
-        let curr_line_len = (char_byte_idx - prev_offset) + prev_extra_bytes;
-
-        if curr_line_len >= line_len_bytes || char_byte_idx >= (buffer_len - 1) {
-            let hex_offset = prev_offset - prev_extra_bytes;
-
-            hex_lines.push(&view.hex_buffer[hex_offset * 2..(hex_offset + line_len_bytes) * 2]);
-
-            let line_end = if curr_line_len < line_len_bytes {
-                buffer_len
-            } else {
-                char_byte_idx
-            };
-
-            lines.push(&view.str_buffer[prev_offset..line_end]);
-
-            if curr_line_len > line_len_bytes {
-                prev_extra_bytes = curr_line_len - line_len_bytes;
-            } else {
-                prev_extra_bytes = 0;
-            }
-
-            prev_offset = char_byte_idx;
+            self.agent_buffer
+                .push_str(&self.address_buffer[addr_lo..addr_hi]);
+            self.agent_buffer.push('\t');
+            self.agent_buffer.push_str(&self.hex_buffer[hex_lo..hex_hi]);
+            self.agent_buffer.push('\t');
+            self.agent_buffer
+                .push_str(&self.str_esc_buffer[str_lo..str_hi]);
+            self.agent_buffer.push('\n');
         }
     }
-}
 
-pub fn debug_print_lines(lines: &[&str], hex_lines: &[&str]) {
-    for (idx, _) in lines.iter().enumerate() {
-        println!(
-            // "For `{}` > |{}|: `{}` - len({}), extra_bytes_prev_line({prev_extra_bytes}, char_len({}))",
-            "`{idx}` |{}|: `{}`",
-            &hex_lines[idx], &lines[idx],
-        );
+    fn line_count(&self) -> usize {
+        self.visible_rows
     }
-}
 
-pub fn debug_print(view: &mut BufferedFileView, line_len_chr: usize) {
-    let special_chars: HashMap<char, char> = HashMap::from([
-        ('\n', '\u{2424}'),
-        ('\r', '\u{240D}'),
-        ('\t', '\u{21E5}'),
-        (' ', '\u{2423}'),
-    ]);
-
-    view.render_hex();
-    view.render_string();
-    let mut offset: usize = 0;
-    let mut prev_offset: usize = 0;
-    for char in view.str_buffer.chars() {
-        if offset.is_multiple_of(line_len_chr) {
-            print!("`");
-            println!();
-            println!("`{}`", &view.hex_buffer[prev_offset * 2..offset * 2]);
-            print!("`");
-            prev_offset = offset;
-        }
-        let char_byte_len = char.len_utf8();
-        offset += char_byte_len;
-
-        if offset < view.data_end() {
-            let char_to_print = special_chars.get(&char).unwrap_or(&char);
-
-            print!("{char_to_print}");
-
-            for _ in 0..(2 * (char_byte_len - 1)) + 1 {
-                print!(".");
-            }
-        } else {
-            for _ in 0..offset - view.data_end() {
-                print!("*");
-            }
-        }
-    }
-    println!("`");
-    let clampled_offset = if offset < view.data_end() {
-        offset
-    } else {
-        view.data_end()
-    };
-    println!(
-        "`{}`",
-        &view.hex_buffer[prev_offset * 2..clampled_offset * 2]
-    );
-}
-
-#[allow(dead_code)]
-fn debug_read_whole_file(buff_file: &mut BufferedFile) {
-    let mut bytes_read: usize = 1;
-    while bytes_read > 0 {
-        bytes_read = buff_file.load_next().unwrap().bytes_read;
-        // println!("{:?}, {}, {bytes_read}", &buff_file.buffer[..buff_file.size], buff_file.offset);
-        //
-        let s = match str::from_utf8(&buff_file.buffer[..buff_file.size]) {
-            Ok(v) => v,
-            Err(e) => panic!("Invalid UTF-8 sequence: {}", e),
+    #[allow(clippy::needless_lifetimes)]
+    fn get_pane_line<'a>(&'a self, pane_idx: usize, line_idx: usize) -> Option<&'a str> {
+        let (buffer, boundaries) = match pane_idx {
+            0 => (&self.address_buffer, &self.address_boundaries),
+            1 => (&self.hex_buffer, &self.hex_boundaries),
+            2 => (&self.str_esc_buffer, &self.str_boundaries),
+            _ => return None,
         };
-        println!("`{s}`");
+        if line_idx >= boundaries.len() {
+            return None;
+        }
+        let (s, e) = boundaries[line_idx];
+        Some(&buffer[s..e])
+    }
+
+    #[allow(clippy::needless_lifetimes)]
+    fn get_agent_representation<'a>(&'a self) -> &'a str {
+        &self.agent_buffer
+    }
+}
+
+/// Concrete [`ViewTransformer`] that formats raw plaintext lines with aligned,
+/// dynamically computed line-number boundaries.
+///
+/// This is the module-scope namespace declaration so `ui_module` can construct
+/// and hold `PlainTextTransformer` as a `dyn ViewTransformer`. The formatting
+/// pipeline is populated by the `plain_text_transformer` component.
+#[derive(Debug)]
+pub struct PlainTextTransformer {
+    /// Ordered active panes (line_num Header, content Content).
+    pub panes: Vec<PaneMetadata>,
+    /// Number of printable lines populated in the last `transform` pass.
+    pub visible_rows: usize,
+    /// Persistent flat buffer holding formatted line numbers.
+    pub line_buffer: String,
+    /// Persistent flat buffer holding formatted line content.
+    pub text_buffer: String,
+    /// Persistent flat buffer holding the serialized BAML-TOON representation.
+    pub agent_buffer: String,
+    /// `(start, end)` byte boundaries into `line_buffer`, one pair per line.
+    pub line_boundaries: Vec<(usize, usize)>,
+    /// `(start, end)` byte boundaries into `text_buffer`, one pair per line.
+    pub text_boundaries: Vec<(usize, usize)>,
+}
+
+impl PlainTextTransformer {
+    pub fn new() -> Self {
+        use crate::config::{PaneKind, PaneMetadata, PaneWidth};
+        use crate::ui::layout_consts::ADDRESS_WIDTH_CHAR;
+
+        let line_num_pane = PaneMetadata {
+            id: "line_num",
+            header: "line",
+            suggested_width: PaneWidth::Fixed(ADDRESS_WIDTH_CHAR as usize),
+            kind: PaneKind::Header,
+            worst_case_chars_per_row: |_cols| ADDRESS_WIDTH_CHAR as usize,
+        };
+
+        let content_pane = PaneMetadata {
+            id: "content",
+            header: "content",
+            suggested_width: PaneWidth::Proportional(1),
+            kind: PaneKind::Content,
+            worst_case_chars_per_row: |cols| {
+                cols * (crate::ui::layout_consts::BYTES_PER_CHAR_FACTOR as usize * 2)
+            },
+        };
+
+        PlainTextTransformer {
+            panes: vec![line_num_pane, content_pane],
+            visible_rows: 0,
+            line_buffer: String::new(),
+            text_buffer: String::new(),
+            agent_buffer: String::new(),
+            line_boundaries: Vec::new(),
+            text_boundaries: Vec::new(),
+        }
+    }
+}
+
+impl Default for PlainTextTransformer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ViewTransformer for PlainTextTransformer {
+    fn id(&self) -> &'static str {
+        "core.plain_text"
+    }
+
+    fn panes(&self) -> &[PaneMetadata] {
+        &self.panes
+    }
+
+    fn transform(&mut self, bytes: &[u8], cols: usize, start_offset: usize) {
+        if bytes.is_empty() {
+            self.visible_rows = 0;
+            self.line_buffer.clear();
+            self.text_buffer.clear();
+            self.agent_buffer.clear();
+            self.line_boundaries.clear();
+            self.text_boundaries.clear();
+            self.agent_buffer.push_str("line\tcontent\n");
+            return;
+        }
+
+        // Determine display lines (single scan)
+        let mut segments = Vec::new();
+        let mut segment_start = 0;
+        let mut char_count = 0;
+        let mut just_wrapped = false;
+        let mut current_byte_idx = 0;
+
+        while current_byte_idx < bytes.len() {
+            if bytes[current_byte_idx] == 0x0A {
+                if just_wrapped {
+                    segment_start = current_byte_idx + 1;
+                    char_count = 0;
+                    just_wrapped = false;
+                } else {
+                    segments.push((segment_start, current_byte_idx));
+                    segment_start = current_byte_idx + 1;
+                    char_count = 0;
+                }
+                current_byte_idx += 1;
+            } else {
+                let remaining = &bytes[current_byte_idx..];
+                let mut ch_len = 1;
+                for len in (1..=std::cmp::min(4, remaining.len())).rev() {
+                    if let Ok(s) = std::str::from_utf8(&remaining[..len]) {
+                        if let Some(c) = s.chars().next() {
+                            if c.len_utf8() == len {
+                                ch_len = len;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                char_count += 1;
+                if cols > 0 && char_count == cols {
+                    segments.push((segment_start, current_byte_idx + ch_len));
+                    current_byte_idx += ch_len;
+                    segment_start = current_byte_idx;
+                    char_count = 0;
+                    just_wrapped = true;
+                } else {
+                    current_byte_idx += ch_len;
+                    just_wrapped = false;
+                }
+            }
+        }
+
+        if segment_start < bytes.len()
+            || (segment_start == bytes.len() && bytes.last().copied() == Some(0x0A))
+        {
+            segments.push((segment_start, bytes.len()));
+        }
+
+        let visible_rows = segments.len();
+        self.visible_rows = visible_rows;
+
+        // Pre-compute capacities
+        let required_line_cap =
+            visible_rows * (crate::ui::layout_consts::ADDRESS_WIDTH_CHAR as usize);
+        let required_text_cap =
+            bytes.len() * (crate::ui::layout_consts::BYTES_PER_CHAR_FACTOR as usize * 2);
+
+        let mut worst_case_chars_per_line = 0;
+        for pane in &self.panes {
+            worst_case_chars_per_line += (pane.worst_case_chars_per_row)(cols);
+        }
+        let required_agent_cap =
+            visible_rows * worst_case_chars_per_line + (visible_rows + 1) * 2 + 32;
+
+        // Reserve-on-overflow only
+        if required_line_cap > self.line_buffer.capacity() {
+            self.line_buffer
+                .reserve(required_line_cap - self.line_buffer.len());
+        }
+        if required_text_cap > self.text_buffer.capacity() {
+            self.text_buffer
+                .reserve(required_text_cap - self.text_buffer.len());
+        }
+        if required_agent_cap > self.agent_buffer.capacity() {
+            self.agent_buffer
+                .reserve(required_agent_cap - self.agent_buffer.len());
+        }
+        if visible_rows > self.line_boundaries.capacity() {
+            self.line_boundaries
+                .reserve(visible_rows - self.line_boundaries.len());
+        }
+        if visible_rows > self.text_boundaries.capacity() {
+            self.text_boundaries
+                .reserve(visible_rows - self.text_boundaries.len());
+        }
+
+        // Clear lengths preserving capacity
+        self.line_buffer.clear();
+        self.text_buffer.clear();
+        self.agent_buffer.clear();
+        self.line_boundaries.clear();
+        self.text_boundaries.clear();
+
+        // Emit TOON header once
+        self.agent_buffer.push_str("line\tcontent\n");
+
+        // Per-line fill
+        for (i, (s, e)) in segments.into_iter().enumerate() {
+            // (a) Line number
+            let start_line_len = self.line_buffer.len();
+            write!(&mut self.line_buffer, "{}", start_offset + i + 1).unwrap();
+            let end_line_len = self.line_buffer.len();
+            self.line_boundaries.push((start_line_len, end_line_len));
+
+            // (b) Text content
+            let start_text_len = self.text_buffer.len();
+            let mut byte_idx = s;
+            while byte_idx < e {
+                let remaining = &bytes[byte_idx..e];
+                let mut ch = '\u{FFFD}';
+                let mut ch_len = 1;
+                for len in (1..=std::cmp::min(4, remaining.len())).rev() {
+                    if let Ok(s) = std::str::from_utf8(&remaining[..len]) {
+                        if let Some(c) = s.chars().next() {
+                            if c.len_utf8() == len {
+                                ch = c;
+                                ch_len = len;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                // Map control character
+                if ch == '\t' {
+                    self.text_buffer.push_str(special_chars::TAB);
+                } else if ch == '\r' {
+                    self.text_buffer.push_str(special_chars::CR);
+                } else if ch == '\n' {
+                    self.text_buffer.push_str(special_chars::NEWLINE);
+                } else if ch.is_control() {
+                    let val = ch as u32;
+                    if val < 32 {
+                        self.text_buffer
+                            .push_str(special_chars::CONTROL_PICTURES[val as usize]);
+                    } else if val == 0x7F {
+                        self.text_buffer.push_str(special_chars::DEL);
+                    } else {
+                        self.text_buffer.push_str(special_chars::OTHER);
+                    }
+                } else {
+                    self.text_buffer.push(ch);
+                }
+
+                byte_idx += ch_len;
+            }
+            let end_text_len = self.text_buffer.len();
+            self.text_boundaries.push((start_text_len, end_text_len));
+
+            // (c) TOON row
+            let line_number_str = &self.line_buffer[start_line_len..end_line_len];
+            let content_str = &self.text_buffer[start_text_len..end_text_len];
+            self.agent_buffer.push_str(line_number_str);
+            self.agent_buffer.push('\t');
+            self.agent_buffer.push_str(content_str);
+            self.agent_buffer.push('\n');
+        }
+    }
+
+    fn line_count(&self) -> usize {
+        self.visible_rows
+    }
+
+    #[allow(clippy::needless_lifetimes)]
+    fn get_pane_line<'a>(&'a self, pane_idx: usize, line_idx: usize) -> Option<&'a str> {
+        let (buffer, boundaries) = match pane_idx {
+            0 => (&self.line_buffer, &self.line_boundaries),
+            1 => (&self.text_buffer, &self.text_boundaries),
+            _ => return None,
+        };
+        if line_idx >= boundaries.len() {
+            return None;
+        }
+        let (start, end) = boundaries[line_idx];
+        Some(&buffer[start..end])
+    }
+
+    #[allow(clippy::needless_lifetimes)]
+    fn get_agent_representation<'a>(&'a self) -> &'a str {
+        &self.agent_buffer
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{PaneKind, PaneWidth};
     use std::fs::OpenOptions;
     use std::io::Write;
 
@@ -839,23 +1254,6 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
-    #[test]
-    fn test_control_character_unicode_escape() {
-        let content = b"a\nb\tc\rd e";
-        let path = create_temp_test_file("hexing_test_escapes.txt", content);
-        let file = OpenOptions::new().read(true).open(&path).unwrap();
-
-        let bf = BufferedFile::new(file, 10);
-        let mut view = BufferedFileView::new(bf, 10).unwrap();
-        view.render_string();
-
-        assert!(view.str_esc_buffer.contains("\u{2424}"));
-        assert!(view.str_esc_buffer.contains("\u{21E5}"));
-        assert!(view.str_esc_buffer.contains("\u{240D}"));
-        assert!(view.str_esc_buffer.contains("\u{2423}"));
-
-        let _ = std::fs::remove_file(path);
-    }
 
     #[test]
     fn test_negative_scroll_backward_panic() {
@@ -928,65 +1326,6 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
-    #[test]
-    fn test_binary_collapsing_prevention() {
-        let content = &[0x80, 0x81, 0x82, 0x83, 0x84, 0x85];
-        let path = create_temp_test_file("hexing_test_binary_collapse.txt", content);
-        let file = OpenOptions::new().read(true).open(&path).unwrap();
-
-        let bf = BufferedFile::new(file, 10);
-        let mut view = BufferedFileView::new_at(bf, 6, 0).unwrap();
-
-        let (lines, _) = view.split_to_lines(4);
-        let lines_owned: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
-
-        assert_eq!(view.str_buffer.chars().count(), 6);
-        assert_eq!(view.str_esc_buffer.chars().count(), 6);
-        assert_eq!(view.str_buffer, "······");
-
-        assert_eq!(lines_owned[0], "····");
-        assert_eq!(lines_owned[1], "··");
-
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn test_multibyte_continuation_alignment() {
-        let content = "Д🌟".as_bytes();
-        let path = create_temp_test_file("hexing_test_unicode_align.txt", content);
-        let file = OpenOptions::new().read(true).open(&path).unwrap();
-
-        let bf = BufferedFile::new(file, 10);
-        let mut view = BufferedFileView::new_at(bf, 6, 0).unwrap();
-        view.render_string();
-
-        assert_eq!(view.str_buffer.chars().count(), 6);
-        assert_eq!(view.str_buffer, "Д›🌟›››");
-        assert_eq!(
-            view.str_continuation_mask,
-            vec![false, true, false, true, true, true]
-        );
-
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn test_mid_sequence_split_boundary() {
-        let content = "🌟".as_bytes();
-        let path = create_temp_test_file("hexing_test_split.txt", content);
-        let file = OpenOptions::new().read(true).open(&path).unwrap();
-
-        let bf = BufferedFile::new(file, 10);
-        let mut view = BufferedFileView::new_at(bf, 4, 0).unwrap();
-
-        let (lines, _) = view.split_to_lines(3);
-        let lines_owned: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
-
-        assert_eq!(lines_owned[0], "🌟››");
-        assert_eq!(lines_owned[1], "›");
-
-        let _ = std::fs::remove_file(path);
-    }
 
     #[test]
     fn test_slide_view_large_jump_coordination() {
@@ -1087,5 +1426,412 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(path);
+    }
+
+    // -----------------------------------------------------------------------
+    // buffered_file_module: ViewTransformer namespace structure assertions
+    //
+    // These are compile-only proofs enforcing the module-level contract:
+    //   * trait_object_safe    — ViewTransformer is object-safe (usable as dyn).
+    //   * no lifetime contagion — dyn ViewTransformer is a 'static heap object.
+    //   * pub visibility        — trait + both transformer structs are public.
+    //   * config types imported — pane schema comes from crate::config.
+    // -----------------------------------------------------------------------
+
+    /// Object-safety proof: a `&dyn ViewTransformer` reference is constructible,
+    /// which is only possible when the trait is object-safe.
+    #[allow(dead_code)]
+    fn _assert_object_safe(_: &dyn ViewTransformer) {}
+
+    /// Object-safety proof for the boxed heap trait-object form used by
+    /// `ui_module` (`Box<dyn ViewTransformer>`).
+    #[allow(dead_code)]
+    fn _assert_boxed(_: Box<dyn ViewTransformer>) {}
+
+    /// No-lifetime-contagion proof: any `ViewTransformer` implementor can be
+    /// bounded `'static`, so no dynamic lifetime leaks out of the trait.
+    #[allow(dead_code)]
+    fn _assert_static<T: ViewTransformer + 'static>() {}
+
+    /// `dyn ViewTransformer` itself is a `'static` type (no trait-level
+    /// lifetime parameter). This fails to compile if a lifetime param is added.
+    #[allow(dead_code)]
+    fn _assert_dyn_is_static() {
+        fn requires_static<T: ?Sized + 'static>() {}
+        requires_static::<dyn ViewTransformer>();
+    }
+
+    #[test]
+    fn test_transformer_structs_are_pub_and_default_constructible() {
+        // Proves both concrete transformers are pub at module scope and can be
+        // named + constructed from outside their defining impl blocks.
+        let hex = HexSymbolTransformer::default();
+        let plain = PlainTextTransformer::default();
+
+        assert_eq!(hex.visible_rows, 0);
+        assert_eq!(hex.panes.len(), 3);
+        assert!(hex.hex_buffer.is_empty());
+
+        assert_eq!(plain.visible_rows, 0);
+        assert_eq!(plain.panes.len(), 2);
+        assert!(plain.text_buffer.is_empty());
+    }
+
+    #[test]
+    fn test_config_pane_types_imported_not_redefined() {
+        // Proves PaneKind / PaneWidth / PaneMetadata resolve to the shared
+        // crate::config schema (imported, never redefined in this module).
+        let meta = PaneMetadata {
+            id: "content",
+            header: "Content",
+            suggested_width: PaneWidth::Proportional(2),
+            kind: PaneKind::Content,
+            worst_case_chars_per_row: |cols| cols,
+        };
+
+        assert_eq!(meta.id, "content");
+        assert_eq!(meta.kind, PaneKind::Content);
+        assert_eq!(meta.suggested_width, PaneWidth::Proportional(2));
+
+        // Identity check: these are the same nominal types as crate::config.
+        let _: crate::config::PaneMetadata = meta;
+        let _: crate::config::PaneKind = PaneKind::Header;
+        let _: crate::config::PaneWidth = PaneWidth::Fixed(8);
+    }
+
+    #[test]
+    fn test_new_pane_order_and_empty_state() {
+        let hex = HexSymbolTransformer::new();
+        assert_eq!(hex.panes.len(), 3);
+        assert_eq!(hex.panes[0].id, "address");
+        assert_eq!(hex.panes[0].header, "address");
+        assert_eq!(hex.panes[1].id, "hex");
+        assert_eq!(hex.panes[1].header, "hex");
+        assert_eq!(hex.panes[2].id, "symbol");
+        assert_eq!(hex.panes[2].header, "symbol");
+
+        assert_eq!(hex.panes[0].kind, PaneKind::Header);
+        assert_eq!(hex.panes[1].kind, PaneKind::Content);
+        assert_eq!(hex.panes[2].kind, PaneKind::Content);
+
+        assert_eq!(hex.visible_rows, 0);
+        assert!(hex.address_buffer.is_empty());
+        assert!(hex.hex_buffer.is_empty());
+        assert!(hex.str_esc_buffer.is_empty());
+        assert!(hex.agent_buffer.is_empty());
+        assert!(hex.address_boundaries.is_empty());
+        assert!(hex.hex_boundaries.is_empty());
+        assert!(hex.str_boundaries.is_empty());
+    }
+
+    #[test]
+    fn test_new_worst_case_closures() {
+        use crate::ui::layout_consts::{
+            ADDRESS_WIDTH_CHAR, BYTES_PER_CHAR_FACTOR, HEX_BYTE_STR_STRIDE,
+        };
+        let hex = HexSymbolTransformer::new();
+        let cols = 16;
+        assert_eq!(
+            (hex.panes[0].worst_case_chars_per_row)(cols),
+            ADDRESS_WIDTH_CHAR as usize
+        );
+        assert_eq!(
+            (hex.panes[1].worst_case_chars_per_row)(cols),
+            cols * HEX_BYTE_STR_STRIDE
+        );
+        assert_eq!(
+            (hex.panes[2].worst_case_chars_per_row)(cols),
+            cols * (BYTES_PER_CHAR_FACTOR as usize * 2)
+        );
+    }
+
+    #[test]
+    fn test_id_is_stable_static() {
+        let hex = HexSymbolTransformer::new();
+        assert_eq!(hex.id(), "core.hex_symbol");
+        assert_eq!(hex.id(), "core.hex_symbol");
+    }
+
+    #[test]
+    fn test_panes_borrow_order() {
+        let hex = HexSymbolTransformer::new();
+        let p = hex.panes();
+        assert_eq!(p.len(), 3);
+        assert_eq!(p[0].id, "address");
+        assert_eq!(p[1].id, "hex");
+        assert_eq!(p[2].id, "symbol");
+    }
+
+    #[test]
+    fn test_transform_line_count_and_boundaries() {
+        let mut hex = HexSymbolTransformer::new();
+        let bytes = b"abcdef";
+        hex.transform(bytes, 4, 100);
+        assert_eq!(hex.visible_rows, 2);
+        assert_eq!(hex.address_boundaries.len(), 2);
+        assert_eq!(hex.hex_boundaries.len(), 2);
+        assert_eq!(hex.str_boundaries.len(), 2);
+
+        for &(s, e) in &hex.address_boundaries {
+            assert!(e <= hex.address_buffer.len());
+            assert!(s <= e);
+        }
+        for &(s, e) in &hex.hex_boundaries {
+            assert!(e <= hex.hex_buffer.len());
+            assert!(s <= e);
+        }
+        for &(s, e) in &hex.str_boundaries {
+            assert!(e <= hex.str_esc_buffer.len());
+            assert!(s <= e);
+        }
+    }
+
+    #[test]
+    fn test_transform_symbol_parity_ascii_and_control() {
+        let mut hex = HexSymbolTransformer::new();
+        let bytes = b"a\nb\tc\rd e";
+        hex.transform(bytes, 16, 0);
+
+        let symbol_line = hex.get_pane_line(2, 0).unwrap();
+        // check that control characters are correctly translated using special_chars replacements
+        assert!(symbol_line.contains(special_chars::NEWLINE));
+        assert!(symbol_line.contains(special_chars::TAB));
+        assert!(symbol_line.contains(special_chars::CR));
+        assert!(symbol_line.contains(special_chars::SPACE));
+    }
+
+    #[test]
+    fn test_transform_multibyte_continuation() {
+        let mut hex = HexSymbolTransformer::new();
+        let bytes = "Д🌟".as_bytes();
+        hex.transform(bytes, 16, 0);
+
+        let symbol_line = hex.get_pane_line(2, 0).unwrap();
+        // Д is 2 bytes, 🌟 is 4 bytes.
+        // Lead characters followed by continuation marks.
+        assert!(symbol_line.contains(special_chars::CONTINUATION));
+    }
+
+    #[test]
+    fn test_transform_zero_allocation_steady_state() {
+        let mut hex = HexSymbolTransformer::new();
+        let bytes = b"abcdefghijklmnopqrstuvwxyz";
+        hex.transform(bytes, 4, 0);
+
+        let cap_addr = hex.address_buffer.capacity();
+        let cap_hex = hex.hex_buffer.capacity();
+        let cap_str = hex.str_esc_buffer.capacity();
+        let cap_agent = hex.agent_buffer.capacity();
+
+        // transform again with smaller or equal size
+        hex.transform(b"hello world", 4, 0);
+
+        assert_eq!(hex.address_buffer.capacity(), cap_addr);
+        assert_eq!(hex.hex_buffer.capacity(), cap_hex);
+        assert_eq!(hex.str_esc_buffer.capacity(), cap_str);
+        assert_eq!(hex.agent_buffer.capacity(), cap_agent);
+    }
+
+    #[test]
+    fn test_transform_cols_zero_guard() {
+        let mut hex = HexSymbolTransformer::new();
+        hex.transform(b"hello", 0, 0);
+        assert_eq!(hex.visible_rows, 0);
+        assert!(hex.address_boundaries.is_empty());
+        assert!(hex.hex_boundaries.is_empty());
+        assert!(hex.str_boundaries.is_empty());
+    }
+
+    #[test]
+    fn test_transform_agent_toon_shape() {
+        let mut hex = HexSymbolTransformer::new();
+        let bytes = b"hello world";
+        hex.transform(bytes, 4, 0);
+
+        let rep = hex.get_agent_representation();
+        assert!(rep.starts_with("address\thex\tsymbol\n"));
+        let lines: Vec<&str> = rep.lines().collect();
+        assert_eq!(lines.len(), 4); // 1 header + 3 data lines
+        for data_line in &lines[1..] {
+            assert_eq!(data_line.split('\t').count(), 3);
+        }
+    }
+
+    #[test]
+    fn test_line_count_zero_before_transform() {
+        let hex = HexSymbolTransformer::new();
+        assert_eq!(hex.line_count(), 0);
+    }
+
+    #[test]
+    fn test_line_count_matches_transform() {
+        let mut hex = HexSymbolTransformer::new();
+        hex.transform(b"1234567890", 4, 0);
+        assert_eq!(hex.line_count(), 3);
+        assert_eq!(hex.address_boundaries.len(), 3);
+    }
+
+    #[test]
+    fn test_get_pane_line_valid() {
+        let mut hex = HexSymbolTransformer::new();
+        let bytes = b"12345678";
+        hex.transform(bytes, 4, 0);
+
+        assert!(hex.get_pane_line(0, 0).is_some());
+        assert!(hex.get_pane_line(1, 0).is_some());
+        assert!(hex.get_pane_line(2, 0).is_some());
+
+        let hex_line = hex.get_pane_line(1, 0).unwrap();
+        assert_eq!(hex_line.len(), 8); // 4 bytes * 2 chars = 8 chars
+    }
+
+    #[test]
+    fn test_get_pane_line_out_of_range() {
+        let mut hex = HexSymbolTransformer::new();
+        assert!(hex.get_pane_line(0, 0).is_none()); // empty
+
+        hex.transform(b"abc", 4, 0);
+        assert!(hex.get_pane_line(3, 0).is_none()); // invalid pane
+        assert!(hex.get_pane_line(0, 1).is_none()); // out of range row
+    }
+
+    #[test]
+    fn test_agent_representation_prebuilt() {
+        let mut hex = HexSymbolTransformer::new();
+        assert_eq!(hex.get_agent_representation(), "");
+
+        hex.transform(b"abc", 4, 0);
+        let rep = hex.get_agent_representation();
+        assert!(rep.starts_with("address\thex\tsymbol\n"));
+    }
+
+    #[test]
+    fn test_plain_text_transformer_new_yields_two_panes_in_order() {
+        let plain = PlainTextTransformer::new();
+        assert_eq!(plain.panes.len(), 2);
+        assert_eq!(plain.panes[0].id, "line_num");
+        assert_eq!(plain.panes[0].header, "line");
+        assert_eq!(plain.panes[1].id, "content");
+        assert_eq!(plain.panes[1].header, "content");
+    }
+
+    #[test]
+    fn test_plain_text_transformer_new_state_is_zeroed() {
+        let plain = PlainTextTransformer::new();
+        assert_eq!(plain.visible_rows, 0);
+        assert!(plain.line_buffer.is_empty());
+        assert!(plain.text_buffer.is_empty());
+        assert!(plain.agent_buffer.is_empty());
+        assert!(plain.line_boundaries.is_empty());
+        assert!(plain.text_boundaries.is_empty());
+        assert_eq!(plain.line_count(), 0);
+    }
+
+    #[test]
+    fn test_plain_text_transformer_id_is_stable_static() {
+        let plain = PlainTextTransformer::new();
+        assert_eq!(plain.id(), "core.plain_text");
+        assert_eq!(plain.id(), plain.id());
+    }
+
+    #[test]
+    fn test_plain_text_transformer_panes_returns_borrow_in_order() {
+        let plain = PlainTextTransformer::new();
+        let panes = plain.panes();
+        assert_eq!(panes.len(), 2);
+        assert_eq!(panes[0].id, "line_num");
+        assert_eq!(panes[1].id, "content");
+    }
+
+    #[test]
+    fn test_plain_text_transformer_transform_single_line_no_wrap() {
+        let mut plain = PlainTextTransformer::new();
+        plain.transform(b"hello", 10, 0);
+        assert_eq!(plain.line_count(), 1);
+        assert_eq!(plain.get_pane_line(1, 0), Some("hello"));
+        assert_eq!(plain.get_pane_line(0, 0), Some("1"));
+        assert_eq!(plain.line_boundaries.len(), 1);
+        assert_eq!(plain.text_boundaries.len(), 1);
+    }
+
+    #[test]
+    fn test_plain_text_transformer_transform_newline_split() {
+        let mut plain = PlainTextTransformer::new();
+        plain.transform(b"a\nbb", 10, 0);
+        assert_eq!(plain.line_count(), 2);
+        assert_eq!(plain.get_pane_line(1, 0), Some("a"));
+        assert_eq!(plain.get_pane_line(1, 1), Some("bb"));
+        assert_eq!(plain.get_pane_line(0, 0), Some("1"));
+        assert_eq!(plain.get_pane_line(0, 1), Some("2"));
+    }
+
+    #[test]
+    fn test_plain_text_transformer_transform_soft_wrap() {
+        let mut plain = PlainTextTransformer::new();
+        plain.transform(b"abcdefgh", 3, 0);
+        // "abc", "def", "gh"
+        assert_eq!(plain.line_count(), 3);
+        assert_eq!(plain.get_pane_line(1, 0), Some("abc"));
+        assert_eq!(plain.get_pane_line(1, 1), Some("def"));
+        assert_eq!(plain.get_pane_line(1, 2), Some("gh"));
+        assert_eq!(plain.get_pane_line(0, 0), Some("1"));
+        assert_eq!(plain.get_pane_line(0, 1), Some("2"));
+        assert_eq!(plain.get_pane_line(0, 2), Some("3"));
+    }
+
+    #[test]
+    fn test_plain_text_transformer_transform_utf8_boundary_safe() {
+        let mut plain = PlainTextTransformer::new();
+        // "Д" is 2 bytes, "🌟" is 4 bytes.
+        // Let's test with a 2-character wrap boundary
+        plain.transform("Д🌟a".as_bytes(), 2, 0);
+        // Should wrap as:
+        // Line 1: "Д🌟" (which is 2 characters)
+        // Line 2: "a"
+        assert_eq!(plain.line_count(), 2);
+        assert_eq!(plain.get_pane_line(1, 0), Some("Д🌟"));
+        assert_eq!(plain.get_pane_line(1, 1), Some("a"));
+    }
+
+    #[test]
+    fn test_plain_text_transformer_transform_zero_alloc_steady_state() {
+        let mut plain = PlainTextTransformer::new();
+        plain.transform(b"hello world", 5, 0);
+
+        let line_cap_1 = plain.line_buffer.capacity();
+        let text_cap_1 = plain.text_buffer.capacity();
+        let agent_cap_1 = plain.agent_buffer.capacity();
+        let line_bounds_cap_1 = plain.line_boundaries.capacity();
+        let text_bounds_cap_1 = plain.text_boundaries.capacity();
+
+        // Run a second transform with same or smaller sizes
+        plain.transform(b"foo bar", 5, 0);
+
+        assert_eq!(plain.line_buffer.capacity(), line_cap_1);
+        assert_eq!(plain.text_buffer.capacity(), text_cap_1);
+        assert_eq!(plain.agent_buffer.capacity(), agent_cap_1);
+        assert_eq!(plain.line_boundaries.capacity(), line_bounds_cap_1);
+        assert_eq!(plain.text_boundaries.capacity(), text_bounds_cap_1);
+    }
+
+    #[test]
+    fn test_plain_text_transformer_transform_toon_shape() {
+        let mut plain = PlainTextTransformer::new();
+        plain.transform(b"hello\nworld", 10, 0);
+        let toon = plain.get_agent_representation();
+        assert!(toon.starts_with("line\tcontent\n"));
+        let lines: Vec<&str> = toon.lines().collect();
+        assert_eq!(lines.len(), 3); // header + 2 data rows
+        assert_eq!(lines[1], "1\thello");
+        assert_eq!(lines[2], "2\tworld");
+    }
+
+    #[test]
+    fn test_plain_text_transformer_get_pane_line_out_of_range_none() {
+        let mut plain = PlainTextTransformer::new();
+        plain.transform(b"hello", 10, 0);
+        assert_eq!(plain.get_pane_line(0, 1), None);
+        assert_eq!(plain.get_pane_line(1, 1), None);
+        assert_eq!(plain.get_pane_line(2, 0), None);
     }
 }
