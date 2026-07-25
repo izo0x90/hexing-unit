@@ -1,0 +1,548 @@
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::Receiver;
+use std::sync::Arc;
+use std::thread::JoinHandle;
+
+use crate::buffered_file::{
+    AppTransformer, BufferedFile, BufferedFileView, HexSymbolTransformer, PlainTextTransformer,
+};
+use crate::config::ViewMode;
+use crate::search::{GrepSearchEngine, GrepSearchResult, GrepSearchState};
+use crate::{Error, Result};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngineSignal {
+    Quit,
+    MarkDirty,
+    ToggleViewMode,
+    SetViewMode(ViewMode),
+    LoadFile(PathBuf),
+    LoadFileAtOffset(PathBuf, u64),
+    RequestSlide { row_delta: i64, byte_delta: i64 },
+    JumpToOffset(u64),
+    JumpToBufferTop,
+    JumpToBufferBottom,
+    CancelSearch,
+}
+
+pub struct FileEngine {
+    pub workspace_root: PathBuf,
+    pub file_view: Option<BufferedFileView>,
+    pub file_path: Option<PathBuf>,
+    pub retained_capacity: usize,
+
+    pub view_mode: ViewMode,
+    pub transformer: AppTransformer,
+    pub cursor_offset: u64,
+    pub is_dirty: bool,
+
+    // Search Subsystem
+    pub grep_state: GrepSearchState,
+    pub grep_receiver: Option<Receiver<Result<GrepSearchResult>>>,
+    pub grep_thread: Option<JoinHandle<()>>,
+
+    // Scanners
+    pub shared_picker: fff_search::SharedFilePicker,
+    pub shared_frecency: fff_search::SharedFrecency,
+}
+
+impl FileEngine {
+    pub fn new(workspace_root: PathBuf, retained_capacity: usize) -> Self {
+        let opts = fff_search::FilePickerOptions {
+            base_path: workspace_root.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let shared_picker = fff_search::SharedFilePicker::default();
+        let shared_frecency = fff_search::SharedFrecency::default();
+        if let Ok(mut picker_guard) = shared_picker.write() {
+            *picker_guard = fff_search::FilePicker::new(opts).ok();
+        }
+        let _ = shared_picker.trigger_full_rescan_async(&shared_frecency);
+
+        Self {
+            workspace_root,
+            file_view: None,
+            file_path: None,
+            retained_capacity,
+            view_mode: ViewMode::Hex,
+            transformer: AppTransformer::HexSymbol(HexSymbolTransformer::new()),
+            cursor_offset: 0,
+            is_dirty: true,
+            grep_state: GrepSearchState::default(),
+            grep_receiver: None,
+            grep_thread: None,
+            shared_picker,
+            shared_frecency,
+        }
+    }
+
+    pub fn open_file<P: AsRef<Path>>(&mut self, path: P) -> Result<()> {
+        self.open_file_at_offset(path, 0)
+    }
+
+    pub fn open_file_at_offset<P: AsRef<Path>>(&mut self, path: P, offset: u64) -> Result<()> {
+        let path_buf = path.as_ref().to_path_buf();
+        self.cancel_and_join_search();
+
+        let file = std::fs::File::open(&path_buf)?;
+        let capacity = if self.retained_capacity > 0 {
+            self.retained_capacity
+        } else {
+            64 * 1024
+        };
+        let buff_file = BufferedFile::new(file, capacity);
+        let file_view = BufferedFileView::new_at(buff_file, 0, offset)?;
+
+        self.file_view = Some(file_view);
+        self.file_path = Some(path_buf);
+        self.cursor_offset = offset;
+        self.is_dirty = true;
+        Ok(())
+    }
+
+    /// Pure state setter for ViewMode
+    pub fn set_view_mode(&mut self, mode: ViewMode) {
+        if self.view_mode == mode {
+            return;
+        }
+        self.view_mode = mode;
+        self.transformer = match mode {
+            ViewMode::Hex => AppTransformer::HexSymbol(HexSymbolTransformer::new()),
+            ViewMode::PlainText => AppTransformer::PlainText(PlainTextTransformer::new()),
+        };
+        self.is_dirty = true;
+    }
+
+    /// Single-pass byte formatting for active viewport
+    pub fn transform_active_view(&mut self, cols: usize, rows: usize) {
+        if let Some(ref mut fv) = self.file_view {
+            fv.resize(cols, rows);
+            let start_offset = fv.viewport_start_offset();
+            if self.is_dirty || self.transformer.line_count() == 0 {
+                let bytes = fv.active_bytes();
+                self.transformer.transform(bytes, cols, start_offset);
+                self.is_dirty = false;
+            }
+        }
+    }
+
+    /// TUI row slice lookup proxy
+    pub fn active_pane_line(&self, pane_idx: usize, line_idx: usize) -> Option<&str> {
+        self.transformer.get_pane_line(pane_idx, line_idx)
+    }
+
+    /// MCP TOON stream lookup proxy
+    pub fn active_agent_representation(&self) -> &str {
+        self.transformer.get_agent_representation()
+    }
+
+    pub fn cancel_and_join_search(&mut self) {
+        if let Some(ref token) = self.grep_state.cancel_token {
+            token.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(handle) = self.grep_thread.take() {
+            let _ = handle.join();
+        }
+        self.grep_state.is_searching = false;
+        self.grep_state.cancel_token = None;
+        self.grep_receiver = None;
+    }
+
+    pub fn start_search(
+        &mut self,
+        query: String,
+        offset: u64,
+        match_limit: usize,
+        chunk_size: usize,
+    ) -> Result<()> {
+        self.cancel_and_join_search();
+
+        let (file_path, buffer_data, buffer_start_offset, buffer_size) = match self.file_view {
+            Some(ref fv) => {
+                let fp = match self.file_path {
+                    Some(ref p) => p.clone(),
+                    None => return Err(Error::NoFileDataLoaded),
+                };
+                (
+                    fp,
+                    fv.shared_buffer(),
+                    fv.buffer_offset(),
+                    fv.buffer_loaded_size(),
+                )
+            }
+            None => return Err(Error::NoFileDataLoaded),
+        };
+
+        let cancel_token = Arc::new(AtomicBool::new(false));
+        self.grep_state.cancel_token = Some(cancel_token.clone());
+        self.grep_state.query = query.clone();
+        self.grep_state.is_searching = true;
+        self.grep_state.error = None;
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.grep_receiver = Some(rx);
+
+        let handle = GrepSearchEngine::search_file(
+            file_path,
+            query,
+            offset,
+            match_limit,
+            tx,
+            cancel_token,
+            buffer_data,
+            buffer_start_offset,
+            buffer_size,
+            chunk_size,
+        );
+
+        self.grep_thread = Some(handle);
+        Ok(())
+    }
+
+    pub fn poll_search_results(&mut self) -> bool {
+        if let Some(ref rx) = self.grep_receiver {
+            if let Ok(res) = rx.try_recv() {
+                match res {
+                    Ok(result) => {
+                        self.grep_state.matches = result.matches;
+                        self.grep_state.active_match_index = result.active_match_index;
+                        self.grep_state.has_more_forward = result.has_more_forward;
+                        self.grep_state.has_more_backward = result.has_more_backward;
+                        self.grep_state.is_searching = false;
+                    }
+                    Err(e) => {
+                        self.grep_state.error = Some(e.to_string());
+                        self.grep_state.is_searching = false;
+                    }
+                }
+                self.grep_receiver = None;
+                self.grep_thread = None;
+                self.grep_state.cancel_token = None;
+                self.is_dirty = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn handle_signal(
+        &mut self,
+        signal: EngineSignal,
+        cols: usize,
+        rows: usize,
+    ) -> Result<()> {
+        match signal {
+            EngineSignal::Quit => {
+                self.cancel_and_join_search();
+            }
+            EngineSignal::MarkDirty => {
+                self.is_dirty = true;
+            }
+            EngineSignal::LoadFile(path) => {
+                self.open_file(path)?;
+            }
+            EngineSignal::LoadFileAtOffset(path, offset) => {
+                self.open_file_at_offset(path, offset)?;
+            }
+            EngineSignal::ToggleViewMode => {
+                let next_mode = self.view_mode.next();
+                self.set_view_mode(next_mode);
+            }
+            EngineSignal::SetViewMode(mode) => {
+                self.set_view_mode(mode);
+            }
+            EngineSignal::RequestSlide {
+                row_delta,
+                byte_delta,
+            } => {
+                let allow_reload = !self.grep_state.is_searching;
+                if let Some(ref mut fv) = self.file_view {
+                    if cols > 0 && rows > 0 {
+                        fv.resize(cols, rows);
+                    }
+                    let slid = fv.slide_view_by_rows(row_delta, cols, allow_reload)?;
+                    if slid {
+                        self.cursor_offset = (self.cursor_offset as i64 + byte_delta)
+                            .clamp(0, fv.file_size().unwrap_or(0) as i64)
+                            as u64;
+                        self.is_dirty = true;
+                    }
+                }
+            }
+            EngineSignal::JumpToOffset(target_offset) => {
+                if let Some(ref mut fv) = self.file_view {
+                    if cols > 0 && rows > 0 {
+                        fv.resize(cols, rows);
+                    }
+                    let file_len = fv.file_size().unwrap_or(0);
+                    if file_len == 0 {
+                        self.cursor_offset = 0;
+                        return Ok(());
+                    }
+
+                    let clamped_target = target_offset.min(file_len.saturating_sub(1));
+                    let current_abs_start = fv.viewport_start_offset();
+                    let current_abs_end = fv.viewport_end_offset();
+
+                    if clamped_target >= current_abs_start && clamped_target < current_abs_end {
+                        self.cursor_offset = clamped_target;
+                    } else if cols > 0 {
+                        let target_row = clamped_target / cols as u64;
+                        let current_row = current_abs_start / cols as u64;
+                        let row_delta = target_row as i64 - current_row as i64;
+
+                        fv.slide_view_by_rows(row_delta, cols, !self.grep_state.is_searching)?;
+                        self.cursor_offset = clamped_target;
+                    } else {
+                        self.cursor_offset = clamped_target;
+                    }
+                    self.is_dirty = true;
+                }
+            }
+            EngineSignal::JumpToBufferTop => {
+                if let Some(ref fv) = self.file_view {
+                    let target = fv.buffer_offset();
+                    self.handle_signal(EngineSignal::JumpToOffset(target), cols, rows)?;
+                }
+            }
+            EngineSignal::JumpToBufferBottom => {
+                if let Some(ref fv) = self.file_view {
+                    let end = fv.buffer_offset() + fv.buffer_loaded_size() as u64;
+                    let target = end.saturating_sub(1);
+                    self.handle_signal(EngineSignal::JumpToOffset(target), cols, rows)?;
+                }
+            }
+            EngineSignal::CancelSearch => {
+                self.cancel_and_join_search();
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn create_test_file(name: &str, content: &[u8]) -> PathBuf {
+        let mut path = std::env::temp_dir();
+        path.push(name);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(content).unwrap();
+        path
+    }
+
+    #[test]
+    fn test_file_engine_creation_and_open() {
+        let root = std::env::temp_dir();
+        let content = b"0123456789abcdefghijklmnopqrstuvwxyz";
+        let path = create_test_file("engine_test_file.txt", content);
+
+        let mut engine = FileEngine::new(root, 1024);
+        assert_eq!(engine.view_mode, ViewMode::Hex);
+        assert!(engine.file_view.is_none());
+
+        engine.open_file(&path).unwrap();
+        assert!(engine.file_view.is_some());
+        assert_eq!(engine.file_path, Some(path.clone()));
+        assert_eq!(engine.cursor_offset, 0);
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_idempotent_set_view_mode() {
+        let root = std::env::temp_dir();
+        let mut engine = FileEngine::new(root, 1024);
+
+        assert_eq!(engine.view_mode, ViewMode::Hex);
+        engine.is_dirty = false;
+
+        // Same mode -> no-op
+        engine.set_view_mode(ViewMode::Hex);
+        assert!(!engine.is_dirty);
+        assert_eq!(engine.view_mode, ViewMode::Hex);
+
+        // Change mode -> updates view_mode and transformer, marks dirty
+        engine.set_view_mode(ViewMode::PlainText);
+        assert!(engine.is_dirty);
+        assert_eq!(engine.view_mode, ViewMode::PlainText);
+        assert_eq!(engine.transformer.id(), "core.plain_text");
+    }
+
+    #[test]
+    fn test_transform_and_proxies() {
+        let root = std::env::temp_dir();
+        let content = b"0123456789abcdefghijklmnopqrstuvwxyz";
+        let path = create_test_file("engine_test_transform.txt", content);
+
+        let mut engine = FileEngine::new(root, 1024);
+        engine.open_file(&path).unwrap();
+
+        engine.transform_active_view(16, 4);
+        assert!(!engine.is_dirty);
+
+        let addr_line = engine.active_pane_line(0, 0);
+        assert!(addr_line.is_some());
+
+        let hex_line = engine.active_pane_line(1, 0);
+        assert!(hex_line.is_some());
+
+        let agent_repr = engine.active_agent_representation();
+        assert!(agent_repr.contains("address\thex\tsymbol"));
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_handle_signal_slide_and_jump() {
+        let root = std::env::temp_dir();
+        let content = b"0123456789abcdefghijklmnopqrstuvwxyz";
+        let path = create_test_file("engine_test_signal.txt", content);
+
+        let mut engine = FileEngine::new(root, 1024);
+        engine.open_file(&path).unwrap();
+
+        // Jump to offset 16
+        engine
+            .handle_signal(EngineSignal::JumpToOffset(16), 16, 2)
+            .unwrap();
+        assert_eq!(engine.cursor_offset, 16);
+
+        // Slide view forward
+        engine
+            .handle_signal(
+                EngineSignal::RequestSlide {
+                    row_delta: 1,
+                    byte_delta: 16,
+                },
+                16,
+                2,
+            )
+            .unwrap();
+        assert_eq!(engine.cursor_offset, 32);
+
+        // Toggle view mode signal
+        engine
+            .handle_signal(EngineSignal::ToggleViewMode, 16, 2)
+            .unwrap();
+        assert_eq!(engine.view_mode, ViewMode::PlainText);
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_search_and_cancel() {
+        let root = std::env::temp_dir();
+        let content = b"hello world\nhello rust\nhello hexing\n";
+        let path = create_test_file("engine_test_search.txt", content);
+
+        let mut engine = FileEngine::new(root, 1024);
+        engine.open_file(&path).unwrap();
+
+        engine
+            .start_search("hello".to_string(), 0, 10, 1024 * 1024)
+            .unwrap();
+        assert!(engine.grep_state.is_searching);
+
+        // Wait or poll
+        if let Some(handle) = engine.grep_thread.take() {
+            let _ = handle.join();
+        }
+        let received = engine.poll_search_results();
+        assert!(received);
+        assert_eq!(engine.grep_state.matches.len(), 3);
+
+        // Test cancel
+        engine.cancel_and_join_search();
+        assert!(!engine.grep_state.is_searching);
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_jump_to_bottom_viewport_clamping() {
+        let root = std::env::temp_dir();
+        // 200 bytes content
+        let content = vec![b'A'; 200];
+        let path = create_test_file("engine_test_jump_bottom.txt", &content);
+
+        let mut engine = FileEngine::new(root, 1024);
+        engine.open_file(&path).unwrap();
+
+        // Viewport: 16 cols x 4 rows = 64 bytes
+        engine
+            .handle_signal(EngineSignal::JumpToOffset(u64::MAX), 16, 4)
+            .unwrap();
+
+        let fv = engine.file_view.as_ref().unwrap();
+        let view_start = fv.viewport_start_offset();
+
+        // Max start = 200 - 64 = 136
+        assert_eq!(view_start, 136);
+        assert_eq!(engine.cursor_offset, 199);
+
+        // Verify active view transformation produces full page (4 rows)
+        engine.transform_active_view(16, 4);
+        assert_eq!(engine.transformer.line_count(), 4);
+        for row in 0..4 {
+            assert!(engine.active_pane_line(0, row).is_some());
+            assert!(engine.active_pane_line(1, row).is_some());
+            assert!(engine.active_pane_line(2, row).is_some());
+        }
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_jump_in_bounds_no_viewport_shift() {
+        let root = std::env::temp_dir();
+        let content = vec![b'B'; 200];
+        let path = create_test_file("engine_test_jump_in_bounds.txt", &content);
+
+        let mut engine = FileEngine::new(root, 1024);
+        engine.open_file(&path).unwrap();
+
+        // Initial view_start is 0, visible range 0..64
+        engine
+            .handle_signal(EngineSignal::JumpToOffset(20), 16, 4)
+            .unwrap();
+
+        let fv = engine.file_view.as_ref().unwrap();
+        let view_start = fv.viewport_start_offset();
+
+        assert_eq!(view_start, 0);
+        assert_eq!(engine.cursor_offset, 20);
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_small_file_jump_to_bottom() {
+        let root = std::env::temp_dir();
+        let content = vec![b'C'; 10];
+        let path = create_test_file("engine_test_small_jump.txt", &content);
+
+        let mut engine = FileEngine::new(root, 1024);
+        engine.open_file(&path).unwrap();
+
+        engine
+            .handle_signal(EngineSignal::JumpToOffset(u64::MAX), 16, 4)
+            .unwrap();
+
+        let fv = engine.file_view.as_ref().unwrap();
+        let view_start = fv.viewport_start_offset();
+
+        assert_eq!(view_start, 0);
+        assert_eq!(engine.cursor_offset, 9);
+
+        let _ = std::fs::remove_file(path);
+    }
+}

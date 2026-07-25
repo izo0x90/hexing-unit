@@ -416,8 +416,8 @@ impl PickerComponent {
 
                 preview_view.resize(cols, rows);
 
-                let viewport_abs_start = preview_view.buffer_offset() + preview_view.start as u64;
-                self.preview_transformer.transform(preview_view.active_bytes(), cols, viewport_abs_start as usize);
+                let viewport_abs_start = preview_view.viewport_start_offset();
+                self.preview_transformer.transform(preview_view.active_bytes(), cols, viewport_abs_start);
                 let line_count = self.preview_transformer.line_count();
                 let buf = frame.buffer_mut();
 

@@ -63,7 +63,7 @@ pub struct BufferedFile {
     has_data: bool,
     buffer_start_offset_in_file: u64,
     size: usize,
-    pub buffer: std::sync::Arc<Vec<u8>>,
+    buffer: std::sync::Arc<Vec<u8>>,
 }
 
 #[derive(Debug, Default)]
@@ -86,6 +86,11 @@ impl BufferedFile {
     #[inline]
     pub fn file_size(&self) -> std::io::Result<u64> {
         Ok(self.file.metadata()?.len())
+    }
+
+    #[inline]
+    pub fn buffer(&self) -> std::sync::Arc<Vec<u8>> {
+        self.buffer.clone()
     }
 
     #[inline]
@@ -375,12 +380,42 @@ pub fn classify_byte(byte: u8) -> ByteCategory {
 }
 
 pub struct BufferedFileView {
-    pub buff_file: BufferedFile,
-    pub start: usize,
-    pub size: usize,
+    buff_file: BufferedFile,
+    start: usize,
+    size: usize,
 }
 
 impl BufferedFileView {
+    #[inline]
+    pub fn shared_buffer(&self) -> std::sync::Arc<Vec<u8>> {
+        self.buff_file.buffer.clone()
+    }
+
+    #[inline]
+    pub fn viewport_start_offset(&self) -> u64 {
+        self.buff_file.buffer_start_offset_in_file + self.start as u64
+    }
+
+    #[inline]
+    pub fn viewport_end_offset(&self) -> u64 {
+        self.viewport_start_offset() + self.size as u64
+    }
+
+    #[inline]
+    pub fn view_size(&self) -> usize {
+        self.size
+    }
+
+    #[inline]
+    pub fn active_bytes_len(&self) -> usize {
+        self.data_end().saturating_sub(self.start)
+    }
+
+    #[inline]
+    pub fn start_offset_in_buffer(&self) -> usize {
+        self.start
+    }
+
     #[inline]
     pub fn file_size(&self) -> std::io::Result<u64> {
         self.buff_file.file_size()
@@ -449,7 +484,7 @@ impl BufferedFileView {
     pub fn slide_view(&mut self, by_bytes: i64) -> Result<()> {
         let file_len = self.file_size().unwrap_or(0);
         let max_start = file_len.saturating_sub(self.size as u64) as i64;
-        let current_abs_start = self.buffer_offset() + self.start as u64;
+        let current_abs_start = self.viewport_start_offset();
         let new_abs_start = (current_abs_start as i64 + by_bytes).clamp(0, max_start);
         let adjusted_by_bytes = new_abs_start - current_abs_start as i64;
 
@@ -482,7 +517,7 @@ impl BufferedFileView {
     pub fn will_slide_reload(&self, by_bytes: i64) -> Result<bool> {
         let file_len = self.file_size().unwrap_or(0);
         let max_start = file_len.saturating_sub(self.size as u64) as i64;
-        let current_abs_start = self.buffer_offset() + self.start as u64;
+        let current_abs_start = self.viewport_start_offset();
         let new_abs_start = (current_abs_start as i64 + by_bytes).clamp(0, max_start);
         let adjusted_by_bytes = new_abs_start - current_abs_start as i64;
 
@@ -569,7 +604,7 @@ pub trait ViewTransformer {
     ///
     /// Performs dynamic pre-allocation and contains zero heap allocations during
     /// steady-state scrolling.
-    fn transform(&mut self, bytes: &[u8], cols: usize, start_offset: usize);
+    fn transform(&mut self, bytes: &[u8], cols: usize, start_offset: u64);
 
     /// Returns the total number of printable lines populated in the last
     /// `transform` pass.
@@ -693,7 +728,7 @@ impl ViewTransformer for HexSymbolTransformer {
         &self.panes
     }
 
-    fn transform(&mut self, bytes: &[u8], cols: usize, start_offset: usize) {
+    fn transform(&mut self, bytes: &[u8], cols: usize, start_offset: u64) {
         if cols == 0 {
             self.visible_rows = 0;
             self.address_buffer.clear();
@@ -875,7 +910,7 @@ impl ViewTransformer for HexSymbolTransformer {
         for row in 0..lines {
             let row_start_byte = row * cols;
             let row_end_byte = std::cmp::min(row_start_byte + cols, bytes.len());
-            let abs = (start_offset + row_start_byte) as u64;
+            let abs = start_offset + row_start_byte as u64;
             let row_len = row_end_byte - row_start_byte;
 
             let addr_lo = self.address_buffer.len();
@@ -1003,7 +1038,7 @@ impl ViewTransformer for PlainTextTransformer {
         &self.panes
     }
 
-    fn transform(&mut self, bytes: &[u8], cols: usize, start_offset: usize) {
+    fn transform(&mut self, bytes: &[u8], cols: usize, start_offset: u64) {
         if bytes.is_empty() {
             self.visible_rows = 0;
             self.line_buffer.clear();
@@ -1120,7 +1155,7 @@ impl ViewTransformer for PlainTextTransformer {
         for (i, (s, e)) in segments.into_iter().enumerate() {
             // (a) Line number
             let start_line_len = self.line_buffer.len();
-            write!(&mut self.line_buffer, "{}", start_offset + i + 1).unwrap();
+            write!(&mut self.line_buffer, "{}", start_offset + i as u64 + 1).unwrap();
             let end_line_len = self.line_buffer.len();
             self.line_boundaries.push((start_line_len, end_line_len));
 
@@ -1200,6 +1235,58 @@ impl ViewTransformer for PlainTextTransformer {
     #[allow(clippy::needless_lifetimes)]
     fn get_agent_representation<'a>(&'a self) -> &'a str {
         &self.agent_buffer
+    }
+}
+
+#[derive(Debug)]
+pub enum AppTransformer {
+    HexSymbol(HexSymbolTransformer),
+    PlainText(PlainTextTransformer),
+}
+
+impl AppTransformer {
+    pub fn id(&self) -> &'static str {
+        match self {
+            AppTransformer::HexSymbol(t) => t.id(),
+            AppTransformer::PlainText(t) => t.id(),
+        }
+    }
+
+    pub fn panes(&self) -> &[PaneMetadata] {
+        match self {
+            AppTransformer::HexSymbol(t) => t.panes(),
+            AppTransformer::PlainText(t) => t.panes(),
+        }
+    }
+
+    pub fn transform(&mut self, bytes: &[u8], cols: usize, start_offset: u64) {
+        match self {
+            AppTransformer::HexSymbol(t) => t.transform(bytes, cols, start_offset),
+            AppTransformer::PlainText(t) => t.transform(bytes, cols, start_offset),
+        }
+    }
+
+    pub fn line_count(&self) -> usize {
+        match self {
+            AppTransformer::HexSymbol(t) => t.line_count(),
+            AppTransformer::PlainText(t) => t.line_count(),
+        }
+    }
+
+    #[allow(clippy::needless_lifetimes)]
+    pub fn get_pane_line<'a>(&'a self, pane_idx: usize, line_idx: usize) -> Option<&'a str> {
+        match self {
+            AppTransformer::HexSymbol(t) => t.get_pane_line(pane_idx, line_idx),
+            AppTransformer::PlainText(t) => t.get_pane_line(pane_idx, line_idx),
+        }
+    }
+
+    #[allow(clippy::needless_lifetimes)]
+    pub fn get_agent_representation<'a>(&'a self) -> &'a str {
+        match self {
+            AppTransformer::HexSymbol(t) => t.get_agent_representation(),
+            AppTransformer::PlainText(t) => t.get_agent_representation(),
+        }
     }
 }
 
@@ -1331,10 +1418,10 @@ mod tests {
         let bf = BufferedFile::new(file, 15);
         let mut view = BufferedFileView::new(bf, 5).unwrap();
 
-        assert_eq!(view.size, 5);
+        assert_eq!(view.view_size(), 5);
 
         view.resize(4, 2);
-        assert_eq!(view.size, 8);
+        assert_eq!(view.view_size(), 8);
 
         let _ = std::fs::remove_file(path);
     }
@@ -1349,12 +1436,12 @@ mod tests {
         // 1. Setup a file larger than buffer capacity
         let bf = BufferedFile::new(file, 10);
         let mut view = BufferedFileView::new(bf, 4).unwrap();
-        assert_eq!(view.start, 0);
+        assert_eq!(view.start_offset_in_buffer(), 0);
         assert_eq!(view.active_bytes(), b"abcd");
 
         // 2. Scroll within buffer: viewport start becomes non-zero
         view.slide_view(2).unwrap();
-        assert_eq!(view.start, 2);
+        assert_eq!(view.start_offset_in_buffer(), 2);
         assert_eq!(view.active_bytes(), b"cdef");
 
         // 3. Perform a large jump (like a G keypress) forcing boundary reload
@@ -1379,7 +1466,7 @@ mod tests {
         view.slide_view(20).unwrap();
 
         // Assert that the view start is safely clamped and does not exceed buffer size
-        assert!(view.start < view.buff_file.size);
+        assert!(view.start_offset_in_buffer() < view.buffer_loaded_size());
         assert_eq!(view.active_bytes(), b"ghij");
 
         let _ = std::fs::remove_file(path);
@@ -1873,5 +1960,36 @@ mod tests {
         assert_eq!(plain.get_pane_line(0, 1), None);
         assert_eq!(plain.get_pane_line(1, 1), None);
         assert_eq!(plain.get_pane_line(2, 0), None);
+    }
+
+    #[test]
+    fn test_app_transformer_hex_symbol_variant() {
+        let mut app_tf = AppTransformer::HexSymbol(HexSymbolTransformer::new());
+        assert_eq!(app_tf.id(), "core.hex_symbol");
+        assert_eq!(app_tf.panes().len(), 3);
+
+        app_tf.transform(b"hello world!", 16, 0);
+        assert_eq!(app_tf.line_count(), 1);
+        assert!(app_tf.get_pane_line(0, 0).is_some());
+        assert!(app_tf.get_pane_line(1, 0).is_some());
+        assert!(app_tf.get_pane_line(2, 0).is_some());
+        assert_eq!(app_tf.get_pane_line(0, 1), None);
+        assert!(app_tf.get_agent_representation().contains("address\thex\tsymbol"));
+    }
+
+    #[test]
+    fn test_app_transformer_plain_text_variant() {
+        let mut app_tf = AppTransformer::PlainText(PlainTextTransformer::new());
+        assert_eq!(app_tf.id(), "core.plain_text");
+        assert_eq!(app_tf.panes().len(), 2);
+
+        app_tf.transform(b"line 1\nline 2", 80, 0);
+        assert_eq!(app_tf.line_count(), 2);
+        assert_eq!(app_tf.get_pane_line(0, 0), Some("1"));
+        assert_eq!(app_tf.get_pane_line(1, 0), Some("line 1"));
+        assert_eq!(app_tf.get_pane_line(0, 1), Some("2"));
+        assert_eq!(app_tf.get_pane_line(1, 1), Some("line 2"));
+        assert_eq!(app_tf.get_pane_line(0, 2), None);
+        assert!(app_tf.get_agent_representation().contains("line\tcontent"));
     }
 }

@@ -9,12 +9,21 @@ use std::path::Path;
 pub const HEX_RADIX: u32 = 16;
 pub const SEARCH_PREVIEW_PADDING: usize = 60;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ViewMode {
-    Welcome,
+    #[default]
     Hex,
     PlainText,
-    FuzzyFinder,
+}
+
+impl ViewMode {
+    /// Pure state transition function returning the next view mode in sequence
+    pub fn next(self) -> ViewMode {
+        match self {
+            ViewMode::Hex => ViewMode::PlainText,
+            ViewMode::PlainText => ViewMode::Hex,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]

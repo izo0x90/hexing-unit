@@ -18,6 +18,7 @@
 
 pub mod buffered_file;
 pub mod config;
+pub mod engine;
 pub mod error;
 pub mod logo_data;
 pub mod mcp;

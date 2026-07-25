@@ -400,7 +400,15 @@
       "implementation_spec": null,
       "modification_tasks": [
         {
-          "task": "Verify existing definition and signature in the codebase.",
+          "task": "1. Embed pub engine: FileEngine inside UIApp in src/ui.rs and delegate file loading, viewport sliding, view mode toggling, and background search commands to self.engine",
+          "completed": true
+        },
+        {
+          "task": "2. Update mcp_agent_stream_request in src/mcp.rs to operate headlessly on &mut FileEngine without UIApp or Ratatui mocks",
+          "completed": true
+        },
+        {
+          "task": "3. Update src/main.rs to initialize FileEngine first and pass it to UIApp::new",
           "completed": true
         }
       ]
@@ -5681,6 +5689,358 @@
         },
         {
           "task": "Run cargo test and cargo check to validate workspace-wide compilation and invariant adherence.",
+          "completed": true
+        }
+      ]
+    },
+    "app_transformer": {
+      "id": "app_transformer",
+      "name": "AppTransformer Enum",
+      "type": "enum",
+      "parent_id": null,
+      "implements_id": null,
+      "description": "Static dispatch enum wrapping HexSymbolTransformer and PlainTextTransformer for zero heap allocations and 100% LLVM inlining",
+      "status": "new",
+      "stage": "implemented",
+      "location": null,
+      "properties": {
+        "type": "object",
+        "properties": {
+          "variants": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "variants"
+        ]
+      },
+      "inputs": null,
+      "outputs": null,
+      "side_effects": [],
+      "implementation_spec": null,
+      "modification_tasks": [
+        {
+          "task": "1. Define AppTransformer enum in src/buffered_file.rs with HexSymbol and PlainText variants",
+          "completed": true
+        },
+        {
+          "task": "2. Implement static method forwarding on AppTransformer for id, panes, transform, line_count, get_pane_line, and get_agent_representation",
+          "completed": true
+        }
+      ]
+    },
+    "file_engine": {
+      "id": "file_engine",
+      "name": "FileEngine Core",
+      "type": "class",
+      "parent_id": null,
+      "implements_id": null,
+      "description": "Headless core engine managing file buffers, sliding view coordinates, background search threads, view transformers, and workspace file slots",
+      "status": "new",
+      "stage": "implemented",
+      "location": null,
+      "properties": {
+        "type": "object",
+        "properties": {
+          "workspace_root": {
+            "type": "string"
+          },
+          "file_view": {
+            "anyOf": [
+              {
+                "type": "object",
+                "title": "BufferedFileView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "file_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "view_mode": {
+            "type": "object",
+            "title": "view_mode"
+          },
+          "transformer": {
+            "type": "object",
+            "title": "app_transformer"
+          },
+          "cursor_offset": {
+            "type": "integer"
+          },
+          "is_dirty": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "workspace_root",
+          "view_mode",
+          "transformer",
+          "cursor_offset",
+          "is_dirty"
+        ]
+      },
+      "inputs": null,
+      "outputs": null,
+      "side_effects": [],
+      "implementation_spec": null,
+      "modification_tasks": [
+        {
+          "task": "1. Create src/engine.rs and define FileEngine struct",
+          "completed": true
+        },
+        {
+          "task": "2. Implement FileEngine::new, open_file, set_view_mode, transform_active_view, active_pane_line, and active_agent_representation",
+          "completed": true
+        },
+        {
+          "task": "3. Implement handle_signal, cancel_and_join_search, and search spawner on FileEngine",
+          "completed": true
+        }
+      ]
+    },
+    "file_engine_set_view_mode": {
+      "id": "file_engine_set_view_mode",
+      "name": "Set View Mode",
+      "type": "function",
+      "parent_id": "file_engine",
+      "implements_id": null,
+      "description": "Pure state setter for active ViewMode",
+      "status": "new",
+      "stage": "implemented",
+      "location": null,
+      "properties": null,
+      "inputs": {
+        "type": "object",
+        "properties": {
+          "mode": {
+            "type": "object",
+            "title": "view_mode"
+          }
+        },
+        "required": [
+          "mode"
+        ]
+      },
+      "outputs": null,
+      "side_effects": [],
+      "implementation_spec": {
+        "pattern_or_system": null,
+        "invariants": [
+          {
+            "name": "idempotent_mode_set",
+            "type": "pre_condition",
+            "description": "Setting view_mode to current mode must be a no-op"
+          }
+        ],
+        "logic_steps": [
+          {
+            "sequence": 1,
+            "name": "Check Current Mode",
+            "description": "Check if mode equals current view_mode; if so, return early",
+            "algorithm": null,
+            "complexity": null
+          },
+          {
+            "sequence": 2,
+            "name": "Update Variant",
+            "description": "Set view_mode, construct new AppTransformer variant, and mark dirty",
+            "algorithm": null,
+            "complexity": null
+          }
+        ],
+        "validation": []
+      },
+      "modification_tasks": [
+        {
+          "task": "Implement FileEngine::set_view_mode in src/engine.rs",
+          "completed": true
+        }
+      ]
+    },
+    "file_engine_transform_active_view": {
+      "id": "file_engine_transform_active_view",
+      "name": "Transform Active View",
+      "type": "function",
+      "parent_id": "file_engine",
+      "implements_id": null,
+      "description": "Single-pass byte formatting for active viewport window",
+      "status": "new",
+      "stage": "implemented",
+      "location": null,
+      "properties": null,
+      "inputs": {
+        "type": "object",
+        "properties": {
+          "cols": {
+            "type": "integer"
+          },
+          "rows": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "cols",
+          "rows"
+        ]
+      },
+      "outputs": null,
+      "side_effects": [],
+      "implementation_spec": {
+        "pattern_or_system": null,
+        "invariants": [
+          {
+            "name": "single_pass_transform",
+            "type": "state_invariant",
+            "description": "Must call AppTransformer::transform on active viewport bytes in a single pass"
+          }
+        ],
+        "logic_steps": [
+          {
+            "sequence": 1,
+            "name": "Transform Viewport",
+            "description": "Resize file_view to cols/rows, compute start_offset, and run transformer.transform if dirty",
+            "algorithm": null,
+            "complexity": null
+          }
+        ],
+        "validation": []
+      },
+      "modification_tasks": [
+        {
+          "task": "Implement FileEngine::transform_active_view in src/engine.rs",
+          "completed": true
+        }
+      ]
+    },
+    "file_engine_active_pane_line": {
+      "id": "file_engine_active_pane_line",
+      "name": "Active Pane Line Proxy",
+      "type": "function",
+      "parent_id": "file_engine",
+      "implements_id": null,
+      "description": "Direct proxy lookup returning formatted string slice for specific pane and line index",
+      "status": "new",
+      "stage": "implemented",
+      "location": null,
+      "properties": null,
+      "inputs": {
+        "type": "object",
+        "properties": {
+          "pane_idx": {
+            "type": "integer"
+          },
+          "line_idx": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "pane_idx",
+          "line_idx"
+        ]
+      },
+      "outputs": {
+        "type": "object",
+        "properties": {
+          "line": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "side_effects": [],
+      "implementation_spec": {
+        "pattern_or_system": null,
+        "invariants": [
+          {
+            "name": "borrowed_slice_safety",
+            "type": "state_invariant",
+            "description": "Returns formatted line slice from AppTransformer bound to &self"
+          }
+        ],
+        "logic_steps": [
+          {
+            "sequence": 1,
+            "name": "Delegate Pane Line",
+            "description": "Delegate get_pane_line to internal AppTransformer",
+            "algorithm": null,
+            "complexity": null
+          }
+        ],
+        "validation": []
+      },
+      "modification_tasks": [
+        {
+          "task": "Implement FileEngine::active_pane_line in src/engine.rs",
+          "completed": true
+        }
+      ]
+    },
+    "file_engine_active_agent_representation": {
+      "id": "file_engine_active_agent_representation",
+      "name": "Active Agent Representation Proxy",
+      "type": "function",
+      "parent_id": "file_engine",
+      "implements_id": null,
+      "description": "Direct proxy lookup returning pre-formatted BAML-TOON representation for AI agents",
+      "status": "new",
+      "stage": "implemented",
+      "location": null,
+      "properties": null,
+      "inputs": null,
+      "outputs": {
+        "type": "object",
+        "properties": {
+          "representation": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "representation"
+        ]
+      },
+      "side_effects": [],
+      "implementation_spec": {
+        "pattern_or_system": null,
+        "invariants": [
+          {
+            "name": "zero_alloc_agent_repr",
+            "type": "state_invariant",
+            "description": "Returns BAML-TOON string representation from AppTransformer with zero allocation"
+          }
+        ],
+        "logic_steps": [
+          {
+            "sequence": 1,
+            "name": "Delegate Agent Representation",
+            "description": "Delegate get_agent_representation to internal AppTransformer",
+            "algorithm": null,
+            "complexity": null
+          }
+        ],
+        "validation": []
+      },
+      "modification_tasks": [
+        {
+          "task": "Implement FileEngine::active_agent_representation in src/engine.rs",
           "completed": true
         }
       ]
