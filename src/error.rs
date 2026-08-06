@@ -7,6 +7,7 @@ pub enum Error {
     OverflowDevBadAtMath(std::num::TryFromIntError),
     DebugBuffRangeErr,
     RegexError(String),
+    InvalidOperation(String),
 }
 
 impl std::fmt::Display for Error {

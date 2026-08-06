@@ -12,6 +12,20 @@ use crate::search::{GrepSearchEngine, GrepSearchResult, GrepSearchState};
 use crate::{Error, Result};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngineStatus {
+    Ready,
+    Loading { target_offset: u64 },
+    Searching { query: String },
+    ErrorBanner(String),
+}
+
+impl Default for EngineStatus {
+    fn default() -> Self {
+        EngineStatus::Ready
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineSignal {
     Quit,
     MarkDirty,
@@ -36,6 +50,7 @@ pub struct FileEngine {
     pub transformer: AppTransformer,
     pub cursor_offset: u64,
     pub is_dirty: bool,
+    pub status: EngineStatus,
 
     // Search Subsystem
     pub grep_state: GrepSearchState,
@@ -69,12 +84,21 @@ impl FileEngine {
             transformer: AppTransformer::HexSymbol(HexSymbolTransformer::new()),
             cursor_offset: 0,
             is_dirty: true,
+            status: EngineStatus::Ready,
             grep_state: GrepSearchState::default(),
             grep_receiver: None,
             grep_thread: None,
             shared_picker,
             shared_frecency,
         }
+    }
+
+    pub fn status(&self) -> &EngineStatus {
+        &self.status
+    }
+
+    pub fn set_status(&mut self, status: EngineStatus) {
+        self.status = status;
     }
 
     pub fn open_file<P: AsRef<Path>>(&mut self, path: P) -> Result<()> {
@@ -89,7 +113,7 @@ impl FileEngine {
         let capacity = if self.retained_capacity > 0 {
             self.retained_capacity
         } else {
-            64 * 1024
+            crate::config::DEFAULT_ENGINE_BUFFER_CAPACITY
         };
         let buff_file = BufferedFile::new(file, capacity);
         let file_view = BufferedFileView::new_at(buff_file, 0, offset)?;
@@ -98,6 +122,7 @@ impl FileEngine {
         self.file_path = Some(path_buf);
         self.cursor_offset = offset;
         self.is_dirty = true;
+        self.status = EngineStatus::Ready;
         Ok(())
     }
 
@@ -121,7 +146,15 @@ impl FileEngine {
             let start_offset = fv.viewport_start_offset();
             if self.is_dirty || self.transformer.line_count() == 0 {
                 let bytes = fv.active_bytes();
-                self.transformer.transform(bytes, cols, start_offset);
+                let _ = crate::transformer::ViewTransformer::transform(
+                    &mut self.transformer,
+                    bytes,
+                    cols,
+                    start_offset,
+                    self.cursor_offset,
+                    &self.grep_state.matches,
+                    self.grep_state.active_match_index,
+                );
                 self.is_dirty = false;
             }
         }
@@ -147,6 +180,9 @@ impl FileEngine {
         self.grep_state.is_searching = false;
         self.grep_state.cancel_token = None;
         self.grep_receiver = None;
+        if matches!(self.status, EngineStatus::Searching { .. }) {
+            self.status = EngineStatus::Ready;
+        }
     }
 
     pub fn start_search(
@@ -179,6 +215,7 @@ impl FileEngine {
         self.grep_state.query = query.clone();
         self.grep_state.is_searching = true;
         self.grep_state.error = None;
+        self.status = EngineStatus::Searching { query: query.clone() };
 
         let (tx, rx) = std::sync::mpsc::channel();
         self.grep_receiver = Some(rx);
@@ -210,10 +247,12 @@ impl FileEngine {
                         self.grep_state.has_more_forward = result.has_more_forward;
                         self.grep_state.has_more_backward = result.has_more_backward;
                         self.grep_state.is_searching = false;
+                        self.status = EngineStatus::Ready;
                     }
                     Err(e) => {
                         self.grep_state.error = Some(e.to_string());
                         self.grep_state.is_searching = false;
+                        self.status = EngineStatus::ErrorBanner(e.to_string());
                     }
                 }
                 self.grep_receiver = None;
@@ -233,72 +272,20 @@ impl FileEngine {
         rows: usize,
     ) -> Result<()> {
         match signal {
-            EngineSignal::Quit => {
-                self.cancel_and_join_search();
-            }
-            EngineSignal::MarkDirty => {
-                self.is_dirty = true;
-            }
-            EngineSignal::LoadFile(path) => {
-                self.open_file(path)?;
-            }
-            EngineSignal::LoadFileAtOffset(path, offset) => {
-                self.open_file_at_offset(path, offset)?;
-            }
+            EngineSignal::Quit => self.cancel_and_join_search(),
+            EngineSignal::MarkDirty => self.is_dirty = true,
+            EngineSignal::LoadFile(path) => self.open_file(path)?,
+            EngineSignal::LoadFileAtOffset(path, offset) => self.open_file_at_offset(path, offset)?,
             EngineSignal::ToggleViewMode => {
                 let next_mode = self.view_mode.next();
                 self.set_view_mode(next_mode);
             }
-            EngineSignal::SetViewMode(mode) => {
-                self.set_view_mode(mode);
-            }
-            EngineSignal::RequestSlide {
-                row_delta,
-                byte_delta,
-            } => {
-                let allow_reload = !self.grep_state.is_searching;
-                if let Some(ref mut fv) = self.file_view {
-                    if cols > 0 && rows > 0 {
-                        fv.resize(cols, rows);
-                    }
-                    let slid = fv.slide_view_by_rows(row_delta, cols, allow_reload)?;
-                    if slid {
-                        self.cursor_offset = (self.cursor_offset as i64 + byte_delta)
-                            .clamp(0, fv.file_size().unwrap_or(0) as i64)
-                            as u64;
-                        self.is_dirty = true;
-                    }
-                }
+            EngineSignal::SetViewMode(mode) => self.set_view_mode(mode),
+            EngineSignal::RequestSlide { row_delta, byte_delta } => {
+                self.handle_slide_signal(row_delta, byte_delta, cols, rows)?;
             }
             EngineSignal::JumpToOffset(target_offset) => {
-                if let Some(ref mut fv) = self.file_view {
-                    if cols > 0 && rows > 0 {
-                        fv.resize(cols, rows);
-                    }
-                    let file_len = fv.file_size().unwrap_or(0);
-                    if file_len == 0 {
-                        self.cursor_offset = 0;
-                        return Ok(());
-                    }
-
-                    let clamped_target = target_offset.min(file_len.saturating_sub(1));
-                    let current_abs_start = fv.viewport_start_offset();
-                    let current_abs_end = fv.viewport_end_offset();
-
-                    if clamped_target >= current_abs_start && clamped_target < current_abs_end {
-                        self.cursor_offset = clamped_target;
-                    } else if cols > 0 {
-                        let target_row = clamped_target / cols as u64;
-                        let current_row = current_abs_start / cols as u64;
-                        let row_delta = target_row as i64 - current_row as i64;
-
-                        fv.slide_view_by_rows(row_delta, cols, !self.grep_state.is_searching)?;
-                        self.cursor_offset = clamped_target;
-                    } else {
-                        self.cursor_offset = clamped_target;
-                    }
-                    self.is_dirty = true;
-                }
+                self.handle_jump_signal(target_offset, cols, rows)?;
             }
             EngineSignal::JumpToBufferTop => {
                 if let Some(ref fv) = self.file_view {
@@ -313,9 +300,62 @@ impl FileEngine {
                     self.handle_signal(EngineSignal::JumpToOffset(target), cols, rows)?;
                 }
             }
-            EngineSignal::CancelSearch => {
-                self.cancel_and_join_search();
+            _ => self.handle_search_signal(signal)?,
+        }
+        Ok(())
+    }
+
+    fn handle_slide_signal(&mut self, row_delta: i64, byte_delta: i64, cols: usize, rows: usize) -> Result<()> {
+        let allow_reload = !self.grep_state.is_searching;
+        if let Some(ref mut fv) = self.file_view {
+            if cols > 0 && rows > 0 {
+                fv.resize(cols, rows);
             }
+            let max_cursor = fv.file_size().unwrap_or(0).saturating_sub(1);
+            let slide_bytes = row_delta * cols as i64;
+            let slid = fv.slide_view_by_bytes(slide_bytes, allow_reload)?;
+            if slid {
+                if byte_delta >= 0 {
+                    self.cursor_offset = self.cursor_offset.saturating_add(byte_delta as u64).min(max_cursor);
+                } else {
+                    self.cursor_offset = self.cursor_offset.saturating_sub(byte_delta.unsigned_abs());
+                }
+                self.is_dirty = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_jump_signal(&mut self, target_offset: u64, cols: usize, rows: usize) -> Result<()> {
+        if let Some(ref mut fv) = self.file_view {
+            if cols > 0 && rows > 0 {
+                fv.resize(cols, rows);
+            }
+            let file_len = fv.file_size().unwrap_or(0);
+            if file_len == 0 {
+                self.cursor_offset = 0;
+                return Ok(());
+            }
+
+            let clamped_target = target_offset.min(file_len.saturating_sub(1));
+            let current_abs_start = fv.viewport_start_offset();
+            let current_abs_end = fv.viewport_end_offset();
+
+            if clamped_target >= current_abs_start && clamped_target < current_abs_end {
+                self.cursor_offset = clamped_target;
+            } else {
+                let target_view_start = self.transformer.align_to_row_start(clamped_target, cols);
+                fv.set_viewport_start(target_view_start)?;
+                self.cursor_offset = clamped_target;
+            }
+            self.is_dirty = true;
+        }
+        Ok(())
+    }
+
+    fn handle_search_signal(&mut self, signal: EngineSignal) -> Result<()> {
+        if signal == EngineSignal::CancelSearch {
+            self.cancel_and_join_search();
         }
         Ok(())
     }
@@ -374,7 +414,7 @@ mod tests {
         engine.set_view_mode(ViewMode::PlainText);
         assert!(engine.is_dirty);
         assert_eq!(engine.view_mode, ViewMode::PlainText);
-        assert_eq!(engine.transformer.id(), "core.plain_text");
+        assert_eq!(engine.transformer.id(), crate::config::TRANSFORMER_ID_PLAIN_TEXT);
     }
 
     #[test]
@@ -544,5 +584,105 @@ mod tests {
         assert_eq!(engine.cursor_offset, 9);
 
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_gg_jump_to_top_unaligned_viewport() {
+        let root = std::env::temp_dir();
+        let content = vec![b'D'; 200];
+        let path = create_test_file("engine_test_gg_unaligned.txt", &content);
+
+        let mut engine = FileEngine::new(root, 1024);
+        engine.open_file_at_offset(&path, 10).unwrap();
+
+        let fv = engine.file_view.as_ref().unwrap();
+        assert_eq!(fv.viewport_start_offset(), 10);
+
+        // Execute gg jump to offset 0
+        engine
+            .handle_signal(EngineSignal::JumpToOffset(0), 16, 4)
+            .unwrap();
+
+        let fv = engine.file_view.as_ref().unwrap();
+        assert_eq!(fv.viewport_start_offset(), 0);
+        assert_eq!(engine.cursor_offset, 0);
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_eof_slide_clamping_boundary() {
+        let root = std::env::temp_dir();
+        let content = vec![b'E'; 100];
+        let path = create_test_file("engine_test_eof_clamping.txt", &content);
+
+        let mut engine = FileEngine::new(root, 1024);
+        engine.open_file(&path).unwrap();
+
+        // Jump to last byte
+        engine
+            .handle_signal(EngineSignal::JumpToOffset(99), 16, 4)
+            .unwrap();
+        assert_eq!(engine.cursor_offset, 99);
+
+        // Attempt sliding forward past EOF
+        engine
+            .handle_signal(
+                EngineSignal::RequestSlide {
+                    row_delta: 1,
+                    byte_delta: 1,
+                },
+                16,
+                4,
+            )
+            .unwrap();
+
+        assert_eq!(engine.cursor_offset, 99);
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_engine_status_default_and_transitions() {
+        let root = std::env::temp_dir();
+        let mut engine = FileEngine::new(root, 1024);
+
+        assert_eq!(EngineStatus::default(), EngineStatus::Ready);
+        assert_eq!(engine.status(), &EngineStatus::Ready);
+
+        engine.set_status(EngineStatus::Loading { target_offset: 100 });
+        assert_eq!(engine.status(), &EngineStatus::Loading { target_offset: 100 });
+
+        engine.set_status(EngineStatus::Searching { query: "foo".to_string() });
+        assert_eq!(engine.status(), &EngineStatus::Searching { query: "foo".to_string() });
+
+        engine.set_status(EngineStatus::ErrorBanner("test error".to_string()));
+        assert_eq!(engine.status(), &EngineStatus::ErrorBanner("test error".to_string()));
+
+        engine.set_status(EngineStatus::Ready);
+        assert_eq!(engine.status(), &EngineStatus::Ready);
+    }
+
+    #[test]
+    fn test_exabyte_cursor_offset_arithmetic() {
+        let root = std::env::temp_dir();
+        let mut engine = FileEngine::new(root, 1024);
+
+        // Set cursor offset exceeding i64::MAX (9.22 Exabytes)
+        let exabyte_offset: u64 = 10_000_000_000_000_000_000;
+        engine.cursor_offset = exabyte_offset;
+
+        // Perform forward slide without wrapping to 0
+        engine.cursor_offset = engine.cursor_offset.saturating_add(100);
+        assert_eq!(engine.cursor_offset, exabyte_offset + 100);
+
+        // Perform backward slide
+        engine.cursor_offset = engine.cursor_offset.saturating_sub(50);
+        assert_eq!(engine.cursor_offset, exabyte_offset + 50);
+
+        // Test saturating sub at 0
+        engine.cursor_offset = 10;
+        engine.cursor_offset = engine.cursor_offset.saturating_sub(100);
+        assert_eq!(engine.cursor_offset, 0);
     }
 }

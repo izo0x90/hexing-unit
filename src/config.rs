@@ -1,4 +1,67 @@
 use crate::buffered_file::ByteCategory;
+pub mod layout_consts {
+    pub const WORST_CASE_CHARS_PER_ROW_MULT: usize = 4;
+    pub const CHARS_PER_HEX_BYTE: u16 = 2;
+    pub const BORDER_CHARS_COUNT: u16 = 2;
+
+    pub const ADDRESS_SEPARATOR_WIDTH_CHAR: u16 = 1;
+    pub const ADDRESS_SECTION_WIDTH_CHAR: u16 = 16;
+    pub const ADDRESS_SECTION_COUNT: u16 = 2;
+    pub const ADDRESS_WIDTH_CHAR: u16 =
+        (ADDRESS_SECTION_WIDTH_CHAR * ADDRESS_SECTION_COUNT)
+            + ADDRESS_SEPARATOR_WIDTH_CHAR * (ADDRESS_SECTION_COUNT - 1)
+            + BORDER_CHARS_COUNT;
+
+    pub const HEX_VIEW_SEPARATOR_WIDTH_CHAR: u16 = 1;
+    pub const HEX_VIEW_SECTION_WIDTH_BYTES: u16 = 2;
+    pub const HEX_VIEW_SECTION_WIDTH_CHAR: u16 = HEX_VIEW_SECTION_WIDTH_BYTES * CHARS_PER_HEX_BYTE;
+
+    // View margins & overhead heights
+    pub const UI_HEADER_HEIGHT: u16 = 1;
+    pub const UI_FOOTER_HEIGHT: u16 = 1;
+    pub const BLOCK_VERTICAL_OVERHEAD: u16 = 2; // Border top + bottom lines
+    pub const BLOCK_HORIZONTAL_OVERHEAD: u16 = 2; // Border left + right columns
+
+    // Hex view formatting
+    pub const HEX_SECTION_SEPARATOR: &str = "-";
+
+    pub const GRID_DIVISION_FACTOR: u16 = 3;
+    pub const HEX_COL_WIDTH_FACTOR: u16 = 2;
+    pub const BYTES_PER_CHAR_FACTOR: u16 = 2;
+    pub const HEADER_HEIGHT_LINES: u16 = 1;
+    pub const FOOTER_HEIGHT_LINES: u16 = 1;
+    pub const FIRST_MATCH_INDEX: usize = 1;
+
+    pub const HEX_BYTE_STR_STRIDE: usize = 2;
+    pub const PLAIN_TEXT_LINE_NUM_WIDTH: usize = 8;
+    pub const LARGE_LAYOUT_BREAKPOINT: u16 = 95;
+    pub const MEDIUM_LAYOUT_BREAKPOINT: u16 = 65;
+
+    /// The absolute minimum number of file bytes displayed per line.
+    /// Prevents layout collapse and division-by-zero on ultra-narrow terminal screens.
+    pub const MIN_BYTES_PER_LINE: usize = 8;
+
+    pub const SYMBOL_CHARS_PER_BYTE: u16 = 1;
+    pub const SAMPLE_RECT_DIMENSION: u16 = 100;
+    pub const MAX_CANDIDATE_BYTES_PER_LINE: usize = 1024;
+    pub const PREVIEW_ADDRESS_WIDTH: u16 = 16;
+    pub const PREVIEW_STRIDE_PER_BYTE: u16 = 4;
+    pub const PREVIEW_HEX_OFFSET_X: u16 = 18;
+    pub const PREVIEW_SEP1_WIDTH: u16 = 2;
+    pub const PREVIEW_SEP2_WIDTH: u16 = 2;
+    pub const FINDER_PREVIEW_COLUMN_DIVISOR: usize = 4;
+    pub const FINDER_PREVIEW_SEPARATOR_STRIDE: u16 = 3;
+
+    pub const MULTI_KEY_TIMEOUT_MS: u64 = 500;
+    pub const ANIMATION_TICK_RATE_MS: u64 = 30;
+    pub const IDLE_LOOP_SLEEP_MS: u64 = 1;
+    pub const EVENT_POLL_TIMEOUT_MS: u64 = 5;
+
+    pub const DEFAULT_LAYOUT_COLS: usize = 16;
+    pub const DEFAULT_LAYOUT_ROWS: usize = 24;
+    pub const DRAW_ROWS_PADDING: usize = 4;
+    pub const UTF8_ENCODE_BUFFER_LEN: usize = 4;
+}
 use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::style::{Color, Style};
 use std::collections::HashMap;
@@ -8,6 +71,63 @@ use std::path::Path;
 
 pub const HEX_RADIX: u32 = 16;
 pub const SEARCH_PREVIEW_PADDING: usize = 60;
+
+pub const BYTES_PER_KB: u64 = 1024;
+pub const BYTES_PER_MB: u64 = BYTES_PER_KB * BYTES_PER_KB;
+pub const BYTES_PER_GB: u64 = BYTES_PER_MB * BYTES_PER_KB;
+pub const BYTES_PER_TB: u64 = BYTES_PER_GB * BYTES_PER_KB;
+
+pub const DEFAULT_FREE_MEM_PERCENTAGE: f64 = 0.50;
+pub const FALLBACK_FREE_MEM_LIMIT: u64 = 256 * BYTES_PER_MB;
+pub const MIN_SENSIBLE_BUFFER_SIZE: u64 = BYTES_PER_MB;
+pub const DEFAULT_LINE_LEN: usize = 140;
+pub const FALLBACK_TERMINAL_WIDTH: u16 = 80;
+pub const FALLBACK_TERMINAL_HEIGHT: u16 = 24;
+pub const DEFAULT_THEME_PATH: &str = "./assets/shades_of_purple.vim";
+pub const DEFAULT_MCP_COLS: usize = 16;
+pub const DEFAULT_MCP_ROWS: usize = 24;
+pub const DEFAULT_ENGINE_BUFFER_CAPACITY: usize = 64 * BYTES_PER_KB as usize;
+
+pub const HEX_CHAR_DIVISOR: usize = 4;
+pub const HEX_ESCAPE_LOOKAHEAD: usize = 3;
+pub const HEX_ESCAPE_BYTE_LEN: usize = 4;
+
+pub const PERCENT_FULL: u16 = 100;
+pub const DEFAULT_FUZZY_SEARCH_LIMIT: usize = 100;
+pub const PICKER_RECT_WIDTH: u16 = 85;
+pub const PICKER_RECT_HEIGHT: u16 = 80;
+pub const PICKER_INPUT_HEIGHT: u16 = 3;
+pub const PICKER_PREVIEW_SPLIT: u16 = 45;
+
+pub const RNG_MULT: u64 = 6364136223846793005;
+pub const RNG_ADD: u64 = 1442695040888963407;
+pub const DEFAULT_RNG_SEED: u64 = 1337;
+
+pub const COLOR_SPLASH: (u8, u8, u8) = (180, 230, 255);
+pub const COLOR_FLOW: (u8, u8, u8) = (0, 210, 255);
+pub const COLOR_RAIN: (u8, u8, u8) = (70, 130, 180);
+pub const COLOR_POOL_SURFACE: (u8, u8, u8) = (0, 190, 255);
+pub const COLOR_POOL_SHALLOW: (u8, u8, u8) = (0, 110, 210);
+pub const COLOR_POOL_MID: (u8, u8, u8) = (0, 60, 140);
+pub const COLOR_POOL_DEEP: (u8, u8, u8) = (10, 25, 75);
+pub const COLOR_GUIDE_FG: (u8, u8, u8) = (255, 255, 255);
+pub const COLOR_GUIDE_BG: (u8, u8, u8) = (20, 35, 65);
+
+pub const GLOW_BOOST_MAX: u16 = 75;
+pub const SPAWN_CHANCE_DIVISOR: u32 = 12;
+pub const FLICKER_INTERVAL: u64 = 4;
+pub const HEX_NUM_DIGITS: u32 = 10;
+pub const MAX_SPLASH_COUNT: u32 = 3;
+pub const SPLASH_RANGE_X: u32 = 100;
+pub const SPLASH_RANGE_Y: u32 = 80;
+
+pub const TRANSFORMER_ID_HEX_SYMBOL: &str = "core.hex_symbol";
+pub const TRANSFORMER_ID_PLAIN_TEXT: &str = "core.plain_text";
+pub const PANE_ID_ADDRESS: &str = "address";
+pub const PANE_ID_HEX: &str = "hex";
+pub const PANE_ID_SYMBOL: &str = "symbol";
+pub const PANE_ID_LINE_NUM: &str = "line_num";
+pub const PANE_ID_CONTENT: &str = "content";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ViewMode {
@@ -218,31 +338,7 @@ impl Theme {
     }
 
     pub fn from_file<P: AsRef<Path>>(path: P) -> io::Result<Self> {
-        let file = File::open(path)?;
-        let lines = io::BufRead::lines(BufReader::new(file));
-        let mut style_mapping = HashMap::new();
-
-        for line_or_err in lines {
-            let line = line_or_err?;
-            let mut fragments = line.split_whitespace();
-            match fragments.next() {
-                Some(Self::HIGHLIGHT_CMD_STR) => (),
-                _ => continue,
-            }
-            let name = match fragments.next() {
-                Some(name) => name,
-                _ => continue,
-            };
-
-            let values: HashMap<String, String> = fragments
-                .filter_map(|token| match token.split_once("=") {
-                    Some((key, value)) => Some((key.to_string(), value.to_string())),
-                    _ => None,
-                })
-                .collect();
-
-            style_mapping.insert(name.to_lowercase(), values);
-        }
+        let style_mapping = Self::parse_vim_theme_file(path)?;
 
         let get_color = |group: &str, key: &str| -> Option<Color> {
             let val = style_mapping.get(group)?.get(key)?;
@@ -291,6 +387,63 @@ impl Theme {
             inc_search: inc_search_style,
         })
     }
+
+    fn parse_vim_theme_file<P: AsRef<Path>>(
+        path: P,
+    ) -> io::Result<HashMap<String, HashMap<String, String>>> {
+        let file = File::open(path)?;
+        let lines = io::BufRead::lines(BufReader::new(file));
+        let mut style_mapping = HashMap::new();
+
+        for line_or_err in lines {
+            let line = line_or_err?;
+            let mut fragments = line.split_whitespace();
+            match fragments.next() {
+                Some(Self::HIGHLIGHT_CMD_STR) => (),
+                _ => continue,
+            }
+            let name = match fragments.next() {
+                Some(name) => name,
+                _ => continue,
+            };
+
+            let values: HashMap<String, String> = fragments
+                .filter_map(|token| match token.split_once("=") {
+                    Some((key, value)) => Some((key.to_string(), value.to_string())),
+                    _ => None,
+                })
+                .collect();
+
+            style_mapping.insert(name.to_lowercase(), values);
+        }
+
+        Ok(style_mapping)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewKeyBindings {
+    pub view_id: String,
+    pub mappings: HashMap<(KeyCode, KeyModifiers), AppAction>,
+}
+
+impl ViewKeyBindings {
+    pub fn new(view_id: impl Into<String>) -> Self {
+        Self {
+            view_id: view_id.into(),
+            mappings: HashMap::new(),
+        }
+    }
+
+    pub fn register(&mut self, code: KeyCode, mods: KeyModifiers, action: AppAction) {
+        let (norm_code, norm_mods) = KeyBindings::normalize_key_event(code, mods);
+        self.mappings.insert((norm_code, norm_mods), action);
+    }
+
+    pub fn resolve(&self, code: KeyCode, mods: KeyModifiers) -> Option<AppAction> {
+        let (norm_code, norm_mods) = KeyBindings::normalize_key_event(code, mods);
+        self.mappings.get(&(norm_code, norm_mods)).cloned()
+    }
 }
 
 pub struct KeyBindings {
@@ -299,174 +452,84 @@ pub struct KeyBindings {
 
 impl Default for KeyBindings {
     fn default() -> Self {
-        let mut map = HashMap::new();
-        let n = InputMode::Normal;
-        let i = InputMode::Insert;
-
-        // Normal mode mappings
-        map.insert(
-            (n, vec![(KeyCode::Char('h'), KeyModifiers::NONE)]),
-            AppAction::MoveCursorLeft,
-        );
-        map.insert(
-            (n, vec![(KeyCode::Char('l'), KeyModifiers::NONE)]),
-            AppAction::MoveCursorRight,
-        );
-        map.insert(
-            (n, vec![(KeyCode::Char('k'), KeyModifiers::NONE)]),
-            AppAction::MoveCursorUp,
-        );
-        map.insert(
-            (n, vec![(KeyCode::Char('j'), KeyModifiers::NONE)]),
-            AppAction::MoveCursorDown,
-        );
-
-        // Arrow navigation mappings (Normal Mode)
-        map.insert(
-            (n, vec![(KeyCode::Left, KeyModifiers::NONE)]),
-            AppAction::MoveCursorLeft,
-        );
-        map.insert(
-            (n, vec![(KeyCode::Right, KeyModifiers::NONE)]),
-            AppAction::MoveCursorRight,
-        );
-        map.insert(
-            (n, vec![(KeyCode::Up, KeyModifiers::NONE)]),
-            AppAction::MoveCursorUp,
-        );
-        map.insert(
-            (n, vec![(KeyCode::Down, KeyModifiers::NONE)]),
-            AppAction::MoveCursorDown,
-        );
-
-        map.insert(
-            (n, vec![(KeyCode::Char('d'), KeyModifiers::CONTROL)]),
-            AppAction::ScrollDownPage,
-        );
-        map.insert(
-            (n, vec![(KeyCode::Char('u'), KeyModifiers::CONTROL)]),
-            AppAction::ScrollUpPage,
-        );
-
-        // Map gg to ScrollToTop
-        map.insert(
-            (
-                n,
-                vec![
-                    (KeyCode::Char('g'), KeyModifiers::NONE),
-                    (KeyCode::Char('g'), KeyModifiers::NONE),
-                ],
-            ),
-            AppAction::ScrollToTop,
-        );
-        map.insert(
-            (n, vec![(KeyCode::Char('G'), KeyModifiers::SHIFT)]),
-            AppAction::ScrollToBottom,
-        );
-
-        // Map gb to JumpToBufferTop
-        map.insert(
-            (
-                n,
-                vec![
-                    (KeyCode::Char('g'), KeyModifiers::NONE),
-                    (KeyCode::Char('b'), KeyModifiers::NONE),
-                ],
-            ),
-            AppAction::JumpToBufferTop,
-        );
-
-        // Map gB to JumpToBufferBottom
-        map.insert(
-            (
-                n,
-                vec![
-                    (KeyCode::Char('g'), KeyModifiers::NONE),
-                    (KeyCode::Char('B'), KeyModifiers::SHIFT),
-                ],
-            ),
-            AppAction::JumpToBufferBottom,
-        );
-
-        map.insert(
-            (n, vec![(KeyCode::Char('q'), KeyModifiers::NONE)]),
-            AppAction::Quit,
-        );
-        map.insert(
-            (n, vec![(KeyCode::Char('v'), KeyModifiers::NONE)]),
-            AppAction::ToggleViewMode,
-        );
-        map.insert(
-            (n, vec![(KeyCode::Char('p'), KeyModifiers::CONTROL)]),
-            AppAction::ToggleFuzzyFinder,
-        );
-        map.insert(
-            (n, vec![(KeyCode::Enter, KeyModifiers::NONE)]),
-            AppAction::ConfirmSelection,
-        );
-        map.insert(
-            (n, vec![(KeyCode::Char('/'), KeyModifiers::NONE)]),
-            AppAction::Search,
-        );
-        map.insert(
-            (n, vec![(KeyCode::Char('n'), KeyModifiers::NONE)]),
-            AppAction::NextMatch,
-        );
-        map.insert(
-            (n, vec![(KeyCode::Char('N'), KeyModifiers::SHIFT)]),
-            AppAction::PrevMatch,
-        );
-        map.insert(
-            (
-                n,
-                vec![
-                    (KeyCode::Char('g'), KeyModifiers::NONE),
-                    (KeyCode::Char('/'), KeyModifiers::NONE),
-                ],
-            ),
-            AppAction::ToggleMatchesPicker,
-        );
-        map.insert(
-            (n, vec![(KeyCode::Char('c'), KeyModifiers::CONTROL)]),
-            AppAction::CancelSearch,
-        );
-        map.insert(
-            (n, vec![(KeyCode::Esc, KeyModifiers::NONE)]),
-            AppAction::DismissFinder,
-        );
-
-        // Insert mode mappings
-        map.insert(
-            (i, vec![(KeyCode::Char('c'), KeyModifiers::CONTROL)]),
-            AppAction::CancelSearch,
-        );
-        map.insert(
-            (i, vec![(KeyCode::Esc, KeyModifiers::NONE)]),
-            AppAction::DismissFinder,
-        );
-        map.insert(
-            (i, vec![(KeyCode::Enter, KeyModifiers::NONE)]),
-            AppAction::ConfirmSelection,
-        );
-        map.insert(
-            (i, vec![(KeyCode::Char('n'), KeyModifiers::CONTROL)]),
-            AppAction::MoveCursorDown,
-        );
-        map.insert(
-            (i, vec![(KeyCode::Char('p'), KeyModifiers::CONTROL)]),
-            AppAction::MoveCursorUp,
-        );
-        map.insert(
-            (i, vec![(KeyCode::Down, KeyModifiers::NONE)]),
-            AppAction::MoveCursorDown,
-        );
-        map.insert(
-            (i, vec![(KeyCode::Up, KeyModifiers::NONE)]),
-            AppAction::MoveCursorUp,
-        );
-
-        Self { mappings: map }
+        Self {
+            mappings: build_default_key_mappings(),
+        }
     }
+}
+
+fn build_default_key_mappings(
+) -> HashMap<(InputMode, Vec<(KeyCode, KeyModifiers)>), AppAction> {
+    let mut map = HashMap::new();
+    populate_normal_nav_keys(&mut map);
+    populate_normal_action_keys(&mut map);
+    populate_insert_mode_keys(&mut map);
+    map
+}
+
+#[allow(clippy::type_complexity)]
+fn populate_normal_nav_keys(
+    map: &mut HashMap<(InputMode, Vec<(KeyCode, KeyModifiers)>), AppAction>,
+) {
+    let n = InputMode::Normal;
+    map.insert((n, vec![(KeyCode::Char('h'), KeyModifiers::NONE)]), AppAction::MoveCursorLeft);
+    map.insert((n, vec![(KeyCode::Char('l'), KeyModifiers::NONE)]), AppAction::MoveCursorRight);
+    map.insert((n, vec![(KeyCode::Char('k'), KeyModifiers::NONE)]), AppAction::MoveCursorUp);
+    map.insert((n, vec![(KeyCode::Char('j'), KeyModifiers::NONE)]), AppAction::MoveCursorDown);
+    map.insert((n, vec![(KeyCode::Left, KeyModifiers::NONE)]), AppAction::MoveCursorLeft);
+    map.insert((n, vec![(KeyCode::Right, KeyModifiers::NONE)]), AppAction::MoveCursorRight);
+    map.insert((n, vec![(KeyCode::Up, KeyModifiers::NONE)]), AppAction::MoveCursorUp);
+    map.insert((n, vec![(KeyCode::Down, KeyModifiers::NONE)]), AppAction::MoveCursorDown);
+    map.insert((n, vec![(KeyCode::Char('d'), KeyModifiers::CONTROL)]), AppAction::ScrollDownPage);
+    map.insert((n, vec![(KeyCode::Char('u'), KeyModifiers::CONTROL)]), AppAction::ScrollUpPage);
+    map.insert(
+        (n, vec![(KeyCode::Char('g'), KeyModifiers::NONE), (KeyCode::Char('g'), KeyModifiers::NONE)]),
+        AppAction::ScrollToTop,
+    );
+    map.insert((n, vec![(KeyCode::Char('G'), KeyModifiers::SHIFT)]), AppAction::ScrollToBottom);
+    map.insert(
+        (n, vec![(KeyCode::Char('g'), KeyModifiers::NONE), (KeyCode::Char('b'), KeyModifiers::NONE)]),
+        AppAction::JumpToBufferTop,
+    );
+    map.insert(
+        (n, vec![(KeyCode::Char('g'), KeyModifiers::NONE), (KeyCode::Char('B'), KeyModifiers::SHIFT)]),
+        AppAction::JumpToBufferBottom,
+    );
+}
+
+#[allow(clippy::type_complexity)]
+fn populate_normal_action_keys(
+    map: &mut HashMap<(InputMode, Vec<(KeyCode, KeyModifiers)>), AppAction>,
+) {
+    let n = InputMode::Normal;
+    map.insert((n, vec![(KeyCode::Char('q'), KeyModifiers::NONE)]), AppAction::Quit);
+    map.insert((n, vec![(KeyCode::Char('v'), KeyModifiers::NONE)]), AppAction::ToggleViewMode);
+    map.insert((n, vec![(KeyCode::Char('p'), KeyModifiers::CONTROL)]), AppAction::ToggleFuzzyFinder);
+    map.insert((n, vec![(KeyCode::Enter, KeyModifiers::NONE)]), AppAction::ConfirmSelection);
+    map.insert((n, vec![(KeyCode::Char('/'), KeyModifiers::NONE)]), AppAction::Search);
+    map.insert((n, vec![(KeyCode::Char('n'), KeyModifiers::NONE)]), AppAction::NextMatch);
+    map.insert((n, vec![(KeyCode::Char('N'), KeyModifiers::SHIFT)]), AppAction::PrevMatch);
+    map.insert(
+        (n, vec![(KeyCode::Char('g'), KeyModifiers::NONE), (KeyCode::Char('/'), KeyModifiers::NONE)]),
+        AppAction::ToggleMatchesPicker,
+    );
+    map.insert((n, vec![(KeyCode::Char('c'), KeyModifiers::CONTROL)]), AppAction::CancelSearch);
+    map.insert((n, vec![(KeyCode::Esc, KeyModifiers::NONE)]), AppAction::DismissFinder);
+}
+
+#[allow(clippy::type_complexity)]
+fn populate_insert_mode_keys(
+    map: &mut HashMap<(InputMode, Vec<(KeyCode, KeyModifiers)>), AppAction>,
+) {
+    let i = InputMode::Insert;
+    map.insert((i, vec![(KeyCode::Char('c'), KeyModifiers::CONTROL)]), AppAction::CancelSearch);
+    map.insert((i, vec![(KeyCode::Esc, KeyModifiers::NONE)]), AppAction::DismissFinder);
+    map.insert((i, vec![(KeyCode::Enter, KeyModifiers::NONE)]), AppAction::ConfirmSelection);
+    map.insert((i, vec![(KeyCode::Char('n'), KeyModifiers::CONTROL)]), AppAction::MoveCursorDown);
+    map.insert((i, vec![(KeyCode::Char('p'), KeyModifiers::CONTROL)]), AppAction::MoveCursorUp);
+    map.insert((i, vec![(KeyCode::Down, KeyModifiers::NONE)]), AppAction::MoveCursorDown);
+    map.insert((i, vec![(KeyCode::Up, KeyModifiers::NONE)]), AppAction::MoveCursorUp);
+    map.insert((i, vec![(KeyCode::Backspace, KeyModifiers::NONE)]), AppAction::Backspace);
 }
 
 impl KeyBindings {
@@ -549,8 +612,12 @@ impl KeyBindings {
             }
         }
 
-        // Step 2: Direct lookup in mappings
-        let exact_match = self.mappings.get(&(mode, seq.to_vec())).copied();
+        // Step 2: Direct lookup in mappings without heap allocations
+        let exact_match = self
+            .mappings
+            .iter()
+            .find(|((m, k), _)| *m == mode && k.as_slice() == seq)
+            .map(|(_, &action)| action);
 
         // Step 3: Prefix scanning
         let is_prefix = self
@@ -1034,5 +1101,29 @@ mod tests {
         let seq_esc = vec![(KeyCode::Esc, KeyModifiers::NONE)];
         let res_esc = bindings.resolve_sequence(InputMode::Insert, &seq_esc);
         assert_eq!(res_esc, SequenceResult::Complete(AppAction::DismissFinder));
+    }
+
+    #[test]
+    fn test_transformer_and_pane_constants() {
+        assert_eq!(TRANSFORMER_ID_HEX_SYMBOL, "core.hex_symbol");
+        assert_eq!(TRANSFORMER_ID_PLAIN_TEXT, "core.plain_text");
+        assert_eq!(PANE_ID_ADDRESS, "address");
+        assert_eq!(PANE_ID_HEX, "hex");
+        assert_eq!(PANE_ID_SYMBOL, "symbol");
+        assert_eq!(PANE_ID_LINE_NUM, "line_num");
+        assert_eq!(PANE_ID_CONTENT, "content");
+    }
+
+    #[test]
+    fn test_view_key_bindings_creation_and_resolution() {
+        let mut vkb = ViewKeyBindings::new("test.view");
+        assert_eq!(vkb.view_id, "test.view");
+        assert!(vkb.resolve(KeyCode::Char('j'), KeyModifiers::NONE).is_none());
+
+        vkb.register(KeyCode::Char('j'), KeyModifiers::NONE, AppAction::MoveCursorDown);
+        assert_eq!(
+            vkb.resolve(KeyCode::Char('j'), KeyModifiers::NONE),
+            Some(AppAction::MoveCursorDown)
+        );
     }
 }

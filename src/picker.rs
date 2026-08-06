@@ -1,4 +1,6 @@
-use crate::buffered_file::{BufferedFileView, classify_byte, special_chars, HexSymbolTransformer, ViewTransformer};
+
+
+use crate::buffered_file::{BufferedFileView, HexSymbolTransformer, ViewTransformer};
 use crate::config::{AppAction, PickerConfig, Theme};
 use crate::ui::{AppContext, AppSignal, Component};
 use fff_search::SharedFilePicker;
@@ -24,6 +26,10 @@ pub enum PickerItem {
         relative_display: String,
     },
     GrepMatch(crate::search::GrepMatch),
+    View {
+        id: String,
+        name: String,
+    },
 }
 
 impl PickerItem {
@@ -32,6 +38,7 @@ impl PickerItem {
         match self {
             PickerItem::File { path, .. } => base_dir.join(path),
             PickerItem::GrepMatch(m) => m.file_path.clone(),
+            PickerItem::View { .. } => base_dir.to_path_buf(),
         }
     }
 
@@ -44,13 +51,16 @@ impl PickerItem {
             PickerItem::GrepMatch(m) => {
                 format!("[0x{:08x}] {}", m.start, m.preview.trim())
             }
+            PickerItem::View { id, name } => {
+                format!("{} ({})", name, id)
+            }
         }
     }
 
     /// Returns the exact byte boundaries to highlight inside the live preview pane.
     pub fn highlight_range(&self) -> Option<(u64, u64)> {
         match self {
-            PickerItem::File { .. } => None,
+            PickerItem::File { .. } | PickerItem::View { .. } => None,
             PickerItem::GrepMatch(m) => Some((m.start, m.end)),
         }
     }
@@ -72,6 +82,7 @@ impl PickerItem {
 pub enum PickerMode {
     FileSearch,
     GrepMatches,
+    ViewSwitcher,
 }
 
 pub struct PickerComponent {
@@ -152,6 +163,35 @@ impl PickerComponent {
         }
     }
 
+    pub fn new_view_switcher(
+        available_views: &[crate::plugin::PluginDescriptor],
+        config: &PickerConfig,
+    ) -> Self {
+        let items: Vec<PickerItem> = available_views
+            .iter()
+            .map(|desc| PickerItem::View {
+                id: desc.id.clone(),
+                name: desc.name.clone(),
+            })
+            .collect();
+
+        Self {
+            query: String::new(),
+            cursor: 0,
+            items,
+            mode: PickerMode::ViewSwitcher,
+            active: true,
+            preview_mode: PreviewMode::default(),
+            preview_path: None,
+            preview_view: None,
+            preview_transformer: HexSymbolTransformer::new(),
+            file_picker: None,
+            has_more_backward: false,
+            has_more_forward: false,
+            config: config.clone(),
+        }
+    }
+
     pub fn update_search(&mut self) {
         if self.mode != PickerMode::FileSearch {
             return;
@@ -170,7 +210,7 @@ impl PickerComponent {
                     current_file: None,
                     pagination: fff_search::PaginationArgs {
                         offset: 0,
-                        limit: 100,
+                        limit: crate::config::DEFAULT_FUZZY_SEARCH_LIMIT,
                     },
                     ..Default::default()
                 },
@@ -262,49 +302,72 @@ impl PickerComponent {
         let popup_layout = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Percentage((100 - percent_y) / 2),
+                Constraint::Percentage((crate::config::PERCENT_FULL - percent_y) / 2),
                 Constraint::Percentage(percent_y),
-                Constraint::Percentage((100 - percent_y) / 2),
+                Constraint::Percentage((crate::config::PERCENT_FULL - percent_y) / 2),
             ])
             .split(r);
 
-        Layout::default()
+        let middle = popup_layout.get(1).copied().unwrap_or(r);
+
+        let horiz_layout = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([
-                Constraint::Percentage((100 - percent_x) / 2),
+                Constraint::Percentage((crate::config::PERCENT_FULL - percent_x) / 2),
                 Constraint::Percentage(percent_x),
-                Constraint::Percentage((100 - percent_x) / 2),
+                Constraint::Percentage((crate::config::PERCENT_FULL - percent_x) / 2),
             ])
-            .split(popup_layout[1])[1]
+            .split(middle);
+
+        horiz_layout.get(1).copied().unwrap_or(r)
     }
 
     pub fn render(&mut self, frame: &mut Frame, theme: &Theme, picker_config: &PickerConfig) {
-        let popup_area = Self::centered_rect(85, 80, frame.area());
+        let popup_area = Self::centered_rect(crate::config::PICKER_RECT_WIDTH, crate::config::PICKER_RECT_HEIGHT, frame.area());
         frame.render_widget(Clear, popup_area);
         let is_preview_active = popup_area.width >= picker_config.min_preview_width;
+
+        let left_split = crate::config::PICKER_PREVIEW_SPLIT;
+        let right_split = crate::config::PERCENT_FULL.saturating_sub(left_split);
 
         let columns = if is_preview_active {
             Layout::default()
                 .direction(Direction::Horizontal)
-                .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
+                .constraints([Constraint::Percentage(left_split), Constraint::Percentage(right_split)])
                 .split(popup_area)
         } else {
             Layout::default()
                 .direction(Direction::Horizontal)
-                .constraints([Constraint::Percentage(100)])
+                .constraints([Constraint::Percentage(crate::config::PERCENT_FULL)])
                 .split(popup_area)
         };
 
-        // Left Column (Search Panel)
-        let items_layout = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(3), Constraint::Min(1)])
-            .split(columns[0]);
+        if let Some(&left_rect) = columns.first() {
+            let items_layout = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(crate::config::PICKER_INPUT_HEIGHT), Constraint::Min(1)])
+                .split(left_rect);
 
-        // Search input
+            if let Some(&input_rect) = items_layout.first() {
+                self.render_search_input(frame, theme, input_rect);
+            }
+            if let Some(&results_rect) = items_layout.get(1) {
+                self.render_matches_list(frame, theme, results_rect);
+            }
+        }
+
+        if is_preview_active {
+            if let Some(&right_rect) = columns.get(1) {
+                self.render_preview_panel(frame, theme, right_rect);
+            }
+        }
+    }
+
+    fn render_search_input(&self, frame: &mut Frame, theme: &Theme, rect: Rect) {
         let search_title = match self.mode {
             PickerMode::FileSearch => "Search Files",
             PickerMode::GrepMatches => "Matches Query",
+            PickerMode::ViewSwitcher => "Switch View Mode",
         };
         let input_block = Block::bordered()
             .title(search_title)
@@ -315,12 +378,10 @@ impl PickerComponent {
         } else {
             Line::from(vec![Span::raw(&self.query), Span::styled("█", theme.title)])
         };
-        frame.render_widget(
-            Paragraph::new(input_text).block(input_block),
-            items_layout[0],
-        );
+        frame.render_widget(Paragraph::new(input_text).block(input_block), rect);
+    }
 
-        // Matches list
+    fn render_matches_list(&self, frame: &mut Frame, theme: &Theme, rect: Rect) {
         let results_title = match self.mode {
             PickerMode::FileSearch => format!("Results ({})", self.items.len()),
             PickerMode::GrepMatches => {
@@ -331,12 +392,13 @@ impl PickerComponent {
                     .saturating_sub(if self.has_more_forward { 1 } else { 0 });
                 format!("Matches ({})", actual_matches)
             }
+            PickerMode::ViewSwitcher => format!("Available Views ({})", self.items.len()),
         };
         let results_block = Block::bordered()
             .title(results_title)
             .border_style(theme.address);
-        let results_inner = results_block.inner(items_layout[1]);
-        frame.render_widget(results_block, items_layout[1]);
+        let results_inner = results_block.inner(rect);
+        frame.render_widget(results_block, rect);
 
         let visible_rows = results_inner.height as usize;
         let start_idx = if self.cursor < visible_rows {
@@ -350,207 +412,241 @@ impl PickerComponent {
             if idx >= self.items.len() {
                 break;
             }
-            let item = &self.items[idx];
-            let is_selected = idx == self.cursor;
-
-            let display_str = item.display_string();
-            let is_item_sentinel = item.is_sentinel();
-
-            let line = if is_selected {
-                let text_style = if is_item_sentinel {
-                    theme.title.bold().reversed()
-                } else {
-                    theme.title.reversed()
-                };
-                Line::from(vec![
-                    Span::styled("> ", theme.title.bold()),
-                    Span::styled(&display_str, text_style),
-                ])
-            } else {
-                let text_style = if is_item_sentinel {
-                    theme.style_null.italic()
-                } else {
-                    theme.style_other
-                };
-                Line::from(vec![
-                    Span::raw("  "),
-                    Span::styled(&display_str, text_style),
-                ])
-            };
-
             let line_rect = Rect::new(
                 results_inner.x,
                 results_inner.y + i as u16,
                 results_inner.width,
                 1,
             );
-            frame.render_widget(Paragraph::new(line), line_rect);
+            self.render_match_row(frame, theme, &self.items[idx], idx == self.cursor, line_rect);
+        }
+    }
+
+    fn render_match_row(
+        &self,
+        frame: &mut Frame,
+        theme: &Theme,
+        item: &PickerItem,
+        is_selected: bool,
+        line_rect: Rect,
+    ) {
+        let display_str = item.display_string();
+        let is_item_sentinel = item.is_sentinel();
+
+        let line = if is_selected {
+            let text_style = if is_item_sentinel {
+                theme.title.bold().reversed()
+            } else {
+                theme.title.reversed()
+            };
+            Line::from(vec![
+                Span::styled("> ", theme.title.bold()),
+                Span::styled(&display_str, text_style),
+            ])
+        } else {
+            let text_style = if is_item_sentinel {
+                theme.style_null.italic()
+            } else {
+                theme.style_other
+            };
+            Line::from(vec![
+                Span::raw("  "),
+                Span::styled(&display_str, text_style),
+            ])
+        };
+
+        frame.render_widget(Paragraph::new(line), line_rect);
+    }
+
+    fn build_preview_constraints(&self, preview_cols: usize) -> Vec<Constraint> {
+        crate::ui::compute_pane_constraints(&self.preview_transformer, preview_cols)
+    }
+
+    fn render_preview_panel(&mut self, frame: &mut Frame, theme: &Theme, rect: Rect) {
+        let title_path = self
+            .items
+            .get(self.cursor)
+            .map(|item| item.display_string())
+            .unwrap_or_default();
+        let preview_block = Block::bordered()
+            .title(format!("Hex Preview ({})", title_path))
+            .border_style(theme.title);
+
+        let preview_inner = preview_block.inner(rect);
+        frame.render_widget(preview_block, rect);
+
+        let preview_cols = if preview_inner.width > 0 {
+            self.preview_transformer
+                .calculate_cols(preview_inner.width as usize)
+                .max(1)
+        } else {
+            0
+        };
+
+        self.update_preview(preview_cols);
+
+        if let Some(ref mut preview_view) = self.preview_view {
+            let rows = preview_inner.height as usize;
+            preview_view.resize(preview_cols, rows);
+
+            let viewport_abs_start = preview_view.viewport_start_offset();
+            let _ = ViewTransformer::transform(
+                &mut self.preview_transformer,
+                preview_view.active_bytes(),
+                preview_cols,
+                viewport_abs_start,
+                viewport_abs_start,
+                &[],
+                None,
+            );
+            let line_count = self.preview_transformer.line_count();
+
+            let constraints = self.build_preview_constraints(preview_cols);
+            let data_panes = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints(constraints)
+                .split(preview_inner);
+
+            self.draw_preview_rows(
+                frame,
+                theme,
+                &data_panes,
+                rows,
+                line_count,
+            );
+        } else {
+            self.render_preview_error_message(frame, rect);
+        }
+    }
+
+    fn render_preview_error_message(&self, frame: &mut Frame, rect: Rect) {
+        let msg = if self.items.is_empty() {
+            "No files matched"
+        } else if self.preview_path.as_ref().is_some_and(|p| p.is_dir()) {
+            "Directory selected"
+        } else {
+            "Permission Denied or Unreadable"
+        };
+        let mx = rect.x + (rect.width.saturating_sub(msg.len() as u16) / 2);
+        let my = rect.y + (rect.height / 2);
+        let buf = frame.buffer_mut();
+        buf.set_string(
+            mx,
+            my,
+            msg,
+            Style::default().fg(ratatui::style::Color::Red).bold(),
+        );
+    }
+
+    fn draw_preview_rows(
+        &self,
+        frame: &mut Frame,
+        theme: &Theme,
+        data_panes: &[Rect],
+        rows: usize,
+        line_count: usize,
+    ) {
+        let buf = frame.buffer_mut();
+        let mut scratch = Vec::with_capacity(32);
+        let panes = self.preview_transformer.panes();
+
+        for (pane_idx, (_pane, pane_rect)) in panes.iter().zip(data_panes.iter()).enumerate() {
+            for line_idx in 0..rows.min(line_count) {
+                scratch.clear();
+                self.preview_transformer.fill_pane_spans(pane_idx, line_idx, theme, &mut scratch);
+                if !scratch.is_empty() {
+                    let y = pane_rect.y + line_idx as u16;
+                    crate::ui::render_pane_line(buf, y, pane_rect.x, pane_rect.width, &scratch);
+                }
+            }
+        }
+    }
+}
+
+impl PickerComponent {
+    fn handle_type_char(&mut self, c: char, ctx: &mut AppContext) -> crate::Result<bool> {
+        if self.mode == PickerMode::FileSearch {
+            self.query.push(c);
+            self.cursor = 0;
+            self.update_search();
+            self.update_preview(ctx.cols);
+            ctx.emit(AppSignal::MarkDirty);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn handle_backspace(&mut self, ctx: &mut AppContext) -> crate::Result<bool> {
+        if self.mode == PickerMode::FileSearch {
+            self.query.pop();
+            self.cursor = 0;
+            self.update_search();
+            self.update_preview(ctx.cols);
+            ctx.emit(AppSignal::MarkDirty);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn handle_cursor_move(&mut self, is_down: bool, ctx: &mut AppContext) -> crate::Result<bool> {
+        if !self.items.is_empty() {
+            let old_cursor = self.cursor;
+            if is_down {
+                self.cursor = (self.cursor + 1).min(self.items.len().saturating_sub(1));
+            } else {
+                self.cursor = self.cursor.saturating_sub(1);
+            }
+            if self.cursor != old_cursor {
+                self.update_preview(ctx.cols);
+            }
+        }
+        ctx.emit(AppSignal::MarkDirty);
+        Ok(true)
+    }
+
+    fn handle_confirm_selection(&mut self, ctx: &mut AppContext) -> crate::Result<bool> {
+        if self.items.is_empty() || self.cursor >= self.items.len() {
+            ctx.emit(AppSignal::PopLayer);
+            return Ok(true);
         }
 
-        // Right Column (Hex Preview)
-        if is_preview_active && columns.len() > 1 {
-            let title_path = self
-                .items
-                .get(self.cursor)
-                .map(|item| item.display_string())
-                .unwrap_or_default();
-            let preview_block = Block::bordered()
-                .title(format!("Hex Preview ({})", title_path))
-                .border_style(theme.title);
-
-            let preview_inner = preview_block.inner(columns[1]);
-            frame.render_widget(preview_block, columns[1]);
-
-            // Make sure the preview is updated before rendering
-            self.update_preview(16); // Trigger preview loading
-
-            if let Some(ref mut preview_view) = self.preview_view {
-                let cols = ((preview_inner
-                    .width
-                    .saturating_sub(crate::ui::layout_consts::ADDRESS_PREFIX_PADDING)
-                    / crate::ui::layout_consts::FINDER_PREVIEW_COLUMN_DIVISOR as u16)
-                    as usize)
-                    .min(16)
-                    .max(4);
-                let rows = preview_inner.height as usize;
-
-                preview_view.resize(cols, rows);
-
-                let viewport_abs_start = preview_view.viewport_start_offset();
-                self.preview_transformer.transform(preview_view.active_bytes(), cols, viewport_abs_start);
-                let line_count = self.preview_transformer.line_count();
-                let buf = frame.buffer_mut();
-
-                let highlight_range = self
-                    .items
-                    .get(self.cursor)
-                    .and_then(|item| item.highlight_range());
-
-                for r in 0..rows {
-                    if r >= line_count {
-                        break;
-                    }
-                    let y = preview_inner.y + r as u16;
-                    let start = viewport_abs_start + (r * cols) as u64;
-
-                    // 1. Draw Address
-                    let addr_str = format!("{:08x}", start);
-                    buf.set_string(preview_inner.x, y, &addr_str, theme.address);
-
-                    // Separator 1
-                    let sep_x_1 = preview_inner.x + 8;
-                    if sep_x_1 < preview_inner.x + preview_inner.width {
-                        buf.set_string(sep_x_1, y, " │", theme.separator);
-                    }
-
-                    // 2. Draw Hex bytes
-                    let hex_line = self.preview_transformer.get_pane_line(1, r).unwrap_or("");
-                    let hex_start_x = preview_inner.x + 11;
-                    for byte_idx in 0..cols {
-                        if byte_idx * 2 + 2 <= hex_line.len() {
-                            let byte_digits = &hex_line[byte_idx * 2..byte_idx * 2 + 2];
-                            if let Ok(byte_val) =
-                                u8::from_str_radix(byte_digits, crate::config::HEX_RADIX)
-                            {
-                                let category = classify_byte(byte_val);
-                                let mut style = theme.get_style(category);
-
-                                let byte_file_offset =
-                                    viewport_abs_start + (r * cols) as u64 + byte_idx as u64;
-                                let is_highlighted = if let Some((hs, he)) = highlight_range {
-                                    byte_file_offset >= hs && byte_file_offset < he
-                                } else {
-                                    false
-                                };
-
-                                if is_highlighted {
-                                    style = theme.search;
-                                }
-
-                                let bx = hex_start_x + (byte_idx as u16 * crate::ui::layout_consts::FINDER_PREVIEW_SEPARATOR_STRIDE);
-                                if bx + 2 <= preview_inner.x + preview_inner.width {
-                                    buf.set_string(bx, y, byte_digits, style);
-                                }
-                            }
-                        }
-                    }
-
-                    // Separator 2
-                    let sep_x_2 = hex_start_x
-                        + (cols as u16 * crate::ui::layout_consts::FINDER_PREVIEW_SEPARATOR_STRIDE);
-                    if sep_x_2 < preview_inner.x + preview_inner.width {
-                        buf.set_string(sep_x_2, y, "│ ", theme.separator);
-                    }
-
-                    // 3. Draw ASCII characters
-                    let str_line = self.preview_transformer.get_pane_line(2, r).unwrap_or("");
-                    let ascii_start_x = sep_x_2 + 2;
-                    let mut char_idx = 0;
-                    for ch in str_line.chars() {
-                        let ax = ascii_start_x + char_idx;
-                        if ax >= preview_inner.x + preview_inner.width {
-                            break;
-                        }
-
-                        let byte_file_offset =
-                            viewport_abs_start + (r * cols) as u64 + char_idx as u64;
-                        let is_highlighted = if let Some((hs, he)) = highlight_range {
-                            byte_file_offset >= hs && byte_file_offset < he
-                        } else {
-                            false
-                        };
-
-                        let mut b = [0; 4];
-                        let ch_str: &str = ch.encode_utf8(&mut b);
-
-                        let mut style = if ch_str == special_chars::CONTINUATION {
-                            theme.style_continuation
-                        } else if ch_str == special_chars::NULL {
-                            theme.style_null
-                        } else if ch_str == special_chars::OTHER {
-                            theme.style_other
-                        } else if ch_str == special_chars::NEWLINE
-                            || ch_str == special_chars::CR
-                            || ch_str == special_chars::TAB
-                            || ch_str == special_chars::SPACE
-                            || ch_str == special_chars::DEL
-                            || special_chars::CONTROL_PICTURES.contains(&ch_str)
-                        {
-                            theme.style_control
-                        } else if ch.is_ascii_digit() {
-                            theme.style_digit
-                        } else if ch.is_ascii_graphic() {
-                            theme.style_printable
-                        } else {
-                            theme.style_printable
-                        };
-
-                        if is_highlighted {
-                            style = theme.search;
-                        }
-
-                        buf.set_string(ax, y, ch_str, style);
-                        char_idx += 1;
-                    }
-                }
-            } else {
-                let msg = if self.items.is_empty() {
-                    "No files matched"
-                } else if self.preview_path.as_ref().is_some_and(|p| p.is_dir()) {
-                    "Directory selected"
-                } else {
-                    "Permission Denied or Unreadable"
-                };
-                let mx = columns[1].x + (columns[1].width.saturating_sub(msg.len() as u16) / 2);
-                let my = columns[1].y + (columns[1].height / 2);
-                let buf = frame.buffer_mut();
-                buf.set_string(
-                    mx,
-                    my,
-                    msg,
-                    Style::default().fg(ratatui::style::Color::Red).bold(),
-                );
+        let item = &self.items[self.cursor];
+        match item {
+            PickerItem::File { relative_display, path } => {
+                self.handle_file_item_confirm(relative_display, path, ctx);
             }
+            PickerItem::GrepMatch(m) => {
+                ctx.emit(AppSignal::LoadFileAtOffset(m.file_path.clone(), m.start));
+                ctx.emit(AppSignal::PopLayer);
+            }
+            PickerItem::View { id, .. } => {
+                ctx.emit(AppSignal::SelectView(id.clone()));
+                ctx.emit(AppSignal::PopLayer);
+            }
+        }
+        Ok(true)
+    }
+
+    fn handle_file_item_confirm(&self, relative_display: &str, path: &Path, ctx: &mut AppContext) {
+        if relative_display.contains("Load Previous") {
+            ctx.emit(AppSignal::LoadMoreGrepMatches(false));
+            ctx.emit(AppSignal::PopLayer);
+        } else if relative_display.contains("Load Next") {
+            ctx.emit(AppSignal::LoadMoreGrepMatches(true));
+            ctx.emit(AppSignal::PopLayer);
+        } else {
+            let mut base_path = PathBuf::from(".");
+            if let Some(ref shared_picker) = self.file_picker
+                && let Ok(picker_guard) = shared_picker.read()
+                && let Some(ref p) = *picker_guard
+            {
+                base_path = p.base_path().to_path_buf();
+            }
+            let full_path = base_path.join(path);
+            ctx.emit(AppSignal::LoadFile(full_path));
+            ctx.emit(AppSignal::PopLayer);
         }
     }
 }
@@ -558,89 +654,11 @@ impl PickerComponent {
 impl Component for PickerComponent {
     fn handle_action(&mut self, action: &AppAction, ctx: &mut AppContext) -> crate::Result<bool> {
         match action {
-            AppAction::TypeChar(c) => {
-                if self.mode == PickerMode::FileSearch {
-                    self.query.push(*c);
-                    self.cursor = 0;
-                    self.update_search();
-                    self.update_preview(ctx.cols);
-                    ctx.emit(AppSignal::MarkDirty);
-                    Ok(true)
-                } else {
-                    Ok(false)
-                }
-            }
-            AppAction::Backspace => {
-                if self.mode == PickerMode::FileSearch {
-                    self.query.pop();
-                    self.cursor = 0;
-                    self.update_search();
-                    self.update_preview(ctx.cols);
-                    ctx.emit(AppSignal::MarkDirty);
-                    Ok(true)
-                } else {
-                    Ok(false)
-                }
-            }
-            AppAction::MoveCursorUp => {
-                if !self.items.is_empty() {
-                    let old_cursor = self.cursor;
-                    self.cursor = self.cursor.saturating_sub(1);
-                    if self.cursor != old_cursor {
-                        self.update_preview(ctx.cols);
-                    }
-                }
-                ctx.emit(AppSignal::MarkDirty);
-                Ok(true)
-            }
-            AppAction::MoveCursorDown => {
-                if !self.items.is_empty() {
-                    let old_cursor = self.cursor;
-                    self.cursor = (self.cursor + 1).min(self.items.len().saturating_sub(1));
-                    if self.cursor != old_cursor {
-                        self.update_preview(ctx.cols);
-                    }
-                }
-                ctx.emit(AppSignal::MarkDirty);
-                Ok(true)
-            }
-            AppAction::ConfirmSelection => {
-                if !self.items.is_empty() && self.cursor < self.items.len() {
-                    let item = &self.items[self.cursor];
-                    match item {
-                        PickerItem::File {
-                            relative_display,
-                            path,
-                        } => {
-                            if relative_display.contains("Load Previous") {
-                                ctx.emit(AppSignal::LoadMoreGrepMatches(false));
-                                ctx.emit(AppSignal::PopLayer);
-                            } else if relative_display.contains("Load Next") {
-                                ctx.emit(AppSignal::LoadMoreGrepMatches(true));
-                                ctx.emit(AppSignal::PopLayer);
-                            } else {
-                                let mut base_path = PathBuf::from(".");
-                                if let Some(ref shared_picker) = self.file_picker
-                                    && let Ok(picker_guard) = shared_picker.read()
-                                    && let Some(ref p) = *picker_guard
-                                {
-                                    base_path = p.base_path().to_path_buf();
-                                }
-                                let full_path = base_path.join(path);
-                                ctx.emit(AppSignal::LoadFile(full_path));
-                                ctx.emit(AppSignal::PopLayer);
-                            }
-                        }
-                        PickerItem::GrepMatch(m) => {
-                            ctx.emit(AppSignal::LoadFileAtOffset(m.file_path.clone(), m.start));
-                            ctx.emit(AppSignal::PopLayer);
-                        }
-                    }
-                } else {
-                    ctx.emit(AppSignal::PopLayer);
-                }
-                Ok(true)
-            }
+            AppAction::TypeChar(c) => self.handle_type_char(*c, ctx),
+            AppAction::Backspace => self.handle_backspace(ctx),
+            AppAction::MoveCursorUp => self.handle_cursor_move(false, ctx),
+            AppAction::MoveCursorDown => self.handle_cursor_move(true, ctx),
+            AppAction::ConfirmSelection => self.handle_confirm_selection(ctx),
             AppAction::DismissFinder => {
                 ctx.emit(AppSignal::PopLayer);
                 Ok(true)
@@ -729,7 +747,6 @@ mod tests {
         let mut ctx = AppContext {
             cols: 80,
             rows: 24,
-            viewport_bytes_len: 0,
             input_mode: &mut input_mode,
             signals: &mut signals,
         };
@@ -798,7 +815,6 @@ mod tests {
             let mut ctx = AppContext {
                 cols: 80,
                 rows: 24,
-                viewport_bytes_len: 0,
                 input_mode: &mut input_mode,
                 signals: &mut signals,
             };
@@ -821,7 +837,6 @@ mod tests {
             let mut ctx = AppContext {
                 cols: 80,
                 rows: 24,
-                viewport_bytes_len: 0,
                 input_mode: &mut input_mode,
                 signals: &mut signals,
             };
@@ -844,7 +859,6 @@ mod tests {
             let mut ctx = AppContext {
                 cols: 80,
                 rows: 24,
-                viewport_bytes_len: 0,
                 input_mode: &mut input_mode,
                 signals: &mut signals,
             };
@@ -858,5 +872,44 @@ mod tests {
                 .any(|s| matches!(s, AppSignal::LoadFileAtOffset(_, 100)))
         );
         assert!(signals.iter().any(|s| matches!(s, AppSignal::PopLayer)));
+    }
+
+    #[test]
+    fn test_picker_preview_polymorphic_column_calculation_and_rendering() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        use std::io::Write;
+
+        let path = std::env::temp_dir().join("test_picker_preview.txt");
+        {
+            let mut file = std::fs::File::create(&path).unwrap();
+            file.write_all(b"Hexing Unit Picker Preview Content Test").unwrap();
+        }
+
+        let matches = vec![crate::search::GrepMatch {
+            file_path: path.clone(),
+            start: 0,
+            end: 10,
+            preview: "Hexing Unit".to_string(),
+        }];
+
+        let mut picker = PickerComponent::new_grep_matches(
+            matches,
+            "Hexing".to_string(),
+            false,
+            false,
+            &PickerConfig::default(),
+        );
+
+        let backend = TestBackend::new(120, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut frame = terminal.get_frame();
+
+        picker.render(&mut frame, &Theme::default(), &PickerConfig::default());
+
+        let preview_cols = picker.preview_transformer.calculate_cols(40);
+        assert!(preview_cols >= 1);
+
+        let _ = std::fs::remove_file(&path);
     }
 }

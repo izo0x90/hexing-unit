@@ -1,19 +1,16 @@
-#![allow(dead_code, unused_mut, unused_variables)]
+#![allow(unknown_lints, dead_code, unused_mut, unused_variables)]
 use clap::Parser;
-use std::fs::OpenOptions;
 use std::path::PathBuf;
 use sysinfo::System;
 
 use hexing_unit::engine::FileEngine;
 use hexing_unit::ui;
 
-// Memory buffer allocation defaults
-const DEFAULT_FREE_MEM_PERCENTAGE: f64 = 0.50; // Allocates up to 50% of available free RAM
-const FALLBACK_FREE_MEM_LIMIT: u64 = 256 * hexing_unit::buffered_file::size::MB; // 256 MB fallback if system query fails
-const MIN_SENSIBLE_BUFFER_SIZE: u64 = hexing_unit::buffered_file::size::MB; // 1 MB buffer floor for constrained environments
-
-// Viewport layout defaults
-const DEFAULT_LINE_LEN: usize = 140; // Number of columns for hex parsing
+use hexing_unit::config::{
+    DEFAULT_FREE_MEM_PERCENTAGE, DEFAULT_THEME_PATH,
+    FALLBACK_FREE_MEM_LIMIT, FALLBACK_TERMINAL_HEIGHT, FALLBACK_TERMINAL_WIDTH,
+    MIN_SENSIBLE_BUFFER_SIZE,
+};
 
 #[derive(Parser, Debug)]
 #[command(name = "hexing_unit")]
@@ -91,10 +88,10 @@ fn run_tui(
     let terminal = ratatui::init();
     let size = terminal
         .size()
-        .unwrap_or(ratatui::layout::Size::new(80, 24));
+        .unwrap_or(ratatui::layout::Size::new(FALLBACK_TERMINAL_WIDTH, FALLBACK_TERMINAL_HEIGHT));
     let initial_size = ratatui::layout::Rect::new(0, 0, size.width, size.height);
     let mut app = ui::UIApp::new(engine, picker_config, initial_size);
-    if let Err(e) = app.load_theme("./assets/shades_of_purple.vim") {
+    if let Err(e) = app.load_theme(DEFAULT_THEME_PATH) {
         ratatui::restore();
         return Err(std::io::Error::other(e.to_string()));
     }
@@ -118,10 +115,10 @@ fn run_tui_welcome(picker_config: hexing_unit::config::PickerConfig) -> std::io:
     let terminal = ratatui::init();
     let size = terminal
         .size()
-        .unwrap_or(ratatui::layout::Size::new(80, 24));
+        .unwrap_or(ratatui::layout::Size::new(FALLBACK_TERMINAL_WIDTH, FALLBACK_TERMINAL_HEIGHT));
     let initial_size = ratatui::layout::Rect::new(0, 0, size.width, size.height);
     let mut app = ui::UIApp::new(engine, picker_config, initial_size);
-    if let Err(e) = app.load_theme("./assets/shades_of_purple.vim") {
+    if let Err(e) = app.load_theme(DEFAULT_THEME_PATH) {
         ratatui::restore();
         return Err(std::io::Error::other(e.to_string()));
     }
@@ -132,70 +129,7 @@ fn run_tui_welcome(picker_config: hexing_unit::config::PickerConfig) -> std::io:
     result
 }
 
-fn utf_tst() {
-    let buf = &[0x41u8, 0x41u8, 0x42u8, 0xF0u8, 0x9Fu8, 0x98u8, 0x83u8];
 
-    let s_lossy = String::from_utf8_lossy(buf);
-    println!("result: {}", s_lossy);
-
-    let s = match std::str::from_utf8(buf) {
-        Ok(v) => v,
-        Err(e) => panic!("Invalid UTF-8 sequence: {}", e),
-    };
-
-    println!("result: {}", s);
-
-    println!("{:p}-{:p}", s, s_lossy.as_ptr());
-}
-
-fn ui_test() -> std::io::Result<()> {
-    let terminal = ratatui::init();
-    let size = terminal
-        .size()
-        .unwrap_or(ratatui::layout::Size::new(80, 24));
-    let initial_size = ratatui::layout::Rect::new(0, 0, size.width, size.height);
-    const DEBUG_LINE_LEN: usize = 140;
-    let file_path = std::path::PathBuf::from("test_data/text3.txt");
-
-    let mut engine = FileEngine::new(
-        std::env::current_dir().unwrap_or_default(),
-        DEBUG_LINE_LEN * 10,
-    );
-    engine
-        .open_file(&file_path)
-        .map_err(|e| std::io::Error::other(e.to_string()))?;
-
-    let mut app = ui::UIApp::new(
-        engine,
-        hexing_unit::config::PickerConfig::default(),
-        initial_size,
-    );
-    if let Err(e) = app.load_theme("./assets/shades_of_purple.vim") {
-        ratatui::restore();
-        return Err(std::io::Error::other(e.to_string()));
-    }
-    let result = app
-        .run(terminal)
-        .map_err(|e| std::io::Error::other(e.to_string()));
-    ratatui::restore();
-    result?;
-    Ok(())
-}
-
-fn read_test() {
-    let file = OpenOptions::new()
-        .read(true)
-        .open("test_data/text4.txt")
-        .unwrap();
-    let mut buff_file = hexing_unit::buffered_file::BufferedFile::new(file, 10);
-    buff_file.load_offset_absolute(300).unwrap();
-    println!(
-        "----------------------------------------------------------------------------------------------------"
-    );
-    buff_file.load_offset_from_current(-1).unwrap();
-}
-
-fn view_test() {}
 
 fn main() -> std::io::Result<()> {
     let args = Args::parse();

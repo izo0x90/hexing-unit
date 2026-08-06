@@ -1,4 +1,5 @@
 #![allow(
+    unknown_lints,
     clippy::manual_clamp,
     clippy::explicit_counter_loop,
     clippy::if_same_then_else,
@@ -16,6 +17,7 @@
     clippy::new_without_default
 )]
 
+pub mod abi;
 pub mod buffered_file;
 pub mod config;
 pub mod engine;
@@ -23,7 +25,9 @@ pub mod error;
 pub mod logo_data;
 pub mod mcp;
 pub mod picker;
+pub mod plugin;
 pub mod search;
+pub mod transformer;
 pub mod ui;
 pub mod welcome;
 
