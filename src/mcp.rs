@@ -76,12 +76,20 @@ impl McpViewComponent for PlainTextMcpComponent {
 /// Symmetrical counterpart to the human render_view that processes an agent stream request.
 /// Returns the pre-formatted BAML-TOON style representation of the active view as a borrowed
 /// `&str` with zero allocation.
-pub fn mcp_agent_stream_request(engine: &mut FileEngine) -> Option<&str> {
+pub fn mcp_agent_stream_request_with_bounds(
+    engine: &mut FileEngine,
+    cols: Option<usize>,
+    rows: Option<usize>,
+) -> Option<&str> {
     engine.file_view.as_ref()?;
-    let cols = engine.transformer.calculate_cols(crate::config::DEFAULT_MCP_COLS);
-    let rows = crate::config::DEFAULT_MCP_ROWS;
+    let cols = cols.unwrap_or(crate::config::DEFAULT_MCP_COLS);
+    let rows = rows.unwrap_or(crate::config::DEFAULT_MCP_ROWS);
     engine.transform_active_view(cols, rows);
     Some(engine.active_agent_representation())
+}
+
+pub fn mcp_agent_stream_request(engine: &mut FileEngine) -> Option<&str> {
+    mcp_agent_stream_request_with_bounds(engine, None, None)
 }
 
 /// Universal MCP Server hosting core JSON-RPC tools (`read_viewport`, `list_available_views`,
@@ -103,16 +111,19 @@ impl McpServer {
         vec![
             serde_json::json!({
                 "name": "read_viewport",
-                "description": "Reads formatted BAML-TOON viewport table with status header",
+                "description": "Reads the formatted viewport table of the active file around the current cursor position. The column structure and formatting automatically adapt to the active view mode.",
                 "inputSchema": {
                     "type": "object",
-                    "properties": {},
+                    "properties": {
+                        "cols": { "type": "integer", "minimum": 1, "description": "Optional column/width override for this read" },
+                        "rows": { "type": "integer", "minimum": 1, "description": "Optional row/height override for this read" }
+                    },
                     "additionalProperties": false
                 }
             }),
             serde_json::json!({
                 "name": "list_available_views",
-                "description": "Lists all available registered views",
+                "description": "Lists all registered built-in and dynamic C-ABI plugin views, returning their unique view_id strings, human-readable names, and format descriptions.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {},
@@ -121,11 +132,11 @@ impl McpServer {
             }),
             serde_json::json!({
                 "name": "set_view_mode",
-                "description": "Switches active view mode by view_id",
+                "description": "Switches the active view mode using a view_id from list_available_views. Dynamically transforms how underlying file bytes are structured and displayed.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "view_id": { "type": "string" }
+                        "view_id": { "type": "string", "description": "Target view mode identifier (e.g. 'core.hex_symbol', 'core.plain_text', or a C-ABI plugin view_id)" }
                     },
                     "required": ["view_id"],
                     "additionalProperties": false
@@ -133,11 +144,13 @@ impl McpServer {
             }),
             serde_json::json!({
                 "name": "navigate_offset",
-                "description": "Navigates engine cursor to target offset using saturating u64 arithmetic",
+                "description": "Moves the file cursor to a target byte offset. Updates the session viewport position so subsequent calls inspect data at the new location.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "offset": { "type": "integer", "minimum": 0 }
+                        "offset": { "type": "integer", "minimum": 0, "description": "Absolute byte offset in the file" },
+                        "cols": { "type": "integer", "minimum": 1, "description": "Optional column/width override for this read" },
+                        "rows": { "type": "integer", "minimum": 1, "description": "Optional row/height override for this read" }
                     },
                     "required": ["offset"],
                     "additionalProperties": false
@@ -146,7 +159,12 @@ impl McpServer {
         ]
     }
 
-    fn tool_read_viewport(&mut self) -> Result<serde_json::Value, McpError> {
+    fn tool_read_viewport(&mut self, args: serde_json::Value) -> Result<serde_json::Value, McpError> {
+        if self.engine.file_view.is_none() {
+            return Err(McpError::ExecutionFailed("No file currently open in engine session".to_string()));
+        }
+        let cols = args.get("cols").and_then(|v| v.as_u64()).map(|v| v as usize);
+        let rows = args.get("rows").and_then(|v| v.as_u64()).map(|v| v as usize);
         let status_str = match self.engine.status() {
             crate::engine::EngineStatus::Ready => "Ready".to_string(),
             crate::engine::EngineStatus::Loading { target_offset } => {
@@ -160,7 +178,7 @@ impl McpServer {
             }
         };
         let view_id = self.engine.transformer.id();
-        let toon_body = mcp_agent_stream_request(&mut self.engine).unwrap_or("");
+        let toon_body = mcp_agent_stream_request_with_bounds(&mut self.engine, cols, rows).unwrap_or("");
         let formatted = format!("# STATUS: {}\n# VIEW: {}\n{}", status_str, view_id, toon_body);
         Ok(serde_json::json!({ "content": [{ "type": "text", "text": formatted }] }))
     }
@@ -201,8 +219,8 @@ impl McpServer {
         } else {
             offset
         };
-        let cols = self.engine.transformer.calculate_cols(crate::config::DEFAULT_MCP_COLS);
-        let rows = crate::config::DEFAULT_MCP_ROWS;
+        let cols = args.get("cols").and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(crate::config::DEFAULT_MCP_COLS);
+        let rows = args.get("rows").and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(crate::config::DEFAULT_MCP_ROWS);
         let _ = self.engine.handle_signal(
             crate::engine::EngineSignal::JumpToOffset(clamped_offset),
             cols,
@@ -217,7 +235,7 @@ impl McpServer {
         args: serde_json::Value,
     ) -> Result<serde_json::Value, McpError> {
         match tool_name {
-            "read_viewport" => self.tool_read_viewport(),
+            "read_viewport" => self.tool_read_viewport(args),
             "list_available_views" => self.tool_list_available_views(),
             "set_view_mode" => self.tool_set_view_mode(args),
             "navigate_offset" => self.tool_navigate_offset(args),
@@ -255,7 +273,7 @@ use crate::engine::FileEngine;
         let mut engine = FileEngine::new(std::env::temp_dir(), 1000);
         engine.open_file(&path).unwrap();
 
-        let expected_cols = engine.transformer.calculate_cols(crate::config::DEFAULT_MCP_COLS);
+        let expected_cols = crate::config::DEFAULT_MCP_COLS;
 
         // Test (c): issuing request without prior human render transforms and returns a well-formed table
         let toon = mcp_agent_stream_request(&mut engine).unwrap().to_string();

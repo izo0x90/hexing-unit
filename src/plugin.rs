@@ -108,26 +108,25 @@ use crate::config::ViewMode;
 #[derive(Debug)]
 pub struct PluginTransformer {
     pub plugin: Arc<NativePlugin>,
-    pub address_buffer: String,
-    pub hex_buffer: String,
-    pub str_esc_buffer: String,
+    pub pane_buffers: Vec<String>,
+    pub pane_line_span_ranges: Vec<Vec<(usize, usize)>>,
     pub agent_buffer: String,
-    pub address_line_span_ranges: Vec<(usize, usize)>,
-    pub hex_line_span_ranges: Vec<(usize, usize)>,
-    pub str_line_span_ranges: Vec<(usize, usize)>,
 }
 
 impl PluginTransformer {
     pub fn new(plugin: Arc<NativePlugin>) -> Self {
+        let pane_count = plugin.descriptor.panes.len();
+        let mut pane_buffers = Vec::with_capacity(pane_count);
+        let mut pane_line_span_ranges = Vec::with_capacity(pane_count);
+        for _ in 0..pane_count {
+            pane_buffers.push(String::new());
+            pane_line_span_ranges.push(Vec::new());
+        }
         Self {
             plugin,
-            address_buffer: String::new(),
-            hex_buffer: String::new(),
-            str_esc_buffer: String::new(),
+            pane_buffers,
+            pane_line_span_ranges,
             agent_buffer: String::new(),
-            address_line_span_ranges: Vec::new(),
-            hex_line_span_ranges: Vec::new(),
-            str_line_span_ranges: Vec::new(),
         }
     }
 
@@ -167,26 +166,15 @@ impl PluginTransformer {
     }
 
     fn push_pane_line(&mut self, pane_idx: usize, line_str: &str) {
-        match pane_idx {
-            0 => {
-                let start = self.address_buffer.len();
-                self.address_buffer.push_str(line_str);
-                let end = self.address_buffer.len();
-                self.address_line_span_ranges.push((start, end));
-            }
-            1 => {
-                let start = self.hex_buffer.len();
-                self.hex_buffer.push_str(line_str);
-                let end = self.hex_buffer.len();
-                self.hex_line_span_ranges.push((start, end));
-            }
-            _ => {
-                let start = self.str_esc_buffer.len();
-                self.str_esc_buffer.push_str(line_str);
-                let end = self.str_esc_buffer.len();
-                self.str_line_span_ranges.push((start, end));
-            }
+        while self.pane_buffers.len() <= pane_idx {
+            self.pane_buffers.push(String::new());
+            self.pane_line_span_ranges.push(Vec::new());
         }
+        let buf = &mut self.pane_buffers[pane_idx];
+        let ranges = &mut self.pane_line_span_ranges[pane_idx];
+        let start = buf.len();
+        buf.push_str(line_str);
+        ranges.push((start, buf.len()));
     }
 }
 
@@ -269,13 +257,13 @@ impl ViewTransformer for PluginTransformer {
         matches: &[crate::buffered_file::GrepMatch],
         active_match_idx: Option<usize>,
     ) -> crate::Result<()> {
-        self.address_buffer.clear();
-        self.hex_buffer.clear();
-        self.str_esc_buffer.clear();
+        for buf in &mut self.pane_buffers {
+            buf.clear();
+        }
+        for ranges in &mut self.pane_line_span_ranges {
+            ranges.clear();
+        }
         self.agent_buffer.clear();
-        self.address_line_span_ranges.clear();
-        self.hex_line_span_ranges.clear();
-        self.str_line_span_ranges.clear();
 
         let ffi_matches: Vec<FFIMatchRange> = matches
             .iter()
@@ -327,12 +315,7 @@ impl ViewTransformer for PluginTransformer {
 
     #[allow(clippy::needless_lifetimes)]
     fn get_pane_line<'a>(&'a self, pane_idx: usize, line_idx: usize) -> Option<&'a str> {
-        let (buf, ranges) = match pane_idx {
-            0 => (&self.address_buffer, &self.address_line_span_ranges),
-            1 => (&self.hex_buffer, &self.hex_line_span_ranges),
-            _ => (&self.str_esc_buffer, &self.str_line_span_ranges),
-        };
-
+        let (buf, ranges) = (self.pane_buffers.get(pane_idx)?, self.pane_line_span_ranges.get(pane_idx)?);
         if line_idx < ranges.len() {
             let (start, end) = ranges[line_idx];
             if start <= end && end <= buf.len() {
@@ -521,13 +504,7 @@ impl ViewComponent for PluginTuiView {
                 let mut local_x = inner_rect.x;
                 let max_x = inner_rect.x + inner_rect.width;
 
-                for span in scratch.iter() {
-                    if local_x >= max_x {
-                        break;
-                    }
-                    buf.set_string(local_x, y, &span.content, span.style);
-                    local_x += unicode_width::UnicodeWidthStr::width(span.content.as_ref()) as u16;
-                }
+                draw_spans_for_line(buf, y, &mut local_x, max_x, &scratch);
             }
         }
     }
@@ -553,12 +530,50 @@ impl ViewComponent for PluginTuiView {
         });
     }
 
+    fn local_cursor_offset(&self, cols: usize) -> usize {
+        self.local_row * cols + self.local_col
+    }
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
 
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
+    }
+}
+fn draw_spans_for_line(
+    buf: &mut Buffer,
+    y: u16,
+    local_x: &mut u16,
+    max_x: u16,
+    spans: &[ratatui::text::Span],
+) {
+    for span in spans {
+        if *local_x >= max_x {
+            break;
+        }
+        let remaining = (max_x - *local_x) as usize;
+        let width = unicode_width::UnicodeWidthStr::width(span.content.as_ref());
+        if width <= remaining {
+            buf.set_string(*local_x, y, &span.content, span.style);
+            *local_x += width as u16;
+        } else {
+            let mut fit_len = 0;
+            let mut curr_w = 0;
+            for ch in span.content.chars() {
+                let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+                if curr_w + cw > remaining {
+                    break;
+                }
+                curr_w += cw;
+                fit_len += ch.len_utf8();
+            }
+            if fit_len > 0 {
+                buf.set_string(*local_x, y, &span.content[..fit_len], span.style);
+                *local_x += curr_w as u16;
+            }
+            break;
+        }
     }
 }
 
@@ -944,12 +959,15 @@ mod tests {
             let plugin = Arc::new(NativePlugin::new(desc, vtable, inst_ptr, Arc::new(lib)));
             let mut transformer = PluginTransformer::new(plugin);
 
-            transformer.address_buffer.reserve(100);
-            let capacity_before = transformer.address_buffer.capacity();
+            if let Some(buf) = transformer.pane_buffers.get_mut(0) {
+                buf.reserve(100);
+            }
+            let capacity_before = transformer.pane_buffers.first().map(|b| b.capacity()).unwrap_or(0);
 
             let _ = transformer.transform(&[0x01, 0x02], 16, 0, 0, &[], None);
 
-            assert_eq!(transformer.address_buffer.capacity(), capacity_before, "Capacity preserved across transform");
+            let capacity_after = transformer.pane_buffers.first().map(|b| b.capacity()).unwrap_or(0);
+            assert_eq!(capacity_after, capacity_before, "Capacity preserved across transform");
         }
     }
 

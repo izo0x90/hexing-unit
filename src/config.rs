@@ -1,4 +1,10 @@
 use crate::buffered_file::ByteCategory;
+pub mod fuzzy_score_consts {
+    pub const BASE: u32 = 100;
+    pub const BOUNDARY_BONUS: u32 = 20;
+    pub const CONSECUTIVE_BONUS: u32 = 15;
+    pub const EARLY_MATCH_MAX_BONUS: u32 = 20;
+}
 pub mod layout_consts {
     pub const WORST_CASE_CHARS_PER_ROW_MULT: usize = 4;
     pub const CHARS_PER_HEX_BYTE: u16 = 2;
@@ -84,8 +90,8 @@ pub const DEFAULT_LINE_LEN: usize = 140;
 pub const FALLBACK_TERMINAL_WIDTH: u16 = 80;
 pub const FALLBACK_TERMINAL_HEIGHT: u16 = 24;
 pub const DEFAULT_THEME_PATH: &str = "./assets/shades_of_purple.vim";
-pub const DEFAULT_MCP_COLS: usize = 16;
-pub const DEFAULT_MCP_ROWS: usize = 24;
+pub const DEFAULT_MCP_COLS: usize = 64;
+pub const DEFAULT_MCP_ROWS: usize = 64;
 pub const DEFAULT_ENGINE_BUFFER_CAPACITY: usize = 64 * BYTES_PER_KB as usize;
 
 pub const HEX_CHAR_DIVISOR: usize = 4;
@@ -446,6 +452,7 @@ impl ViewKeyBindings {
     }
 }
 
+#[derive(Debug, Clone)]
 pub struct KeyBindings {
     pub mappings: HashMap<(InputMode, Vec<(KeyCode, KeyModifiers)>), AppAction>,
 }
@@ -860,6 +867,34 @@ pub struct GrepSearchState {
     pub has_more_forward: bool,
     pub has_more_backward: bool,
     pub cancel_token: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub theme: Theme,
+    pub bindings: KeyBindings,
+    pub picker: PickerConfig,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            theme: Theme::default(),
+            bindings: KeyBindings::default(),
+            picker: PickerConfig::default(),
+        }
+    }
+}
+
+impl Config {
+    pub fn load<P: AsRef<Path>>(theme_path: P) -> Result<Self, crate::Error> {
+        let theme = Theme::from_file(theme_path)?;
+        Ok(Self {
+            theme,
+            bindings: KeyBindings::default(),
+            picker: PickerConfig::default(),
+        })
+    }
 }
 
 #[cfg(test)]

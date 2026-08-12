@@ -312,7 +312,7 @@ impl FileEngine {
                 fv.resize(cols, rows);
             }
             let max_cursor = fv.file_size().unwrap_or(0).saturating_sub(1);
-            let slide_bytes = row_delta * cols as i64;
+            let slide_bytes = row_delta.saturating_mul(cols as i64);
             let slid = fv.slide_view_by_bytes(slide_bytes, allow_reload)?;
             if slid {
                 if byte_delta >= 0 {

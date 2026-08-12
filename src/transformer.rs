@@ -563,7 +563,7 @@ impl HexSymbolTransformer {
     ) -> usize {
         use crate::buffered_file::get_special_char_replacement;
 
-        let (ch, ch_len) = decode_utf8_char(&bytes[str_byte_idx..row_end_byte]);
+        let (ch, ch_len) = decode_utf8_char(&bytes[str_byte_idx..]);
         let abs_byte_offset = start_offset.saturating_add(str_byte_idx as u64);
         let b = bytes[str_byte_idx];
 
@@ -602,8 +602,11 @@ impl HexSymbolTransformer {
 
         for _ in 1..ch_len {
             if str_byte_idx < row_end_byte {
+                let cont_byte_in_row_idx = str_byte_idx - row_start_byte;
                 str_byte_idx = self.transform_continuation_byte(
                     bytes,
+                    cont_byte_in_row_idx,
+                    row_len,
                     str_byte_idx,
                     start_offset,
                     cursor_offset,
@@ -619,6 +622,8 @@ impl HexSymbolTransformer {
     fn transform_continuation_byte(
         &mut self,
         bytes: &[u8],
+        byte_in_row_idx: usize,
+        row_len: usize,
         str_byte_idx: usize,
         start_offset: u64,
         cursor_offset: u64,
@@ -628,10 +633,8 @@ impl HexSymbolTransformer {
         let cont_abs_offset = start_offset.saturating_add(str_byte_idx as u64);
         let cont_b = bytes[str_byte_idx];
 
-        let cont_hex_start = self.hex_buffer.len();
-        let _ = write!(self.hex_buffer, "{:02x}", cont_b);
-        let cont_hex_end = self.hex_buffer.len();
-
+        let (cont_hex_start, cont_hex_end) =
+            self.append_formatted_hex_byte(cont_b, byte_in_row_idx, row_len);
         let cont_str_start = self.str_esc_buffer.len();
         self.str_esc_buffer.push_str(special_chars::CONTINUATION);
         let cont_str_end = self.str_esc_buffer.len();
@@ -1114,7 +1117,13 @@ impl PlainTextTransformer {
         active_match_idx: Option<usize>,
     ) {
         let line_num_start_byte = self.line_buffer.len();
-        let _ = write!(&mut self.line_buffer, "{}", start_offset.saturating_add(i as u64).saturating_add(1));
+        let is_wrapped = i > 0 && s > 0 && bytes[s - 1] != b'\n';
+        if is_wrapped {
+            let _ = write!(&mut self.line_buffer, "·");
+        } else {
+            let logical_line = 1 + bytes[..s].iter().filter(|&&b| b == b'\n').count();
+            let _ = write!(&mut self.line_buffer, "{}", logical_line);
+        }
         let line_num_end_byte = self.line_buffer.len();
         self.line_line_span_ranges.push((line_num_start_byte, line_num_end_byte));
         self.line_boundaries.push((line_num_start_byte, line_num_end_byte));
@@ -1171,7 +1180,9 @@ impl PlainTextTransformer {
 
         let repl = get_control_replacement(ch);
 
-        let token = if file_offset == cursor_offset {
+        let is_cursor =
+            (file_offset..file_offset.saturating_add(ch_len as u64)).contains(&cursor_offset);
+        let token = if is_cursor {
             SpanToken::Cursor
         } else if is_active_match {
             SpanToken::ActiveSearchMatch

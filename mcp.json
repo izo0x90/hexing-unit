@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "hexing_unit": {
+      "command": "/Users/izo/code/hexing_unit/target/debug/hexing_unit",
+      "args": ["--mcp", "assets/logo.png"]
+    }
+  }
+}

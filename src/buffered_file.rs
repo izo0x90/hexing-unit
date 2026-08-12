@@ -215,9 +215,10 @@ impl BufferedFile {
 
         self.update_after_read(new_size, absolute_offset_start);
 
+        let max_offset = new_size.saturating_sub(1);
         let offset_in_buffer: usize = std::cmp::min(
             (offset - absolute_offset_start).try_into()?,
-            buffer_capacity_usize.saturating_sub(1),
+            max_offset,
         );
 
         Ok(ReadMeta {
@@ -437,8 +438,8 @@ impl BufferedFileView {
     /// Calculates the absolute file offset for the start of a given visible row.
     #[inline]
     pub fn row_start_offset(&self, row_idx: usize, cols: usize) -> u64 {
-        let viewport_abs_start = self.buff_file.buffer_start_offset_in_file + self.start as u64;
-        viewport_abs_start + (row_idx * cols) as u64
+        let viewport_abs_start = self.buff_file.buffer_start_offset_in_file.saturating_add(self.start as u64);
+        viewport_abs_start.saturating_add((row_idx as u64).saturating_mul(cols as u64))
     }
 
     pub fn new(buff_file: BufferedFile, size: usize) -> Result<BufferedFileView> {
@@ -466,16 +467,11 @@ impl BufferedFileView {
         }
     }
 
-    pub fn slide_view(&mut self, by_bytes: i64) -> Result<()> {
+    pub fn slide_view_to(&mut self, target_offset: u64) -> Result<()> {
         let file_len = self.file_size().unwrap_or(0);
         let max_start = file_len.saturating_sub(self.size as u64);
         let current_abs_start = self.viewport_start_offset();
-
-        let new_abs_start = if by_bytes >= 0 {
-            current_abs_start.saturating_add(by_bytes as u64).min(max_start)
-        } else {
-            current_abs_start.saturating_sub(by_bytes.unsigned_abs())
-        };
+        let new_abs_start = target_offset.min(max_start);
 
         if self.buff_file.is_fully_loaded()? {
             let limit = self.buff_file.size.saturating_sub(self.size);
@@ -505,14 +501,18 @@ impl BufferedFileView {
         Ok(())
     }
 
-    pub fn set_viewport_start(&mut self, target_offset: u64) -> Result<()> {
-        let current_abs = self.viewport_start_offset();
-        let by_bytes = if target_offset >= current_abs {
-            (target_offset - current_abs).min(i64::MAX as u64) as i64
+    pub fn slide_view(&mut self, by_bytes: i64) -> Result<()> {
+        let current_abs_start = self.viewport_start_offset();
+        let new_target = if by_bytes >= 0 {
+            current_abs_start.saturating_add(by_bytes as u64)
         } else {
-            -((current_abs - target_offset).min(i64::MAX as u64) as i64)
+            current_abs_start.saturating_sub(by_bytes.unsigned_abs())
         };
-        self.slide_view(by_bytes)
+        self.slide_view_to(new_target)
+    }
+
+    pub fn set_viewport_start(&mut self, target_offset: u64) -> Result<()> {
+        self.slide_view_to(target_offset)
     }
 
     pub fn will_slide_reload(&self, by_bytes: i64) -> Result<bool> {
@@ -1358,8 +1358,8 @@ mod tests {
         assert_eq!(plain.get_pane_line(1, 1), Some("def"));
         assert_eq!(plain.get_pane_line(1, 2), Some("gh"));
         assert_eq!(plain.get_pane_line(0, 0), Some("1"));
-        assert_eq!(plain.get_pane_line(0, 1), Some("2"));
-        assert_eq!(plain.get_pane_line(0, 2), Some("3"));
+        assert_eq!(plain.get_pane_line(0, 1), Some("·"));
+        assert_eq!(plain.get_pane_line(0, 2), Some("·"));
     }
 
     #[test]

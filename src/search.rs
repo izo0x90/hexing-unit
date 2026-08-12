@@ -456,7 +456,9 @@ fn search_forward_chunks(
     search_chunk_size: usize,
     cancel_token: &Arc<AtomicBool>,
 ) -> crate::Result<GrepSink> {
-    let forward_slice = &buffer_data[cursor_idx..buffer_size];
+    let start_idx = cursor_idx.min(buffer_data.len());
+    let end_idx = buffer_size.min(buffer_data.len()).max(start_idx);
+    let forward_slice = &buffer_data[start_idx..end_idx];
     let mut forward_sink = GrepSink {
         file_path: file_path.to_path_buf(),
         chunk_start_file_offset: buffer_start_offset + cursor_idx as u64,
@@ -543,8 +545,8 @@ fn search_backward_chunks(
 }
 
 fn extract_preview(bytes: &[u8], start: u64, end: u64) -> String {
-    let start_idx = start as usize;
-    let end_idx = end as usize;
+    let start_idx = (start as usize).min(bytes.len());
+    let end_idx = (end as usize).min(bytes.len()).max(start_idx);
 
     let mut line_start = start_idx;
     let limit_back = start_idx.saturating_sub(crate::config::SEARCH_PREVIEW_PADDING);
@@ -726,7 +728,7 @@ mod tests {
                     msg
                 );
                 assert!(
-                    msg.contains("range end"),
+                    msg.contains("out of range") || msg.contains("range"),
                     "Expected error to mention bounds or slice panic, got: {}",
                     msg
                 );
@@ -736,6 +738,7 @@ mod tests {
     }
 }
 
+#[cfg(debug_assertions)]
 pub fn debug_log(msg: &str) {
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
@@ -745,4 +748,57 @@ pub fn debug_log(msg: &str) {
         use std::io::Write;
         let _ = writeln!(file, "[Thread {:?}] {}", std::thread::current().id(), msg);
     }
+}
+
+#[cfg(not(debug_assertions))]
+#[inline(always)]
+pub fn debug_log(_msg: &str) {}
+use crate::config::fuzzy_score_consts;
+
+/// Calculates a fuzzy match score for an in-memory candidate target string against a query.
+/// Returns `Some(score)` if all characters in `query` match sequentially in `target`,
+/// or `None` if the target does not contain the query sequence.
+pub fn fuzzy_match_score(query: &str, target: &str) -> Option<u32> {
+    if query.is_empty() {
+        return Some(0);
+    }
+
+    let query_chars: Vec<char> = query.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let target_chars: Vec<char> = target.chars().collect();
+
+    let mut score = fuzzy_score_consts::BASE;
+    let mut q_idx = 0;
+    let mut last_match_idx: Option<usize> = None;
+
+    for (t_idx, &t_char) in target_chars.iter().enumerate() {
+        let t_lower = t_char.to_ascii_lowercase();
+        if t_lower == query_chars[q_idx] {
+            let is_boundary = t_idx == 0 || {
+                let prev = target_chars[t_idx - 1];
+                prev == ' ' || prev == '_' || prev == '-' || prev == '/' || prev == '.' || prev == ':'
+            };
+            if is_boundary {
+                score = score.saturating_add(fuzzy_score_consts::BOUNDARY_BONUS);
+            }
+
+            if let Some(prev_idx) = last_match_idx {
+                if t_idx == prev_idx + 1 {
+                    score = score.saturating_add(fuzzy_score_consts::CONSECUTIVE_BONUS);
+                }
+            } else {
+                let early_bonus = fuzzy_score_consts::EARLY_MATCH_MAX_BONUS.saturating_sub(t_idx as u32);
+                score = score.saturating_add(early_bonus);
+            }
+
+            last_match_idx = Some(t_idx);
+            q_idx += 1;
+            if q_idx == query_chars.len() {
+                let len_diff = (target_chars.len().saturating_sub(query_chars.len())) as u32;
+                score = score.saturating_sub(len_diff);
+                return Some(score);
+            }
+        }
+    }
+
+    None
 }

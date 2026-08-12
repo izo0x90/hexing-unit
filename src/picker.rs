@@ -1,6 +1,6 @@
 
 
-use crate::buffered_file::{BufferedFileView, HexSymbolTransformer, ViewTransformer};
+use crate::buffered_file::{BufferedFileView, ViewTransformer};
 use crate::config::{AppAction, PickerConfig, Theme};
 use crate::ui::{AppContext, AppSignal, Component};
 use fff_search::SharedFilePicker;
@@ -33,12 +33,38 @@ pub enum PickerItem {
 }
 
 impl PickerItem {
-    /// Returns the absolute filesystem path of the hovered item.
-    pub fn target_path(&self, base_dir: &Path) -> PathBuf {
+    /// Returns the filesystem path of the item if it represents a file or file match.
+    pub fn target_path(&self, base_dir: &Path) -> Option<PathBuf> {
         match self {
-            PickerItem::File { path, .. } => base_dir.join(path),
-            PickerItem::GrepMatch(m) => m.file_path.clone(),
-            PickerItem::View { .. } => base_dir.to_path_buf(),
+            PickerItem::File { path, .. } => Some(base_dir.join(path)),
+            PickerItem::GrepMatch(m) => Some(m.file_path.clone()),
+            PickerItem::View { .. } => None,
+        }
+    }
+
+    /// Renders custom preview metadata for non-file items (e.g. View plugins).
+    pub fn render_custom_preview(&self, frame: &mut Frame, theme: &Theme, rect: Rect) {
+        match self {
+            PickerItem::View { id, name } => {
+                let lines = vec![
+                    Line::from(vec![
+                        Span::styled("View Name: ", theme.title.bold()),
+                        Span::styled(name, theme.style_other),
+                    ]),
+                    Line::from(vec![
+                        Span::styled("Identifier: ", theme.title.bold()),
+                        Span::styled(id, theme.style_null.italic()),
+                    ]),
+                    Line::from(""),
+                    Line::from(Span::styled(
+                        "Press Enter to activate this view transformer.",
+                        theme.title.bold(),
+                    )),
+                ];
+                let paragraph = Paragraph::new(lines);
+                frame.render_widget(paragraph, rect);
+            }
+            _ => {}
         }
     }
 
@@ -89,12 +115,13 @@ pub struct PickerComponent {
     pub query: String,
     pub cursor: usize,
     pub items: Vec<PickerItem>,
+    pub all_items: Vec<PickerItem>,
     pub mode: PickerMode,
     pub active: bool,
     pub preview_mode: PreviewMode,
     pub preview_path: Option<PathBuf>,
     pub preview_view: Option<BufferedFileView>,
-    pub preview_transformer: HexSymbolTransformer,
+    pub preview_transformer: Box<dyn ViewTransformer>,
     pub file_picker: Option<SharedFilePicker>,
     pub has_more_backward: bool,
     pub has_more_forward: bool,
@@ -102,17 +129,22 @@ pub struct PickerComponent {
 }
 
 impl PickerComponent {
-    pub fn new_file_search(shared_picker: SharedFilePicker, config: &PickerConfig) -> Self {
+    pub fn new_file_search(
+        shared_picker: SharedFilePicker,
+        transformer: Box<dyn ViewTransformer>,
+        config: &PickerConfig,
+    ) -> Self {
         let mut s = Self {
             query: String::new(),
             cursor: 0,
             items: Vec::new(),
+            all_items: Vec::new(),
             mode: PickerMode::FileSearch,
             active: true,
             preview_mode: PreviewMode::default(),
             preview_path: None,
             preview_view: None,
-            preview_transformer: HexSymbolTransformer::new(),
+            preview_transformer: transformer,
             file_picker: Some(shared_picker),
             has_more_backward: false,
             has_more_forward: false,
@@ -127,6 +159,7 @@ impl PickerComponent {
         query: String,
         has_more_backward: bool,
         has_more_forward: bool,
+        transformer: Box<dyn ViewTransformer>,
         config: &PickerConfig,
     ) -> Self {
         let mut items = Vec::new();
@@ -149,13 +182,14 @@ impl PickerComponent {
         Self {
             query,
             cursor: if has_more_backward { 1 } else { 0 },
-            items,
+            items: items.clone(),
+            all_items: items,
             mode: PickerMode::GrepMatches,
             active: true,
             preview_mode: PreviewMode::default(),
             preview_path: None,
             preview_view: None,
-            preview_transformer: HexSymbolTransformer::new(),
+            preview_transformer: transformer,
             file_picker: None,
             has_more_backward,
             has_more_forward,
@@ -165,6 +199,7 @@ impl PickerComponent {
 
     pub fn new_view_switcher(
         available_views: &[crate::plugin::PluginDescriptor],
+        transformer: Box<dyn ViewTransformer>,
         config: &PickerConfig,
     ) -> Self {
         let items: Vec<PickerItem> = available_views
@@ -178,13 +213,14 @@ impl PickerComponent {
         Self {
             query: String::new(),
             cursor: 0,
-            items,
+            items: items.clone(),
+            all_items: items,
             mode: PickerMode::ViewSwitcher,
             active: true,
             preview_mode: PreviewMode::default(),
             preview_path: None,
             preview_view: None,
-            preview_transformer: HexSymbolTransformer::new(),
+            preview_transformer: transformer,
             file_picker: None,
             has_more_backward: false,
             has_more_forward: false,
@@ -193,40 +229,59 @@ impl PickerComponent {
     }
 
     pub fn update_search(&mut self) {
-        if self.mode != PickerMode::FileSearch {
-            return;
-        }
-        if let Some(ref shared_picker) = self.file_picker
-            && let Ok(picker_guard) = shared_picker.read()
-            && let Some(ref p) = *picker_guard
-        {
-            let parser = fff_search::QueryParser::default();
-            let query = parser.parse(&self.query);
-            let search_results = p.fuzzy_search(
-                &query,
-                None,
-                fff_search::FuzzySearchOptions {
-                    max_threads: 0,
-                    current_file: None,
-                    pagination: fff_search::PaginationArgs {
-                        offset: 0,
-                        limit: crate::config::DEFAULT_FUZZY_SEARCH_LIMIT,
+        if self.mode == PickerMode::FileSearch {
+            if let Some(ref shared_picker) = self.file_picker
+                && let Ok(picker_guard) = shared_picker.read()
+                && let Some(ref p) = *picker_guard
+            {
+                let parser = fff_search::QueryParser::default();
+                let query = parser.parse(&self.query);
+                let search_results = p.fuzzy_search(
+                    &query,
+                    None,
+                    fff_search::FuzzySearchOptions {
+                        max_threads: 0,
+                        current_file: None,
+                        pagination: fff_search::PaginationArgs {
+                            offset: 0,
+                            limit: crate::config::DEFAULT_FUZZY_SEARCH_LIMIT,
+                        },
+                        ..Default::default()
                     },
-                    ..Default::default()
-                },
-            );
-            self.items = search_results
-                .items
-                .iter()
-                .map(|item| PickerItem::File {
-                    path: PathBuf::from(item.relative_path(p)),
-                    relative_display: item.relative_path(p),
-                })
-                .collect();
+                );
+                self.items = search_results
+                    .items
+                    .iter()
+                    .map(|item| PickerItem::File {
+                        path: PathBuf::from(item.relative_path(p)),
+                        relative_display: item.relative_path(p),
+                    })
+                    .collect();
+                self.cursor = if self.items.is_empty() {
+                    0
+                } else {
+                    self.cursor.min(self.items.len() - 1)
+                };
+            }
+        } else {
+            let query_str = self.query.trim();
+            if query_str.is_empty() {
+                self.items = self.all_items.clone();
+            } else {
+                let mut scored_items: Vec<(u32, PickerItem)> = Vec::new();
+                for item in &self.all_items {
+                    let disp = item.display_string();
+                    if let Some(score) = crate::search::fuzzy_match_score(query_str, &disp) {
+                        scored_items.push((score, item.clone()));
+                    }
+                }
+                scored_items.sort_by(|a, b| b.0.cmp(&a.0));
+                self.items = scored_items.into_iter().map(|(_, item)| item).collect();
+            }
             self.cursor = if self.items.is_empty() {
                 0
             } else {
-                self.cursor.min(self.items.len() - 1)
+                self.cursor.min(self.items.len().saturating_sub(1))
             };
         }
     }
@@ -254,7 +309,14 @@ impl PickerComponent {
         {
             base_path = p.base_path().to_path_buf();
         }
-        let full_path = selected_item.target_path(&base_path);
+        let full_path = match selected_item.target_path(&base_path) {
+            Some(path) => path,
+            None => {
+                self.preview_view = None;
+                self.preview_path = None;
+                return;
+            }
+        };
 
         if full_path.is_dir() {
             self.preview_view = None;
@@ -279,8 +341,11 @@ impl PickerComponent {
 
         self.preview_path = Some(full_path.clone());
 
-        // Instantly open the file safely (with error checking to prevent permission crashes)
-        match std::fs::OpenOptions::new().read(true).open(&full_path) {
+        self.load_file_preview(&full_path, load_offset, cols);
+    }
+
+    fn load_file_preview(&mut self, full_path: &Path, load_offset: u64, cols: usize) {
+        match std::fs::OpenOptions::new().read(true).open(full_path) {
             Ok(file) => {
                 let buff_file = crate::buffered_file::BufferedFile::new(
                     file,
@@ -293,7 +358,7 @@ impl PickerComponent {
                 }
             }
             Err(_) => {
-                self.preview_view = None; // Permission Denied
+                self.preview_view = None;
             }
         }
     }
@@ -459,7 +524,7 @@ impl PickerComponent {
     }
 
     fn build_preview_constraints(&self, preview_cols: usize) -> Vec<Constraint> {
-        crate::ui::compute_pane_constraints(&self.preview_transformer, preview_cols)
+        crate::ui::compute_pane_constraints(self.preview_transformer.as_ref(), preview_cols)
     }
 
     fn render_preview_panel(&mut self, frame: &mut Frame, theme: &Theme, rect: Rect) {
@@ -469,7 +534,7 @@ impl PickerComponent {
             .map(|item| item.display_string())
             .unwrap_or_default();
         let preview_block = Block::bordered()
-            .title(format!("Hex Preview ({})", title_path))
+            .title(format!("Preview [{}] ({})", self.preview_transformer.id(), title_path))
             .border_style(theme.title);
 
         let preview_inner = preview_block.inner(rect);
@@ -491,7 +556,7 @@ impl PickerComponent {
 
             let viewport_abs_start = preview_view.viewport_start_offset();
             let _ = ViewTransformer::transform(
-                &mut self.preview_transformer,
+                self.preview_transformer.as_mut(),
                 preview_view.active_bytes(),
                 preview_cols,
                 viewport_abs_start,
@@ -514,6 +579,12 @@ impl PickerComponent {
                 rows,
                 line_count,
             );
+        } else if let Some(selected_item) = self.items.get(self.cursor) {
+            if selected_item.target_path(std::path::Path::new(".")).is_none() {
+                selected_item.render_custom_preview(frame, theme, preview_inner);
+            } else {
+                self.render_preview_error_message(frame, rect);
+            }
         } else {
             self.render_preview_error_message(frame, rect);
         }
@@ -565,20 +636,16 @@ impl PickerComponent {
 
 impl PickerComponent {
     fn handle_type_char(&mut self, c: char, ctx: &mut AppContext) -> crate::Result<bool> {
-        if self.mode == PickerMode::FileSearch {
-            self.query.push(c);
-            self.cursor = 0;
-            self.update_search();
-            self.update_preview(ctx.cols);
-            ctx.emit(AppSignal::MarkDirty);
-            Ok(true)
-        } else {
-            Ok(false)
-        }
+        self.query.push(c);
+        self.cursor = 0;
+        self.update_search();
+        self.update_preview(ctx.cols);
+        ctx.emit(AppSignal::MarkDirty);
+        Ok(true)
     }
 
     fn handle_backspace(&mut self, ctx: &mut AppContext) -> crate::Result<bool> {
-        if self.mode == PickerMode::FileSearch {
+        if !self.query.is_empty() {
             self.query.pop();
             self.cursor = 0;
             self.update_search();
@@ -671,6 +738,7 @@ impl Component for PickerComponent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transformer::HexSymbolTransformer;
 
     #[test]
     fn test_picker_item_helpers() {
@@ -682,7 +750,7 @@ mod tests {
 
         assert_eq!(
             file_item.target_path(base),
-            PathBuf::from("/workspace/src/picker.rs")
+            Some(PathBuf::from("/workspace/src/picker.rs"))
         );
         assert_eq!(file_item.display_string(), "src/picker.rs");
         assert_eq!(file_item.highlight_range(), None);
@@ -704,11 +772,17 @@ mod tests {
         let grep_item = PickerItem::GrepMatch(grep_match);
         assert_eq!(
             grep_item.target_path(base),
-            PathBuf::from("/workspace/foo.txt")
+            Some(PathBuf::from("/workspace/foo.txt"))
         );
         assert_eq!(grep_item.display_string(), "[0x00000064] match");
         assert_eq!(grep_item.highlight_range(), Some((100, 110)));
         assert!(!grep_item.is_sentinel());
+
+        let view_item = PickerItem::View {
+            id: "core.hex_symbol".to_string(),
+            name: "Hex View".to_string(),
+        };
+        assert_eq!(view_item.target_path(base), None);
     }
 
     #[test]
@@ -734,6 +808,7 @@ mod tests {
             "query".to_string(),
             true,
             true,
+            Box::new(HexSymbolTransformer::default()),
             &PickerConfig::default(),
         );
         assert_eq!(picker.items.len(), 4);
@@ -804,6 +879,7 @@ mod tests {
             "query".to_string(),
             true,
             true,
+            Box::new(HexSymbolTransformer::default()),
             &PickerConfig::default(),
         );
         let mut signals = Vec::new();
@@ -898,6 +974,7 @@ mod tests {
             "Hexing".to_string(),
             false,
             false,
+            Box::new(HexSymbolTransformer::default()),
             &PickerConfig::default(),
         );
 

@@ -30,7 +30,7 @@ pub enum FooterState {
 // Layout Constants & Dimension Metrics
 pub use crate::config::layout_consts;
 
-use crate::config::{AppAction, InputMode, KeyBindings, PickerConfig, SequenceResult, Theme};
+use crate::config::{AppAction, Config, InputMode, KeyBindings, SequenceResult, Theme};
 use crate::config::PaneWidth;
 
 pub fn pane_width_to_constraint(width: PaneWidth) -> Constraint {
@@ -93,6 +93,41 @@ pub enum AppSignal {
     JumpToBufferBottom,
     StartSearch { query: String, offset: u64 },
 }
+impl AppSignal {
+    #[inline]
+    pub fn slide_up_line() -> Self {
+        AppSignal::RequestSlide(-1, -1)
+    }
+
+    #[inline]
+    pub fn slide_down_line() -> Self {
+        AppSignal::RequestSlide(1, 1)
+    }
+
+    #[inline]
+    pub fn slide_up_row(cols: usize) -> Self {
+        AppSignal::RequestSlide(-1, -(cols as i64))
+    }
+
+    #[inline]
+    pub fn slide_down_row(cols: usize) -> Self {
+        AppSignal::RequestSlide(1, cols as i64)
+    }
+
+    #[inline]
+    pub fn slide_up_page(rows: usize, cols: usize) -> Self {
+        let lines = -(rows as i64);
+        let bytes = -(rows.saturating_mul(cols) as i64);
+        AppSignal::RequestSlide(lines, bytes)
+    }
+
+    #[inline]
+    pub fn slide_down_page(rows: usize, cols: usize) -> Self {
+        let lines = rows as i64;
+        let bytes = rows.saturating_mul(cols) as i64;
+        AppSignal::RequestSlide(lines, bytes)
+    }
+}
 
 impl std::fmt::Debug for AppSignal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -154,6 +189,7 @@ pub trait ViewComponent: Component + Send + Sync {
     );
     fn key_bindings(&self) -> &ViewKeyBindings;
     fn sync_local_cursor(&mut self, global_cursor_offset: u64, view_start_offset: u64, cols: usize);
+    fn local_cursor_offset(&self, cols: usize) -> usize;
     fn as_any(&self) -> &dyn std::any::Any;
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
 }
@@ -263,6 +299,10 @@ impl ViewComponent for HexViewComponent {
         }
     }
 
+    fn local_cursor_offset(&self, cols: usize) -> usize {
+        self.local_row * cols + self.local_col
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
@@ -334,6 +374,11 @@ impl ViewComponent for PlainTextViewComponent {
         }
     }
 
+    fn local_cursor_offset(&self, cols: usize) -> usize {
+        self.local_row * cols + self.local_col
+    }
+
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
@@ -386,7 +431,7 @@ impl HexViewComponent {
                     self.local_col = cols.saturating_sub(1);
                     ctx.emit(AppSignal::MarkDirty);
                 } else {
-                    ctx.emit(AppSignal::RequestSlide(-1, -1));
+                    ctx.emit(AppSignal::slide_up_line());
                 }
                 true
             }
@@ -399,7 +444,7 @@ impl HexViewComponent {
                     self.local_col = 0;
                     ctx.emit(AppSignal::MarkDirty);
                 } else {
-                    ctx.emit(AppSignal::RequestSlide(1, 1));
+                    ctx.emit(AppSignal::slide_down_line());
                 }
                 true
             }
@@ -408,7 +453,7 @@ impl HexViewComponent {
                     self.local_row -= 1;
                     ctx.emit(AppSignal::MarkDirty);
                 } else {
-                    ctx.emit(AppSignal::RequestSlide(-1, -(cols as i64)));
+                    ctx.emit(AppSignal::slide_up_row(cols));
                 }
                 true
             }
@@ -417,7 +462,7 @@ impl HexViewComponent {
                     self.local_row += 1;
                     ctx.emit(AppSignal::MarkDirty);
                 } else {
-                    ctx.emit(AppSignal::RequestSlide(1, cols as i64));
+                    ctx.emit(AppSignal::slide_down_row(cols));
                 }
                 true
             }
@@ -431,13 +476,11 @@ impl HexViewComponent {
 
         match action {
             AppAction::ScrollDownPage => {
-                let page_size_bytes = (rows * cols) as i64;
-                ctx.emit(AppSignal::RequestSlide(rows as i64, page_size_bytes));
+                ctx.emit(AppSignal::slide_down_page(rows, cols));
                 true
             }
             AppAction::ScrollUpPage => {
-                let page_size_bytes = (rows * cols) as i64;
-                ctx.emit(AppSignal::RequestSlide(-(rows as i64), -page_size_bytes));
+                ctx.emit(AppSignal::slide_up_page(rows, cols));
                 true
             }
             AppAction::ScrollToTop => {
@@ -498,55 +541,111 @@ impl Default for PlainTextViewComponent {
     }
 }
 
-impl Component for PlainTextViewComponent {
-    fn handle_action(&mut self, action: &AppAction, ctx: &mut AppContext) -> crate::Result<bool> {
+impl PlainTextViewComponent {
+    fn handle_cursor_action(&mut self, action: &AppAction, ctx: &mut AppContext) -> bool {
         let cols = ctx.cols;
         let rows = ctx.rows;
+
         match action {
-            AppAction::Quit => {
-                ctx.emit(AppSignal::Quit);
-                Ok(true)
+            AppAction::MoveCursorLeft => {
+                if self.local_col > 0 {
+                    self.local_col -= 1;
+                    ctx.emit(AppSignal::MarkDirty);
+                } else if self.local_row > 0 {
+                    self.local_row -= 1;
+                    self.local_col = cols.saturating_sub(1);
+                    ctx.emit(AppSignal::MarkDirty);
+                } else {
+                    ctx.emit(AppSignal::slide_up_line());
+                }
+                true
             }
-            AppAction::ToggleViewMode => {
-                ctx.emit(AppSignal::ToggleViewMode);
-                Ok(true)
+            AppAction::MoveCursorRight => {
+                if self.local_col + 1 < cols {
+                    self.local_col += 1;
+                    ctx.emit(AppSignal::MarkDirty);
+                } else if self.local_row + 1 < rows {
+                    self.local_row += 1;
+                    self.local_col = 0;
+                    ctx.emit(AppSignal::MarkDirty);
+                } else {
+                    ctx.emit(AppSignal::slide_down_line());
+                }
+                true
             }
             AppAction::MoveCursorUp => {
-                ctx.emit(AppSignal::RequestSlide(-1, -(cols as i64)));
-                Ok(true)
+                if self.local_row > 0 {
+                    self.local_row -= 1;
+                    ctx.emit(AppSignal::MarkDirty);
+                } else {
+                    ctx.emit(AppSignal::slide_up_row(cols));
+                }
+                true
             }
             AppAction::MoveCursorDown => {
-                ctx.emit(AppSignal::RequestSlide(1, cols as i64));
-                Ok(true)
+                if self.local_row + 1 < rows {
+                    self.local_row += 1;
+                    ctx.emit(AppSignal::MarkDirty);
+                } else {
+                    ctx.emit(AppSignal::slide_down_row(cols));
+                }
+                true
             }
+            _ => false,
+        }
+    }
+
+    fn handle_scroll_action(&mut self, action: &AppAction, ctx: &mut AppContext) -> bool {
+        let cols = ctx.cols;
+        let rows = ctx.rows;
+
+        match action {
             AppAction::ScrollDownPage => {
-                let page_size_bytes = (rows * cols) as i64;
-                ctx.emit(AppSignal::RequestSlide(rows as i64, page_size_bytes));
-                Ok(true)
+                ctx.emit(AppSignal::slide_down_page(rows, cols));
+                true
             }
             AppAction::ScrollUpPage => {
-                let page_size_bytes = (rows * cols) as i64;
-                ctx.emit(AppSignal::RequestSlide(-(rows as i64), -page_size_bytes));
-                Ok(true)
+                ctx.emit(AppSignal::slide_up_page(rows, cols));
+                true
             }
             AppAction::ScrollToTop => {
                 ctx.emit(AppSignal::JumpToOffset(0));
-                Ok(true)
+                true
             }
             AppAction::ScrollToBottom => {
                 ctx.emit(AppSignal::JumpToOffset(u64::MAX));
-                Ok(true)
+                true
             }
             AppAction::JumpToBufferTop => {
                 ctx.emit(AppSignal::JumpToBufferTop);
-                Ok(true)
+                true
             }
             AppAction::JumpToBufferBottom => {
                 ctx.emit(AppSignal::JumpToBufferBottom);
-                Ok(true)
+                true
             }
-            _ => Ok(false),
+            _ => false,
         }
+    }
+}
+
+impl Component for PlainTextViewComponent {
+    fn handle_action(&mut self, action: &AppAction, ctx: &mut AppContext) -> crate::Result<bool> {
+        if action == &AppAction::Quit {
+            ctx.emit(AppSignal::Quit);
+            return Ok(true);
+        }
+        if action == &AppAction::ToggleViewMode {
+            ctx.emit(AppSignal::ToggleViewMode);
+            return Ok(true);
+        }
+        if self.handle_cursor_action(action, ctx) {
+            return Ok(true);
+        }
+        if self.handle_scroll_action(action, ctx) {
+            return Ok(true);
+        }
+        Ok(false)
     }
 }
 
@@ -554,9 +653,7 @@ pub struct UIApp {
     pub engine: FileEngine,
     pub plugin_manager: crate::plugin::PluginManager,
     exit: bool,
-    theme: Theme,
-    pub bindings: KeyBindings,
-    pub picker_config: PickerConfig,
+    pub config: Config,
 
     pub layers: Vec<AppLayer>,
 
@@ -569,7 +666,7 @@ pub struct UIApp {
     pub search_input: String,
     pub input_mode: InputMode,
     pub pending_reload_action: Option<AppAction>,
-
+    event_signals: Vec<AppSignal>,
     // Caching/State Retention
     last_area: Option<Rect>,                // Tracks screen area changes
     cached_layout: Option<ViewportLayout>, // Remembers previous layout
@@ -673,7 +770,7 @@ impl UIApp {
 
     pub fn new(
         engine: FileEngine,
-        picker_config: PickerConfig,
+        config: Config,
         initial_size: Rect,
     ) -> UIApp {
         let mut layers = Vec::new();
@@ -693,9 +790,7 @@ impl UIApp {
             engine,
             plugin_manager: crate::plugin::PluginManager::new(),
             exit: false,
-            theme: Theme::default(),
-            bindings: KeyBindings::default(),
-            picker_config,
+            config,
             layers,
             sequence_accumulator: Vec::new(),
             ambiguous_fallback: None,
@@ -705,14 +800,16 @@ impl UIApp {
             search_input: String::new(),
             input_mode: InputMode::Normal,
             pending_reload_action: None,
+            event_signals: Vec::new(),
             last_area,
             cached_layout,
         }
     }
 
-    pub fn load_theme<P: AsRef<std::path::Path>>(&mut self, path: P) -> Result<&mut Self> {
-        self.theme = Theme::from_file(path)?;
-        Ok(self)
+    pub fn apply_config(&mut self, config: Config) {
+        self.config = config;
+        self.cached_layout = None;
+        self.engine.is_dirty = true;
     }
 
     pub fn get_cursor_offset(&self) -> u64 {
@@ -741,6 +838,7 @@ impl UIApp {
         } else {
             self.layers[0] = new_base;
         }
+        self.cached_layout = None;
         self.engine.is_dirty = true;
     }
 
@@ -903,7 +1001,8 @@ impl UIApp {
                 let available = self.plugin_manager.available_views();
                 let picker = crate::picker::PickerComponent::new_view_switcher(
                     &available,
-                    &self.picker_config,
+                    self.engine.transformer.clone_box(),
+                    &self.config.picker,
                 );
                 self.layers.push(AppLayer::FuzzyFinder(Box::new(picker)));
                 self.engine.is_dirty = true;
@@ -927,8 +1026,8 @@ impl UIApp {
         if let Err(e) = self.engine.start_search(
             query_str,
             load_offset,
-            self.picker_config.match_limit,
-            self.picker_config.search_chunk_size,
+            self.config.picker.match_limit,
+            self.config.picker.search_chunk_size,
         ) {
             self.engine.grep_state.error = Some(e.to_string());
         } else {
@@ -996,7 +1095,7 @@ impl UIApp {
                     if cols == 0 {
                         Ok(false)
                     } else {
-                        Ok(file_view.will_slide_reload(row_delta * cols as i64)?)
+                        Ok(file_view.will_slide_reload(row_delta.saturating_mul(cols as i64))?)
                     }
                 }
                 AppSignal::JumpToOffset(target_offset) => {
@@ -1089,7 +1188,7 @@ impl UIApp {
     fn render_view(&mut self, frame: &mut Frame) {
         let current_area = frame.area();
 
-        if Some(current_area) != self.last_area {
+        if Some(current_area) != self.last_area || self.cached_layout.is_none() {
             self.engine.is_dirty = true;
             self.last_area = Some(current_area);
             self.cached_layout = Some(ViewportLayout::compute(
@@ -1120,13 +1219,13 @@ impl UIApp {
         for layer in &mut self.layers {
             match layer {
                 AppLayer::Welcome(welcome) => {
-                    welcome.render(frame, &self.theme, &self.bindings);
+                    welcome.render(frame, &self.config.theme, &self.config.bindings);
                 }
                 AppLayer::View(layer_view) => {
                     if let Some(ref layout) = self.cached_layout {
                         let view_widget = MainView {
-                            theme: &self.theme,
-                            bindings: &self.bindings,
+                            theme: &self.config.theme,
+                            bindings: &self.config.bindings,
                             layout,
                             engine: &self.engine,
                             footer_state: self.footer_state,
@@ -1137,7 +1236,7 @@ impl UIApp {
                     }
                 }
                 AppLayer::FuzzyFinder(component) => {
-                    component.render(frame, &self.theme, &self.picker_config);
+                    component.render(frame, &self.config.theme, &self.config.picker);
                 }
             }
         }
@@ -1260,7 +1359,8 @@ impl UIApp {
                 } else {
                     let mut finder = crate::picker::PickerComponent::new_file_search(
                         self.engine.shared_picker.clone(),
-                        &self.picker_config,
+                        self.engine.transformer.clone_box(),
+                        &self.config.picker,
                     );
                     finder.active = true;
                     finder.update_search();
@@ -1278,7 +1378,8 @@ impl UIApp {
                         self.engine.grep_state.query.clone(),
                         self.engine.grep_state.has_more_backward,
                         self.engine.grep_state.has_more_forward,
-                        &self.picker_config,
+                        self.engine.transformer.clone_box(),
+                        &self.config.picker,
                     );
                     signals.push(AppSignal::PushLayer(AppLayer::FuzzyFinder(Box::new(picker))));
                 }
@@ -1306,13 +1407,13 @@ impl UIApp {
 
     fn sync_cursor_after_directional_move(&mut self, cols: usize) {
         let Some(AppLayer::View(layer_view)) = self.layers.first() else { return; };
-        let Some(component) = layer_view.component.as_any().downcast_ref::<HexViewComponent>() else { return; };
         let Some(ref fv) = self.engine.file_view else { return; };
 
         let file_len = fv.file_size().unwrap_or(0);
         if file_len > 0 {
             let view_start = fv.viewport_start_offset();
-            let target_offset = view_start + (component.local_row * cols + component.local_col) as u64;
+            let relative = layer_view.component.local_cursor_offset(cols);
+            let target_offset = view_start.saturating_add(relative as u64);
             self.engine.cursor_offset = target_offset.min(file_len.saturating_sub(1));
         }
     }
@@ -1450,6 +1551,7 @@ impl UIApp {
         }
 
         let res = self
+            .config
             .bindings
             .resolve_sequence(input_mode, &self.sequence_accumulator);
 
@@ -1475,6 +1577,7 @@ impl UIApp {
 
                 self.sequence_accumulator.push((code, mods));
                 let re_res = self
+                    .config
                     .bindings
                     .resolve_sequence(input_mode, &self.sequence_accumulator);
                 match re_res {
@@ -1523,12 +1626,40 @@ impl UIApp {
                 self.resolve_and_dispatch_key(code, mods, input_mode)?;
                 Ok(None)
             }
+            Event::Mouse(mouse_event) => {
+                self.handle_mouse_event(mouse_event)?;
+                Ok(None)
+            }
             Event::Resize(cols, rows) => {
                 self.engine.is_dirty = true;
                 Ok(Some(Event::Resize(cols, rows)))
             }
             event => Ok(Some(event)),
         }
+    }
+
+    fn handle_mouse_event(&mut self, mouse_event: crossterm::event::MouseEvent) -> Result<()> {
+        use crossterm::event::MouseEventKind;
+        let action = match mouse_event.kind {
+            MouseEventKind::ScrollDown => AppAction::MoveCursorDown,
+            MouseEventKind::ScrollUp => AppAction::MoveCursorUp,
+            _ => return Ok(()),
+        };
+
+        let (cols, rows) = self
+            .cached_layout
+            .as_ref()
+            .map(|l| (l.cols, l.rows))
+            .unwrap_or((layout_consts::DEFAULT_LAYOUT_COLS, layout_consts::DEFAULT_LAYOUT_ROWS));
+
+        self.event_signals.clear();
+        let mut signals = std::mem::take(&mut self.event_signals);
+        self.process_layer_dispatch(&action, cols, rows, &mut signals)?;
+        for sig in signals.drain(..) {
+            self.execute_pending_signal(sig)?;
+        }
+        self.event_signals = signals;
+        Ok(())
     }
 }
 
@@ -1721,7 +1852,6 @@ impl Widget for &UIApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::PickerConfig;
     use std::io::Write;
 
     #[test]
@@ -1763,9 +1893,9 @@ mod tests {
 
     #[test]
     fn test_ui_app_init() {
-        let picker_config = PickerConfig::default();
+        let config = Config::default();
         let engine = FileEngine::new(std::env::temp_dir(), 1024);
-        let app = UIApp::new(engine, picker_config, Rect::new(0, 0, 80, 24));
+        let app = UIApp::new(engine, config, Rect::new(0, 0, 80, 24));
 
         assert!(matches!(app.layers[0], AppLayer::Welcome(_)));
         assert_eq!(app.engine.retained_capacity, 1024);
@@ -1790,9 +1920,9 @@ mod tests {
 
     #[test]
     fn test_ui_app_open_file() {
-        let picker_config = PickerConfig::default();
+        let config = Config::default();
         let engine = FileEngine::new(std::env::temp_dir(), 1024);
-        let mut app = UIApp::new(engine, picker_config, Rect::new(0, 0, 80, 24));
+        let mut app = UIApp::new(engine, config, Rect::new(0, 0, 80, 24));
 
         let path = std::env::temp_dir().join("test_ui_app_open_file.txt");
         {
@@ -1826,8 +1956,8 @@ mod tests {
         let mut engine = FileEngine::new(std::env::temp_dir(), 1024);
         engine.open_file(&path).unwrap();
 
-        let picker_config = PickerConfig::default();
-        let mut app = UIApp::new(engine, picker_config, Rect::new(0, 0, 80, 24));
+        let config = Config::default();
+        let mut app = UIApp::new(engine, config, Rect::new(0, 0, 80, 24));
         app.cached_layout = Some(ViewportLayout {
             header: Rect::default(),
             data_area: Rect::default(),
@@ -1844,7 +1974,7 @@ mod tests {
         }
 
         let j_key = (KeyCode::Char('j'), KeyModifiers::NONE);
-        app.bindings.mappings.insert(
+        app.config.bindings.mappings.insert(
             (InputMode::Normal, vec![j_key, j_key]),
             AppAction::ToggleViewMode,
         );
@@ -1859,7 +1989,7 @@ mod tests {
             .map(|l| l.input_mode())
             .unwrap_or(InputMode::Normal);
         let res = app
-            .bindings
+            .config.bindings
             .resolve_sequence(input_mode, &app.sequence_accumulator);
         assert_eq!(
             res,
@@ -1870,7 +2000,7 @@ mod tests {
         app.sequence_accumulator
             .push((KeyCode::Char('k'), KeyModifiers::NONE));
         let res_jk = app
-            .bindings
+            .config.bindings
             .resolve_sequence(input_mode, &app.sequence_accumulator);
         assert_eq!(res_jk, crate::config::SequenceResult::NoMatch);
 
@@ -1887,7 +2017,7 @@ mod tests {
         app.sequence_accumulator
             .push((KeyCode::Char('k'), KeyModifiers::NONE));
         let re_res = app
-            .bindings
+            .config.bindings
             .resolve_sequence(input_mode, &app.sequence_accumulator);
         assert_eq!(
             re_res,
@@ -1917,8 +2047,8 @@ mod tests {
         let mut engine = FileEngine::new(std::env::temp_dir(), 1024);
         engine.open_file(&path).unwrap();
 
-        let picker_config = PickerConfig::default();
-        let mut app = UIApp::new(engine, picker_config, Rect::new(0, 0, 80, 24));
+        let config = Config::default();
+        let mut app = UIApp::new(engine, config, Rect::new(0, 0, 80, 24));
         app.cached_layout = Some(ViewportLayout {
             header: Rect::default(),
             data_area: Rect::default(),
@@ -1935,7 +2065,7 @@ mod tests {
         }
 
         let j_key = (KeyCode::Char('j'), KeyModifiers::NONE);
-        app.bindings.mappings.insert(
+        app.config.bindings.mappings.insert(
             (InputMode::Normal, vec![j_key, j_key]),
             AppAction::ToggleViewMode,
         );
@@ -1961,9 +2091,9 @@ mod tests {
 
     #[test]
     fn test_replace_base_layer_signal() {
-        let picker_config = PickerConfig::default();
+        let config = Config::default();
         let engine = FileEngine::new(std::env::temp_dir(), 1024);
-        let mut app = UIApp::new(engine, picker_config, Rect::new(0, 0, 80, 24));
+        let mut app = UIApp::new(engine, config, Rect::new(0, 0, 80, 24));
 
         assert!(matches!(app.layers[0], AppLayer::Welcome(_)));
 
@@ -2013,8 +2143,8 @@ mod tests {
         let mut engine = FileEngine::new(std::env::temp_dir(), 1024);
         engine.open_file(&path).unwrap();
 
-        let picker_config = PickerConfig::default();
-        let mut app = UIApp::new(engine, picker_config, Rect::new(0, 0, 80, 24));
+        let config = Config::default();
+        let mut app = UIApp::new(engine, config, Rect::new(0, 0, 80, 24));
 
         app.dispatch_action(AppAction::Search).unwrap();
         assert_eq!(app.footer_state, FooterState::SearchPrompt);
@@ -2128,8 +2258,8 @@ mod tests {
         let mut engine = FileEngine::new(std::env::temp_dir(), 40);
         engine.open_file(&path).unwrap();
 
-        let picker_config = PickerConfig::default();
-        let mut app = UIApp::new(engine, picker_config, Rect::new(0, 0, 80, 3));
+        let config = Config::default();
+        let mut app = UIApp::new(engine, config, Rect::new(0, 0, 80, 3));
         app.engine.transform_active_view(16, 1);
 
         app.engine.grep_state.is_searching = true;
@@ -2183,8 +2313,8 @@ mod tests {
         let mut engine = FileEngine::new(std::env::temp_dir(), 1024);
         engine.open_file(&path).unwrap();
 
-        let picker_config = PickerConfig::default();
-        let mut app = UIApp::new(engine, picker_config, Rect::new(0, 0, 80, 24));
+        let config = Config::default();
+        let mut app = UIApp::new(engine, config, Rect::new(0, 0, 80, 24));
 
         app.cached_layout = Some(ViewportLayout {
             header: Rect::default(),
@@ -2281,8 +2411,8 @@ mod tests {
         let mut engine = FileEngine::new(std::env::temp_dir(), 1024);
         engine.open_file(&path).unwrap();
 
-        let picker_config = PickerConfig::default();
-        let mut app = UIApp::new(engine, picker_config, Rect::new(0, 0, 80, 24));
+        let config = Config::default();
+        let mut app = UIApp::new(engine, config, Rect::new(0, 0, 80, 24));
 
         if let AppLayer::View(ref mut lv) = app.layers[0] {
             if let Some(hex_comp) = lv.component.as_any_mut().downcast_mut::<HexViewComponent>() {
@@ -2352,8 +2482,8 @@ mod tests {
 
         let mut engine = FileEngine::new(std::env::temp_dir(), 1024);
         engine.open_file(&path).unwrap();
-        let picker_config = PickerConfig::default();
-        let mut app = UIApp::new(engine, picker_config, Rect::new(0, 0, 80, 24));
+        let config = Config::default();
+        let mut app = UIApp::new(engine, config, Rect::new(0, 0, 80, 24));
 
         // Phase 1: Handling heavy signal sets EngineStatus::Loading and enqueues pending_signal
         app.handle_signal(AppSignal::JumpToOffset(20), 16, 20).unwrap();
@@ -2384,8 +2514,8 @@ mod tests {
 
         let mut engine = FileEngine::new(std::env::temp_dir(), 1024);
         engine.open_file(&path).unwrap();
-        let picker_config = PickerConfig::default();
-        let mut app = UIApp::new(engine, picker_config, Rect::new(0, 0, 80, 24));
+        let config = Config::default();
+        let mut app = UIApp::new(engine, config, Rect::new(0, 0, 80, 24));
 
         // Switch to plain text layer first
         app.replace_base_layer(UIApp::create_layer_view_for_mode(ViewMode::PlainText));
@@ -2539,8 +2669,8 @@ mod tests {
         let mut engine = FileEngine::new(std::env::temp_dir(), 1024);
         engine.open_file(&path).unwrap();
 
-        let picker_config = PickerConfig::default();
-        let mut app = UIApp::new(engine, picker_config, Rect::new(0, 0, 80, 24));
+        let config = Config::default();
+        let mut app = UIApp::new(engine, config, Rect::new(0, 0, 80, 24));
 
         let available = app.plugin_manager.available_views();
         assert!(!available.is_empty());
