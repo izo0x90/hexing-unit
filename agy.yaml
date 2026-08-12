@@ -1,0 +1,18 @@
+profile: default
+project_name: hexing-unit
+agent: omp
+auth_mode: sbx_persistent
+build_args:
+  RUST_VERSION: stable
+setup_scripts:
+- cargo fetch
+env:
+- ENVIRONMENT=development
+use_native_login: false
+sbx:
+  enabled: true
+  agent: omp
+  clone: true
+  kits:
+  - omp
+  - prime-agent
