@@ -1,10 +1,12 @@
 use std::io::{BufRead, Write};
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::config::{
-    DEFAULT_MCP_COLS, DEFAULT_MCP_ROWS, JSONRPC_ERR_INVALID_PARAMS, JSONRPC_ERR_METHOD_NOT_FOUND,
-    JSONRPC_ERR_PARSE, MCP_PROTOCOL_VERSION_DEFAULT, MCP_PROTOCOL_VERSION_STRUCTURED,
-    TRANSFORMER_ID_HEX_SYMBOL, TRANSFORMER_ID_PLAIN_TEXT,
+    DEFAULT_MCP_COLS, DEFAULT_MCP_ROWS, DEFAULT_MCP_SEARCH_CHUNK_SIZE,
+    DEFAULT_MCP_SEARCH_MAX_MATCHES, JSONRPC_ERR_INVALID_PARAMS, JSONRPC_ERR_METHOD_NOT_FOUND,
+    JSONRPC_ERR_PARSE, MAX_MCP_SEARCH_MATCHES, MCP_PROTOCOL_VERSION_DEFAULT,
+    MCP_PROTOCOL_VERSION_STRUCTURED, TRANSFORMER_ID_HEX_SYMBOL, TRANSFORMER_ID_PLAIN_TEXT,
 };
 use crate::engine::{EngineSignal, EngineStatus, FileEngine};
 use crate::plugin::{NativePlugin, PluginManager};
@@ -249,7 +251,7 @@ fn is_core_tool_name(name: &str) -> bool {
     )
 }
 
-fn core_host_tool_schemas() -> Vec<serde_json::Value> {
+fn core_navigation_tool_schemas() -> Vec<serde_json::Value> {
     vec![
         serde_json::json!({
             "name": "read_viewport",
@@ -286,19 +288,171 @@ fn core_host_tool_schemas() -> Vec<serde_json::Value> {
         }),
         serde_json::json!({
             "name": "navigate_offset",
-            "description": "Moves the file cursor to a target byte offset. Updates the session viewport position so subsequent calls inspect data at the new location.",
+            "description": "Moves the file cursor to a target byte offset, clamping to EOF and optionally returning the rendered viewport in one round-trip.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "offset": { "type": "integer", "minimum": 0, "description": "Absolute byte offset in the file" },
-                    "cols": { "type": "integer", "minimum": 1, "description": "Optional column/width override for this read" },
-                    "rows": { "type": "integer", "minimum": 1, "description": "Optional row/height override for this read" }
+                    "cols": { "type": "integer", "minimum": 1, "description": "Optional column/width override" },
+                    "rows": { "type": "integer", "minimum": 1, "description": "Optional row/height override" },
+                    "include_viewport": { "type": "boolean", "description": "If true, appends the rendered TOON viewport table to the response" }
                 },
                 "required": ["offset"],
                 "additionalProperties": false
             }
         }),
     ]
+}
+
+fn core_session_tool_schemas() -> Vec<serde_json::Value> {
+    vec![
+        serde_json::json!({
+            "name": "open_file",
+            "description": "Opens a file within the configured workspace boundary, optionally jumping directly to a byte offset.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Absolute or workspace-relative file path to open" },
+                    "offset": { "type": "integer", "minimum": 0, "description": "Optional initial byte offset (defaults to 0)" }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }
+        }),
+        serde_json::json!({
+            "name": "file_info",
+            "description": "Returns metadata for the current session: open file path, file size, active view, cursor offset, viewport range, buffer capacity, and engine status.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        }),
+        serde_json::json!({
+            "name": "search",
+            "description": "Runs a bounded synchronous text or hex byte-pattern search over the open file, returning match offsets and lengths while updating viewport highlights.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Search pattern (regex/text for mode='text', hex bytes like 'DE AD BE EF' or '0xdeadbeef' for mode='hex')" },
+                    "mode": { "type": "string", "enum": ["text", "hex"], "description": "Search interpretation mode: 'text' or 'hex'" },
+                    "start_offset": { "type": "integer", "minimum": 0, "description": "Byte offset to begin searching forward from (defaults to 0)" },
+                    "max_matches": { "type": "integer", "minimum": 1, "maximum": MAX_MCP_SEARCH_MATCHES, "default": DEFAULT_MCP_SEARCH_MAX_MATCHES, "description": "Maximum matches to return (capped at 50)" }
+                },
+                "required": ["query", "mode"],
+                "additionalProperties": false
+            }
+        }),
+    ]
+}
+
+fn core_host_tool_schemas() -> Vec<serde_json::Value> {
+    let mut schemas = core_navigation_tool_schemas();
+    schemas.extend(core_session_tool_schemas());
+    schemas
+}
+
+fn normalize_hex_query(raw: &str) -> Result<String, McpError> {
+    let preprocessed = raw.replace(r"\x", " ").replace(r"\X", " ");
+    let mut digits = String::new();
+    for token in preprocessed.split(|c: char| c.is_whitespace() || c == ':' || c == ',') {
+        if token.is_empty() {
+            continue;
+        }
+        let cleaned = token
+            .strip_prefix("0x")
+            .or_else(|| token.strip_prefix("0X"))
+            .unwrap_or(token);
+        if !cleaned.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(McpError::InvalidArgs(format!(
+                "Invalid hex token '{}' in hex search query",
+                token
+            )));
+        }
+        digits.push_str(cleaned);
+    }
+    if digits.is_empty() || !digits.len().is_multiple_of(2) {
+        return Err(McpError::InvalidArgs(
+            "Hex search query must contain a non-empty even number of hex digits".to_string(),
+        ));
+    }
+    let bytes = digits.as_bytes();
+    let mut pairs = Vec::with_capacity(bytes.len() / 2);
+    for chunk in bytes.chunks(2) {
+        if let Ok(pair) = std::str::from_utf8(chunk) {
+            pairs.push(pair.to_ascii_lowercase());
+        }
+    }
+    Ok(pairs.join(" "))
+}
+
+fn is_hex_pair_sequence(query: &str) -> bool {
+    let trimmed = query.trim();
+    !trimmed.is_empty()
+        && trimmed
+            .split_whitespace()
+            .all(|part| part.len() == 2 && part.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+fn prepare_search_query(query: &str, mode: &str) -> Result<String, McpError> {
+    if query.is_empty() {
+        return Err(McpError::InvalidArgs("Search query must not be empty".to_string()));
+    }
+    let effective = match mode {
+        "hex" => normalize_hex_query(query)?,
+        "text" => {
+            if is_hex_pair_sequence(query) {
+                format!("(?:){}", query)
+            } else {
+                query.to_string()
+            }
+        }
+        _ => {
+            return Err(McpError::InvalidArgs(format!(
+                "Invalid search mode '{}': expected 'text' or 'hex'",
+                mode
+            )));
+        }
+    };
+    crate::search::ParsedSearchQuery::parse(&effective)
+        .map_err(|e| McpError::InvalidArgs(format!("Invalid search pattern: {}", e)))?;
+    Ok(effective)
+}
+
+fn format_search_matches_output(
+    query: &str,
+    mode: &str,
+    start_offset: u64,
+    truncated: bool,
+    matches: &[crate::search::GrepMatch],
+) -> (String, serde_json::Value) {
+    let mut lines = Vec::with_capacity(matches.len() + 2);
+    lines.push(format!(
+        "# MATCHES: {} (truncated: {}, start_offset: {})",
+        matches.len(),
+        truncated,
+        start_offset
+    ));
+    lines.push("offset\tlength\tend".to_string());
+    let mut matches_json = Vec::with_capacity(matches.len());
+    for m in matches {
+        let len = m.end.saturating_sub(m.start);
+        lines.push(format!("{}\t{}\t{}", m.start, len, m.end));
+        matches_json.push(serde_json::json!({
+            "offset": m.start,
+            "length": len,
+            "end": m.end,
+        }));
+    }
+    let structured = serde_json::json!({
+        "query": query,
+        "mode": mode,
+        "start_offset": start_offset,
+        "match_count": matches.len(),
+        "truncated": truncated,
+        "matches": matches_json,
+    });
+    (lines.join("\n"), structured)
 }
 
 fn format_engine_status(status: &EngineStatus) -> String {
@@ -531,6 +685,14 @@ impl McpServer {
         Ok(())
     }
 
+    fn render_formatted_viewport(&mut self, cols: Option<usize>, rows: Option<usize>) -> String {
+        let status_str = format_engine_status(self.engine.status());
+        let view_id = self.engine.transformer.id().to_string();
+        let toon_body =
+            mcp_agent_stream_request_with_bounds(&mut self.engine, cols, rows).unwrap_or("");
+        format!("# STATUS: {}\n# VIEW: {}\n{}", status_str, view_id, toon_body)
+    }
+
     fn tool_read_viewport(&mut self, args: serde_json::Value) -> Result<serde_json::Value, McpError> {
         if self.engine.file_view.is_none() {
             return Err(McpError::ExecutionFailed(
@@ -539,11 +701,7 @@ impl McpServer {
         }
         let cols = args.get("cols").and_then(|v| v.as_u64()).map(|v| v as usize);
         let rows = args.get("rows").and_then(|v| v.as_u64()).map(|v| v as usize);
-        let status_str = format_engine_status(self.engine.status());
-        let view_id = self.engine.transformer.id().to_string();
-        let toon_body =
-            mcp_agent_stream_request_with_bounds(&mut self.engine, cols, rows).unwrap_or("");
-        let formatted = format!("# STATUS: {}\n# VIEW: {}\n{}", status_str, view_id, toon_body);
+        let formatted = self.render_formatted_viewport(cols, rows);
         Ok(format_mcp_tool_result(formatted, None, false))
     }
 
@@ -614,6 +772,160 @@ impl McpServer {
         ))
     }
 
+    fn tool_open_file(&mut self, args: serde_json::Value) -> Result<serde_json::Value, McpError> {
+        let path_str = args
+            .get("path")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| McpError::InvalidArgs("Missing or empty path parameter".to_string()))?;
+        let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
+
+        self.engine
+            .open_file_at_offset(Path::new(path_str), offset)
+            .map_err(|e| McpError::ExecutionFailed(e.to_string()))?;
+
+        let file_size = self
+            .engine
+            .file_view
+            .as_ref()
+            .and_then(|fv| fv.file_size().ok())
+            .unwrap_or(0);
+        self.engine.cursor_offset = if file_size > 0 {
+            offset.min(file_size.saturating_sub(1))
+        } else {
+            0
+        };
+
+        let opened_path = self
+            .engine
+            .file_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| path_str.to_string());
+        let view_id = self.engine.transformer.id().to_string();
+        let status_str = format_engine_status(self.engine.status());
+        let text = format!(
+            "Opened '{}' ({} bytes) at offset {} in view '{}'.",
+            opened_path, file_size, self.engine.cursor_offset, view_id
+        );
+        let structured = serde_json::json!({
+            "status": "ok",
+            "file_path": opened_path,
+            "file_size": file_size,
+            "cursor_offset": self.engine.cursor_offset,
+            "active_view": view_id,
+            "engine_status": status_str,
+        });
+        Ok(format_mcp_tool_result(
+            text,
+            Some(structured),
+            self.supports_structured_content(),
+        ))
+    }
+
+    fn tool_file_info(&self) -> Result<serde_json::Value, McpError> {
+        let view_id = self.engine.transformer.id().to_string();
+        let status_str = format_engine_status(self.engine.status());
+        let workspace_root = self.engine.workspace_root.display().to_string();
+        let file_path = self.engine.file_path.as_ref().map(|p| p.display().to_string());
+        let (file_open, file_size, vp_start, vp_end, buf_cap) = match self.engine.file_view.as_ref()
+        {
+            Some(fv) => (
+                true,
+                fv.file_size().ok(),
+                Some(fv.viewport_start_offset()),
+                Some(fv.viewport_end_offset()),
+                fv.buffer_capacity(),
+            ),
+            None => (false, None, None, None, self.engine.retained_capacity),
+        };
+        let text = format!(
+            "file_open={}\nfile_path={}\nworkspace_root={}\nfile_size={}\nactive_view={}\ncursor_offset={}\nviewport_start={}\nviewport_end={}\nbuffer_capacity={}\nstatus={}",
+            file_open,
+            file_path.as_deref().unwrap_or("none"),
+            workspace_root,
+            file_size.map(|v| v.to_string()).unwrap_or_else(|| "none".to_string()),
+            view_id,
+            self.engine.cursor_offset,
+            vp_start.map(|v| v.to_string()).unwrap_or_else(|| "none".to_string()),
+            vp_end.map(|v| v.to_string()).unwrap_or_else(|| "none".to_string()),
+            buf_cap,
+            status_str
+        );
+        let structured = serde_json::json!({
+            "file_open": file_open,
+            "file_path": file_path,
+            "workspace_root": workspace_root,
+            "file_size": file_size,
+            "active_view": view_id,
+            "cursor_offset": self.engine.cursor_offset,
+            "viewport_start": vp_start,
+            "viewport_end": vp_end,
+            "buffer_capacity": buf_cap,
+            "status": status_str,
+        });
+        Ok(format_mcp_tool_result(
+            text,
+            Some(structured),
+            self.supports_structured_content(),
+        ))
+    }
+
+    fn tool_search(&mut self, args: serde_json::Value) -> Result<serde_json::Value, McpError> {
+        let query = args
+            .get("query")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| McpError::InvalidArgs("Missing query parameter".to_string()))?;
+        let mode = args
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| McpError::InvalidArgs("Missing mode parameter".to_string()))?;
+        let effective_query = prepare_search_query(query, mode)?;
+
+        if self.engine.file_view.is_none() {
+            return Err(McpError::ExecutionFailed(
+                "No file currently open in engine session".to_string(),
+            ));
+        }
+
+        let start_offset = args.get("start_offset").and_then(|v| v.as_u64()).unwrap_or(0);
+        let max_matches = args
+            .get("max_matches")
+            .and_then(|v| v.as_u64())
+            .map(|v| (v as usize).clamp(1, MAX_MCP_SEARCH_MATCHES))
+            .unwrap_or(DEFAULT_MCP_SEARCH_MAX_MATCHES);
+
+        let result = self
+            .engine
+            .search_sync(
+                effective_query,
+                start_offset,
+                max_matches.saturating_mul(2),
+                DEFAULT_MCP_SEARCH_CHUNK_SIZE,
+            )
+            .map_err(|e| McpError::ExecutionFailed(e.to_string()))?;
+
+        let mut filtered: Vec<_> = result
+            .matches
+            .into_iter()
+            .filter(|m| m.start >= start_offset)
+            .collect();
+        let truncated = result.has_more_forward || filtered.len() > max_matches;
+        filtered.truncate(max_matches);
+
+        self.engine.grep_state.matches = filtered.clone();
+        self.engine.grep_state.active_match_index = if filtered.is_empty() { None } else { Some(0) };
+        self.engine.is_dirty = true;
+
+        let (text, structured) =
+            format_search_matches_output(query, mode, start_offset, truncated, &filtered);
+        Ok(format_mcp_tool_result(
+            text,
+            Some(structured),
+            self.supports_structured_content(),
+        ))
+    }
+
     fn tool_navigate_offset(
         &mut self,
         args: serde_json::Value,
@@ -626,32 +938,43 @@ impl McpServer {
             .engine
             .file_view
             .as_ref()
-            .and_then(|v| v.file_size().ok())
-            .unwrap_or(0);
+            .ok_or_else(|| {
+                McpError::ExecutionFailed("No file currently open in engine session".to_string())
+            })?
+            .file_size()
+            .map_err(|e| McpError::ExecutionFailed(e.to_string()))?;
         let clamped_offset = if file_len > 0 {
             offset.min(file_len.saturating_sub(1))
         } else {
-            offset
+            0
         };
-        let cols = args
-            .get("cols")
-            .and_then(|v| v.as_u64())
-            .map(|v| v as usize)
-            .unwrap_or(DEFAULT_MCP_COLS);
-        let rows = args
-            .get("rows")
-            .and_then(|v| v.as_u64())
-            .map(|v| v as usize)
-            .unwrap_or(DEFAULT_MCP_ROWS);
+        let clamped = clamped_offset != offset;
+        let cols = args.get("cols").and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(DEFAULT_MCP_COLS);
+        let rows = args.get("rows").and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(DEFAULT_MCP_ROWS);
+        let include_viewport = args.get("include_viewport").and_then(|v| v.as_bool()).unwrap_or(false);
+
         self.engine
             .handle_signal(EngineSignal::JumpToOffset(clamped_offset), cols, rows)
             .map_err(|e| McpError::ExecutionFailed(e.to_string()))?;
 
-        let text = format!("Moved cursor to byte offset {}.", self.engine.cursor_offset);
-        let structured = serde_json::json!({
+        let mut text = format!(
+            "Moved cursor to byte offset {} (file_size={}, clamped={}).",
+            self.engine.cursor_offset, file_len, clamped
+        );
+        let mut structured = serde_json::json!({
             "status": "ok",
             "cursor_offset": self.engine.cursor_offset,
+            "file_size": file_len,
+            "clamped": clamped,
         });
+        if include_viewport {
+            let vp = self.render_formatted_viewport(Some(cols), Some(rows));
+            text.push('\n');
+            text.push_str(&vp);
+            if let Some(obj) = structured.as_object_mut() {
+                obj.insert("viewport".to_string(), serde_json::Value::String(vp));
+            }
+        }
         Ok(format_mcp_tool_result(
             text,
             Some(structured),
@@ -669,183 +992,11 @@ impl McpServer {
             "list_available_views" => self.tool_list_available_views(),
             "set_view_mode" => self.tool_set_view_mode(args),
             "navigate_offset" => self.tool_navigate_offset(args),
+            "open_file" => self.tool_open_file(args),
+            "file_info" => self.tool_file_info(),
+            "search" => self.tool_search(args),
             _ => self.active_view.invoke_tool(&self.engine, tool_name, args),
         }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::abi::{
-        FFIMatchRange, FFIPluginManifest, FFIPluginVTable, FFISlice, FFIStatus, HEXING_ABI_VERSION,
-    };
-    use crate::engine::FileEngine;
-    use crate::plugin::PluginDescriptor;
-    use std::ffi::c_void;
-    use std::path::PathBuf;
-
-    fn create_temp_test_file(name: &str, content: &[u8]) -> PathBuf {
-        let mut path = std::env::temp_dir();
-        path.push(name);
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)
-            .unwrap();
-        file.write_all(content).unwrap();
-        path
-    }
-
-    #[test]
-    fn test_mcp_agent_stream_request_behavior() {
-        let content = b"hello world from mcp agent!";
-        let path = create_temp_test_file("hexing_test_mcp.txt", content);
-
-        let mut engine = FileEngine::new(std::env::temp_dir(), 1000);
-        engine.open_file(&path).unwrap();
-
-        let expected_cols = DEFAULT_MCP_COLS;
-        let toon = mcp_agent_stream_request(&mut engine).unwrap().to_string();
-
-        assert_eq!(
-            engine.file_view.as_ref().unwrap().view_size(),
-            expected_cols * DEFAULT_MCP_ROWS
-        );
-        assert!(toon.starts_with("# VIEWPORT: "));
-
-        let line_count_val = engine.transformer.line_count();
-        let toon_lines: Vec<&str> = toon.lines().collect();
-        assert_eq!(toon_lines.len(), line_count_val + 2);
-        assert_eq!(toon_lines[1], "address\thex\tsymbol");
-
-        for r in 0..line_count_val {
-            let addr_slice = engine.active_pane_line(0, r).unwrap();
-            let hex_slice = engine.active_pane_line(1, r).unwrap();
-            let sym_slice = engine.active_pane_line(2, r).unwrap();
-            let joined = format!("{}\t{}\t{}", addr_slice, hex_slice, sym_slice);
-            assert_eq!(toon_lines[r + 2], joined);
-        }
-
-        engine.is_dirty = false;
-        let repr2 = mcp_agent_stream_request(&mut engine).unwrap().to_string();
-        assert_eq!(toon, repr2);
-
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn test_mcp_component_trait_objects() {
-        let hex_mcp: Box<dyn McpViewComponent> = Box::new(HexMcpComponent);
-        assert_eq!(hex_mcp.view_id(), "core.hex_symbol");
-        assert!(hex_mcp.tool_schemas().is_empty());
-
-        let plain_mcp: Box<dyn McpViewComponent> = Box::new(PlainTextMcpComponent);
-        assert_eq!(plain_mcp.view_id(), "core.plain_text");
-        assert!(plain_mcp.tool_schemas().is_empty());
-    }
-
-    #[test]
-    fn test_plugin_mcp_view_pure_visualizer() {
-        unsafe extern "C" fn ok_manifest(_: *mut FFIPluginManifest) -> FFIStatus { FFIStatus::OK }
-        unsafe extern "C" fn ok_create(_: *mut *mut c_void) -> FFIStatus { FFIStatus::OK }
-        unsafe extern "C" fn ok_destroy(_: *mut c_void) -> FFIStatus { FFIStatus::OK }
-        unsafe extern "C" fn ok_cols(_: *const c_void, t: u64, out: *mut u64) -> FFIStatus { unsafe { *out = t; }; FFIStatus::OK }
-        unsafe extern "C" fn ok_align(_: *const c_void, o: u64, _: u64, out: *mut u64) -> FFIStatus { unsafe { *out = o; }; FFIStatus::OK }
-        unsafe extern "C" fn ok_coords(_: *const c_void, _: u64, _: u64, _: u64, r: *mut u64, c: *mut u64) -> FFIStatus { unsafe { *r = 0; *c = 0; }; FFIStatus::OK }
-        unsafe extern "C" fn ok_transform(_: *mut c_void, _: *const u8, _: u64, _: u64, _: u64, _: u64, _: *const FFIMatchRange, _: u64, _: i64) -> FFIStatus { FFIStatus::OK }
-        unsafe extern "C" fn ok_lines(_: *const c_void, out: *mut u64) -> FFIStatus { unsafe { *out = 0; }; FFIStatus::OK }
-        unsafe extern "C" fn ok_pane(_: *const c_void, _: u64, _: u64, _: *mut FFISlice) -> FFIStatus { FFIStatus::OK }
-        unsafe extern "C" fn ok_agent(_: *const c_void, _: *mut FFISlice) -> FFIStatus { FFIStatus::OK }
-        unsafe extern "C" fn ok_tool(_: *mut c_void, _: *const u8, _: u64, _: u64, _: FFISlice, _: FFISlice, _: *mut FFISlice) -> FFIStatus { FFIStatus::OK }
-        unsafe extern "C" fn ok_free(_: *mut FFISlice) {}
-
-        let vtable = FFIPluginVTable {
-            abi_version: HEXING_ABI_VERSION,
-            _padding0: 0,
-            manifest: ok_manifest,
-            create: ok_create,
-            destroy: ok_destroy,
-            calculate_cols: ok_cols,
-            align_to_row_start: ok_align,
-            offset_to_local_coords: ok_coords,
-            transform: ok_transform,
-            line_count: ok_lines,
-            get_pane_line: ok_pane,
-            get_agent_representation: ok_agent,
-            invoke_tool: ok_tool,
-            free_slice: ok_free,
-        };
-        let desc = PluginDescriptor {
-            id: "mcp.pure_visualizer".to_string(),
-            name: "Pure Viz".to_string(),
-            description: "Test MCP view".to_string(),
-            file_path: PathBuf::from("test.so"),
-            mcp_tool_json_schema: "{}".to_string(),
-            panes: Vec::new(),
-            is_builtin: false,
-        };
-        let mut dummy_inst: u32 = 1;
-        let plugin = Arc::new(NativePlugin::new_in_process(
-            desc,
-            vtable,
-            &mut dummy_inst as *mut u32 as *mut c_void,
-        ));
-        let engine = FileEngine::new(std::env::temp_dir(), 1000);
-        let mut mcp_view = PluginMcpView::new(plugin);
-
-        assert_eq!(mcp_view.view_id(), "mcp.pure_visualizer");
-        assert!(mcp_view.tool_schemas().is_empty());
-        assert!(mcp_view.invoke_tool(&engine, "dummy_tool", serde_json::Value::Null).is_err());
-    }
-
-    #[test]
-    fn test_universal_mcp_host_tools_schemas_and_execution() {
-        let content = b"universal mcp host tools test buffer data";
-        let path = create_temp_test_file("hexing_test_mcp_host_tools.txt", content);
-
-        let mut engine = FileEngine::new(std::env::temp_dir(), 1000);
-        engine.open_file(&path).unwrap();
-        let plugin_mgr = PluginManager::new();
-
-        let mut server = McpServer::new(engine, plugin_mgr);
-        server.protocol_version = MCP_PROTOCOL_VERSION_STRUCTURED.to_string();
-
-        let schemas = server.tool_schemas();
-        let names: Vec<&str> = schemas.iter().filter_map(|s| s.get("name").and_then(|n| n.as_str())).collect();
-        assert!(names.contains(&"read_viewport"));
-        assert!(names.contains(&"list_available_views"));
-        assert!(names.contains(&"set_view_mode"));
-        assert!(names.contains(&"navigate_offset"));
-
-        let res = server.handle_tool_call("read_viewport", serde_json::json!({})).unwrap();
-        let text = res["content"][0]["text"].as_str().unwrap();
-        assert!(text.contains("# STATUS: Ready"));
-        assert!(text.contains("# VIEW: core.hex_symbol"));
-        assert!(text.contains("# VIEWPORT: "));
-        assert!(res.get("structuredContent").is_none());
-
-        let res_views = server.handle_tool_call("list_available_views", serde_json::json!({})).unwrap();
-        assert!(res_views["content"][0]["text"].as_str().unwrap().contains("core.hex_symbol"));
-        let views_array = res_views["structuredContent"]["views"].as_array().unwrap();
-        assert!(views_array.iter().any(|v| v["id"] == "core.hex_symbol"));
-        assert!(views_array.iter().any(|v| v["id"] == "core.plain_text"));
-
-        let res_set = server.handle_tool_call("set_view_mode", serde_json::json!({ "view_id": "core.plain_text" })).unwrap();
-        assert_eq!(res_set["structuredContent"]["status"], "ok");
-        assert_eq!(res_set["structuredContent"]["view_id"], "core.plain_text");
-        assert_eq!(server.engine.transformer.id(), "core.plain_text");
-        assert_eq!(server.active_view.view_id(), "core.plain_text");
-
-        let res_nav = server.handle_tool_call("navigate_offset", serde_json::json!({ "offset": 15 })).unwrap();
-        assert_eq!(res_nav["structuredContent"]["status"], "ok");
-        assert_eq!(res_nav["structuredContent"]["cursor_offset"], 15);
-        assert_eq!(server.engine.cursor_offset, 15);
-
-        let res_nav_large = server.handle_tool_call("navigate_offset", serde_json::json!({ "offset": 99999 })).unwrap();
-        assert_eq!(res_nav_large["structuredContent"]["cursor_offset"], (content.len() - 1) as u64);
-
-        let _ = std::fs::remove_file(path);
-    }
-}

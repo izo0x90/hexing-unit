@@ -308,6 +308,47 @@ impl FileEngine {
         false
     }
 
+    /// Executes a bounded synchronous search over `GrepSearchEngine`, updating `grep_state`
+    /// highlights and joining the worker thread before returning.
+    pub fn search_sync(
+        &mut self,
+        query: String,
+        offset: u64,
+        match_limit: usize,
+        chunk_size: usize,
+    ) -> Result<GrepSearchResult> {
+        self.start_search(query, offset, match_limit, chunk_size)?;
+        let receiver = self
+            .grep_receiver
+            .take()
+            .ok_or_else(|| Error::InvalidOperation("Search receiver missing".into()))?;
+        let recv_res = receiver
+            .recv()
+            .map_err(|_| Error::InvalidOperation("Search worker terminated unexpectedly".into()))?;
+        if let Some(handle) = self.grep_thread.take() {
+            let _ = handle.join();
+        }
+        self.grep_state.is_searching = false;
+        self.grep_state.cancel_token = None;
+        self.is_dirty = true;
+
+        match recv_res {
+            Ok(result) => {
+                self.grep_state.matches = result.matches.clone();
+                self.grep_state.active_match_index = result.active_match_index;
+                self.grep_state.has_more_forward = result.has_more_forward;
+                self.grep_state.has_more_backward = result.has_more_backward;
+                self.status = EngineStatus::Ready;
+                Ok(result)
+            }
+            Err(err) => {
+                self.grep_state.error = Some(err.to_string());
+                self.status = EngineStatus::ErrorBanner(err.to_string());
+                Err(err)
+            }
+        }
+    }
+
     pub fn handle_signal(
         &mut self,
         signal: EngineSignal,
@@ -774,5 +815,24 @@ mod tests {
         assert!(engine.open_file(&outside_file).is_ok());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_search_sync_finds_matches_and_updates_grep_state() {
+        let content = b"alpha needle beta needle gamma";
+        let path = create_test_file("hexing_engine_search_sync.txt", content);
+        let mut engine = FileEngine::new(std::env::temp_dir(), 1024);
+        engine.open_file(&path).unwrap();
+
+        let res = engine.search_sync("needle".to_string(), 0, 10, 1024).unwrap();
+        assert_eq!(res.matches.len(), 2);
+        assert_eq!(res.matches[0].start, 6);
+        assert_eq!(res.matches[0].end, 12);
+        assert_eq!(res.matches[1].start, 18);
+        assert_eq!(engine.grep_state.matches.len(), 2);
+        assert!(!engine.grep_state.is_searching);
+        assert_eq!(engine.status(), &EngineStatus::Ready);
+
+        let _ = std::fs::remove_file(path);
     }
 }
