@@ -43,6 +43,7 @@ pub enum EngineSignal {
 
 pub struct FileEngine {
     pub workspace_root: PathBuf,
+    pub enforce_workspace_boundary: bool,
     pub file_view: Option<BufferedFileView>,
     pub file_path: Option<PathBuf>,
     pub retained_capacity: usize,
@@ -78,6 +79,7 @@ impl FileEngine {
 
         Self {
             workspace_root,
+            enforce_workspace_boundary: true,
             file_view: None,
             file_path: None,
             retained_capacity,
@@ -102,12 +104,37 @@ impl FileEngine {
         self.status = status;
     }
 
+    pub fn set_workspace_boundary_enforcement(&mut self, enforce: bool) {
+        self.enforce_workspace_boundary = enforce;
+    }
+
+    pub fn validate_path_within_workspace(&self, path: &Path) -> Result<PathBuf> {
+        let candidate = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.workspace_root.join(path)
+        };
+        if !self.enforce_workspace_boundary {
+            return Ok(candidate);
+        }
+        let canonical_root = std::fs::canonicalize(&self.workspace_root)?;
+        let canonical_target = std::fs::canonicalize(&candidate)?;
+        if !canonical_target.starts_with(&canonical_root) {
+            return Err(Error::InvalidOperation(format!(
+                "Path '{}' escapes workspace root '{}'",
+                path.display(),
+                canonical_root.display()
+            )));
+        }
+        Ok(canonical_target)
+    }
+
     pub fn open_file<P: AsRef<Path>>(&mut self, path: P) -> Result<()> {
         self.open_file_at_offset(path, 0)
     }
 
     pub fn open_file_at_offset<P: AsRef<Path>>(&mut self, path: P, offset: u64) -> Result<()> {
-        let path_buf = path.as_ref().to_path_buf();
+        let path_buf = self.validate_path_within_workspace(path.as_ref())?;
         self.cancel_and_join_search();
 
         let file = std::fs::File::open(&path_buf)?;
@@ -718,5 +745,34 @@ mod tests {
         engine.cursor_offset = 10;
         engine.cursor_offset = engine.cursor_offset.saturating_sub(100);
         assert_eq!(engine.cursor_offset, 0);
+    }
+
+    #[test]
+    fn test_workspace_boundary_allows_inside_and_denies_outside_or_traversal() {
+        let base = std::env::temp_dir().join("hexing_ws_boundary_test");
+        let inside_dir = base.join("ws");
+        let outside_dir = base.join("outside");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&inside_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let inside_file = inside_dir.join("in.bin");
+        let outside_file = outside_dir.join("out.bin");
+        std::fs::write(&inside_file, b"inside").unwrap();
+        std::fs::write(&outside_file, b"outside").unwrap();
+
+        let mut engine = FileEngine::new(inside_dir.clone(), 1024);
+        assert!(engine.open_file(&inside_file).is_ok());
+        assert!(engine.open_file(Path::new("in.bin")).is_ok());
+
+        // Outside absolute path and relative `..` traversal must be rejected by default
+        assert!(engine.open_file(&outside_file).is_err());
+        assert!(engine.open_file(Path::new("../outside/out.bin")).is_err());
+
+        // Opt-in escape hatch disables workspace boundary enforcement
+        engine.set_workspace_boundary_enforcement(false);
+        assert!(engine.open_file(&outside_file).is_ok());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

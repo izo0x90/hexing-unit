@@ -88,6 +88,59 @@ impl NativePlugin {
         let res = catch_unwind(AssertUnwindSafe(|| f(*guard, &self.vtable)));
         res.unwrap_or(default)
     }
+
+    /// Invokes a plugin MCP tool across the C-ABI boundary with real viewport bytes and cursor offset.
+    pub fn invoke_tool_with_bytes(
+        &self,
+        bytes: &[u8],
+        offset: u64,
+        tool_name: &str,
+        args_json: &str,
+    ) -> crate::Result<String> {
+        let tool_slice = FFISlice {
+            ptr: tool_name.as_ptr(),
+            len: tool_name.len() as u64,
+        };
+        let args_slice = FFISlice {
+            ptr: args_json.as_ptr(),
+            len: args_json.len() as u64,
+        };
+        let bytes_ptr = if bytes.is_empty() {
+            std::ptr::null()
+        } else {
+            bytes.as_ptr()
+        };
+
+        self.call_ffi(
+            Err(crate::Error::InvalidOperation("FFI call failed".into())),
+            |inst, vtable| {
+                let mut out_slice = FFISlice::empty();
+                let status = unsafe {
+                    (vtable.invoke_tool)(
+                        inst,
+                        bytes_ptr,
+                        bytes.len() as u64,
+                        offset,
+                        tool_slice,
+                        args_slice,
+                        &mut out_slice,
+                    )
+                };
+                if status == FFIStatus::OK {
+                    let guard = FFISliceGuard::new(out_slice, vtable);
+                    let res = unsafe { guard.slice.as_str() }
+                        .map_err(|e| crate::Error::InvalidOperation(e.to_string()))?
+                        .to_string();
+                    Ok(res)
+                } else {
+                    Err(crate::Error::InvalidOperation(format!(
+                        "Tool invocation failed with status {:?}",
+                        status
+                    )))
+                }
+            },
+        )
+    }
 }
 
 impl std::fmt::Debug for NativePlugin {
@@ -362,44 +415,7 @@ impl ViewTransformer for PluginTransformer {
     }
 
     fn invoke_tool(&self, tool_name: &str, args_json: &str) -> crate::Result<String> {
-        let tool_slice = FFISlice {
-            ptr: tool_name.as_ptr(),
-            len: tool_name.len() as u64,
-        };
-        let args_slice = FFISlice {
-            ptr: args_json.as_ptr(),
-            len: args_json.len() as u64,
-        };
-
-        self.plugin.call_ffi(
-            Err(crate::Error::InvalidOperation("FFI call failed".into())),
-            |inst, vtable| {
-                let mut out_slice = FFISlice::empty();
-                let status = unsafe {
-                    (vtable.invoke_tool)(
-                        inst,
-                        std::ptr::null(),
-                        0,
-                        0,
-                        tool_slice,
-                        args_slice,
-                        &mut out_slice,
-                    )
-                };
-                if status == FFIStatus::OK {
-                    let guard = FFISliceGuard::new(out_slice, vtable);
-                    let res = unsafe { guard.slice.as_str() }
-                        .map_err(|e| crate::Error::InvalidOperation(e.to_string()))?
-                        .to_string();
-                    Ok(res)
-                } else {
-                    Err(crate::Error::InvalidOperation(format!(
-                        "Tool invocation failed with status {:?}",
-                        status
-                    )))
-                }
-            },
-        )
+        self.plugin.invoke_tool_with_bytes(&[], 0, tool_name, args_json)
     }
 }
 
@@ -599,7 +615,51 @@ unsafe fn extract_manifest_metadata(
     let schema = unsafe { manifest.mcp_tool_json_schema.as_str() }
         .unwrap_or("{}")
         .to_string();
+    validate_mcp_tool_schema(&schema)?;
     Ok((id, name, description, schema))
+}
+
+/// Validates a plugin's `mcp_tool_json_schema` on load.
+/// Accepts empty/whitespace, `{}`, a JSON array of tool objects with non-empty `name`,
+/// or a JSON object containing a `tools` array of such tool objects.
+pub fn validate_mcp_tool_schema(raw_schema: &str) -> crate::Result<()> {
+    let trimmed = raw_schema.trim();
+    if trimmed.is_empty() || trimmed == "{}" {
+        return Ok(());
+    }
+    let parsed: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| {
+        crate::Error::InvalidOperation(format!("Invalid plugin mcp_tool_json_schema JSON: {}", e))
+    })?;
+    let entries = match &parsed {
+        serde_json::Value::Array(arr) => arr.as_slice(),
+        serde_json::Value::Object(map) => match map.get("tools") {
+            Some(serde_json::Value::Array(arr)) => arr.as_slice(),
+            None if map.is_empty() => &[],
+            _ => {
+                return Err(crate::Error::InvalidOperation(
+                    "Plugin mcp_tool_json_schema object must contain a 'tools' array".into(),
+                ));
+            }
+        },
+        _ => {
+            return Err(crate::Error::InvalidOperation(
+                "Plugin mcp_tool_json_schema must be a JSON array or object".into(),
+            ));
+        }
+    };
+    for entry in entries {
+        let valid_name = entry
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(|n| !n.is_empty())
+            .unwrap_or(false);
+        if !valid_name {
+            return Err(crate::Error::InvalidOperation(
+                "Plugin tool schema entry missing non-empty string 'name'".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 unsafe fn extract_manifest_panes(manifest: &FFIPluginManifest) -> Vec<PaneMetadata> {
@@ -915,5 +975,58 @@ mod tests {
         assert_eq!(meta.header, "Disassembly");
         assert_eq!(meta.suggested_width, PaneWidth::Proportional(2));
         assert_eq!(meta.kind, PaneKind::Content);
+    }
+
+    #[test]
+    fn test_validate_mcp_tool_schema() {
+        assert!(validate_mcp_tool_schema("").is_ok());
+        assert!(validate_mcp_tool_schema("{}").is_ok());
+        assert!(validate_mcp_tool_schema(r#"[{"name":"decode","description":"d"}]"#).is_ok());
+        assert!(validate_mcp_tool_schema(r#"{"tools":[{"name":"decode"}]}"#).is_ok());
+        assert!(validate_mcp_tool_schema("{bad json").is_err());
+        assert!(validate_mcp_tool_schema(r#"{"other":1}"#).is_err());
+        assert!(validate_mcp_tool_schema(r#"[{"description":"missing name"}]"#).is_err());
+    }
+
+    #[test]
+    fn test_native_plugin_invoke_tool_with_bytes_passes_viewport_and_offset() {
+        unsafe extern "C" fn echo_tool(
+            _: *mut c_void,
+            bytes_ptr: *const u8,
+            bytes_len: u64,
+            offset: u64,
+            tool_name: FFISlice,
+            args_json: FFISlice,
+            out_slice: *mut FFISlice,
+        ) -> FFIStatus {
+            let slice = if bytes_ptr.is_null() {
+                &[]
+            } else {
+                unsafe { std::slice::from_raw_parts(bytes_ptr, bytes_len as usize) }
+            };
+            let tool = unsafe { tool_name.as_str() }.unwrap_or("");
+            let args = unsafe { args_json.as_str() }.unwrap_or("");
+            let msg = format!("{}:{}:{}:{}", tool, offset, slice.len(), args).into_bytes();
+            let ptr = msg.as_ptr();
+            let len = msg.len() as u64;
+            std::mem::forget(msg);
+            unsafe { *out_slice = FFISlice { ptr, len }; }
+            FFIStatus::OK
+        }
+        unsafe extern "C" fn free_boxed(s: *mut FFISlice) {
+            unsafe {
+                if !(*s).ptr.is_null() {
+                    let _ = Vec::from_raw_parts((*s).ptr as *mut u8, (*s).len as usize, (*s).len as usize);
+                }
+            }
+        }
+        let mut vtable = make_dummy_vtable();
+        vtable.invoke_tool = echo_tool;
+        vtable.free_slice = free_boxed;
+        let desc = make_test_descriptor("plugin.echo");
+        let mut inst: u32 = 1;
+        let plugin = NativePlugin::new_in_process(desc, vtable, &mut inst as *mut u32 as *mut c_void);
+        let out = plugin.invoke_tool_with_bytes(b"ABCD", 42, "inspect", "{}").unwrap();
+        assert_eq!(out, "inspect:42:4:{}");
     }
 }

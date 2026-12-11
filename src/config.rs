@@ -93,6 +93,15 @@ pub const FALLBACK_TERMINAL_HEIGHT: u16 = 24;
 pub const DEFAULT_THEME_PATH: &str = "./assets/shades_of_purple.vim";
 pub const DEFAULT_MCP_COLS: usize = 64;
 pub const DEFAULT_MCP_ROWS: usize = 64;
+pub const DEFAULT_MCP_SEARCH_MAX_MATCHES: usize = 20;
+pub const MAX_MCP_SEARCH_MATCHES: usize = 50;
+pub const DEFAULT_MCP_SEARCH_CHUNK_SIZE: usize = 16 * BYTES_PER_MB as usize;
+pub const JSONRPC_ERR_PARSE: i64 = -32700;
+pub const JSONRPC_ERR_METHOD_NOT_FOUND: i64 = -32601;
+pub const JSONRPC_ERR_INVALID_PARAMS: i64 = -32602;
+pub const JSONRPC_ERR_INTERNAL: i64 = -32603;
+pub const MCP_PROTOCOL_VERSION_DEFAULT: &str = "2024-11-05";
+pub const MCP_PROTOCOL_VERSION_STRUCTURED: &str = "2025-06-18";
 pub const DEFAULT_ENGINE_BUFFER_CAPACITY: usize = 64 * BYTES_PER_KB as usize;
 
 pub const HEX_CHAR_DIVISOR: usize = 4;

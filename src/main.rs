@@ -1,14 +1,13 @@
 use clap::Parser;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use sysinfo::System;
 
 use hexing_unit::engine::FileEngine;
 use hexing_unit::ui;
 
 use hexing_unit::config::{
-    DEFAULT_FREE_MEM_PERCENTAGE, DEFAULT_THEME_PATH,
-    FALLBACK_FREE_MEM_LIMIT, FALLBACK_TERMINAL_HEIGHT, FALLBACK_TERMINAL_WIDTH,
-    MIN_SENSIBLE_BUFFER_SIZE,
+    DEFAULT_FREE_MEM_PERCENTAGE, DEFAULT_THEME_PATH, FALLBACK_FREE_MEM_LIMIT,
+    FALLBACK_TERMINAL_HEIGHT, FALLBACK_TERMINAL_WIDTH, MIN_SENSIBLE_BUFFER_SIZE,
 };
 
 #[derive(Parser, Debug)]
@@ -30,6 +29,14 @@ struct Args {
     /// Run in Model Context Protocol (MCP) server mode over stdio JSON-RPC
     #[arg(short, long)]
     mcp: bool,
+
+    /// Workspace root directory confining file access and fuzzy picking (defaults to current directory)
+    #[arg(long, value_name = "DIR")]
+    workspace: Option<PathBuf>,
+
+    /// Allow opening files outside the workspace root directory
+    #[arg(long)]
+    allow_outside_workspace: bool,
 
     /// Minimum width of the preview pane in the fuzzy file picker
     #[arg(long, value_name = "WIDTH")]
@@ -56,110 +63,64 @@ struct Args {
 fn get_free_system_memory() -> Option<u64> {
     let mut sys = System::new();
     sys.refresh_memory();
-    Some(sys.available_memory()) // Returns bytes in sysinfo v0.31
+    Some(sys.available_memory())
+}
+
+/// Resolves the effective workspace root: uses explicit `--workspace` if provided, else `cwd`,
+/// auto-anchoring to an explicit CLI file's parent directory if that file lies outside `cwd`.
+fn resolve_workspace_root(explicit_workspace: Option<&Path>, file_path: Option<&Path>) -> PathBuf {
+    if let Some(dir) = explicit_workspace {
+        return dir.to_path_buf();
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let Some(target) = file_path else {
+        return cwd;
+    };
+    let canonical_cwd = std::fs::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
+    let canonical_target = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+    if canonical_target.starts_with(&canonical_cwd) {
+        return cwd;
+    }
+    canonical_target
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or(cwd)
 }
 
 fn run_cli_stub(file_path: PathBuf, capacity: usize) -> std::io::Result<()> {
     println!("Entering CLI hex dump mode for: {}", file_path.display());
     println!("Allocated buffer capacity: {} bytes", capacity);
-    // TODO: Implement streaming CLI hex dump here
     Ok(())
 }
 
-fn process_mcp_request(
-    mcp_server: &mut hexing_unit::mcp::McpServer,
-    req: serde_json::Value,
-) -> Option<serde_json::Value> {
-    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
-    let params = req.get("params").cloned().unwrap_or(serde_json::json!({}));
-    let id = req.get("id").cloned();
-
-    let response = match method {
-        "initialize" => {
-            let requested_ver = params.get("protocolVersion").and_then(|v| v.as_str()).unwrap_or("2024-11-05");
-            serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "protocolVersion": requested_ver,
-                    "capabilities": { "tools": {} },
-                    "serverInfo": { "name": "hexing_unit", "version": "0.1.0" }
-                }
-            })
-        }
-        "notifications/initialized" => {
-            if id.is_none() {
-                return None;
-            }
-            serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {} })
-        }
-        "ping" => serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
-        "tools/list" => {
-            let tools = hexing_unit::mcp::McpServer::tool_schemas();
-            serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": tools } })
-        }
-        "tools/call" => {
-            let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let arguments = params.get("arguments").cloned().unwrap_or(serde_json::json!({}));
-            match mcp_server.handle_tool_call(tool_name, arguments) {
-                Ok(res) => serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": res }),
-                Err(e) => serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": { "code": -32603, "message": e.to_string() }
-                }),
-            }
-        }
-        _ => serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": { "code": -32601, "message": "Method not found" }
-        }),
-    };
-    Some(response)
-}
-
 fn run_mcp_server(
+    workspace_root: PathBuf,
+    allow_outside_workspace: bool,
     file_path: Option<PathBuf>,
     capacity: usize,
-    _config: hexing_unit::config::Config,
 ) -> std::io::Result<()> {
-    use std::io::{BufRead, Write};
-    let mut engine = FileEngine::new(std::env::temp_dir(), capacity);
-    let target_path = file_path.or_else(|| {
-        let p = PathBuf::from("assets/logo.png");
-        if p.exists() { Some(p) } else { None }
-    });
-    if let Some(path) = target_path {
-        let _ = engine.open_file(&path);
+    let mut engine = FileEngine::new(workspace_root, capacity);
+    engine.set_workspace_boundary_enforcement(!allow_outside_workspace);
+    if let Some(path) = file_path {
+        engine
+            .open_file(&path)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
     }
     let plugin_manager = hexing_unit::plugin::PluginManager::new();
     let mut mcp_server = hexing_unit::mcp::McpServer::new(engine, plugin_manager);
 
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
-    let mut lock = stdout.lock();
-
-    for line in stdin.lock().lines().flatten() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        if let Ok(req) = serde_json::from_str::<serde_json::Value>(&line) {
-            if let Some(response) = process_mcp_request(&mut mcp_server, req) {
-                let _ = writeln!(lock, "{}", response);
-                let _ = lock.flush();
-            }
-        }
-    }
-    Ok(())
+    mcp_server.run_stdio(stdin.lock(), stdout.lock())
 }
 
 fn run_tui(
+    workspace_root: PathBuf,
+    allow_outside_workspace: bool,
     file_path: PathBuf,
     capacity: usize,
     config: hexing_unit::config::Config,
 ) -> std::io::Result<()> {
-    // Print loading message to standard output before initializing the TUI screen
     println!(
         "Loading '{}' into a {} memory buffer... Please wait.",
         file_path.display(),
@@ -168,18 +129,17 @@ fn run_tui(
     use std::io::Write;
     std::io::stdout().flush()?;
 
-    let mut engine = FileEngine::new(
-        std::env::current_dir().unwrap_or_default(),
-        capacity,
-    );
+    let mut engine = FileEngine::new(workspace_root, capacity);
+    engine.set_workspace_boundary_enforcement(!allow_outside_workspace);
     engine
         .open_file(&file_path)
         .map_err(|e| std::io::Error::other(e.to_string()))?;
 
     let terminal = ratatui::init();
-    let size = terminal
-        .size()
-        .unwrap_or(ratatui::layout::Size::new(FALLBACK_TERMINAL_WIDTH, FALLBACK_TERMINAL_HEIGHT));
+    let size = terminal.size().unwrap_or(ratatui::layout::Size::new(
+        FALLBACK_TERMINAL_WIDTH,
+        FALLBACK_TERMINAL_HEIGHT,
+    ));
     let initial_size = ratatui::layout::Rect::new(0, 0, size.width, size.height);
     let mut app = ui::UIApp::new(engine, config, initial_size);
     let result = app
@@ -189,20 +149,23 @@ fn run_tui(
     result
 }
 
-fn run_tui_welcome(config: hexing_unit::config::Config) -> std::io::Result<()> {
+fn run_tui_welcome(
+    workspace_root: PathBuf,
+    allow_outside_workspace: bool,
+    config: hexing_unit::config::Config,
+) -> std::io::Result<()> {
     let free_mem = get_free_system_memory().unwrap_or(FALLBACK_FREE_MEM_LIMIT);
     let target_size = (free_mem as f64 * DEFAULT_FREE_MEM_PERCENTAGE) as u64;
     let capacity_bytes = std::cmp::max(MIN_SENSIBLE_BUFFER_SIZE, target_size) as usize;
 
-    let engine = FileEngine::new(
-        std::env::current_dir().unwrap_or_default(),
-        capacity_bytes,
-    );
+    let mut engine = FileEngine::new(workspace_root, capacity_bytes);
+    engine.set_workspace_boundary_enforcement(!allow_outside_workspace);
 
     let terminal = ratatui::init();
-    let size = terminal
-        .size()
-        .unwrap_or(ratatui::layout::Size::new(FALLBACK_TERMINAL_WIDTH, FALLBACK_TERMINAL_HEIGHT));
+    let size = terminal.size().unwrap_or(ratatui::layout::Size::new(
+        FALLBACK_TERMINAL_WIDTH,
+        FALLBACK_TERMINAL_HEIGHT,
+    ));
     let initial_size = ratatui::layout::Rect::new(0, 0, size.width, size.height);
     let mut app = ui::UIApp::new(engine, config, initial_size);
     let result = app
@@ -212,9 +175,7 @@ fn run_tui_welcome(config: hexing_unit::config::Config) -> std::io::Result<()> {
     result
 }
 
-fn main() -> std::io::Result<()> {
-    let args = Args::parse();
-
+fn build_config_from_args(args: &Args) -> hexing_unit::config::Config {
     let mut config = hexing_unit::config::Config::load(DEFAULT_THEME_PATH).unwrap_or_default();
     if let Some(min_width) = args.picker_min_width {
         config.picker.min_preview_width = min_width;
@@ -233,42 +194,99 @@ fn main() -> std::io::Result<()> {
     {
         config.picker.search_chunk_size = bytes as usize;
     }
+    config
+}
+
+fn resolve_buffer_capacity(custom_size: Option<&str>, file_len: u64) -> usize {
+    let capacity_bytes = if let Some(size_str) = custom_size {
+        hexing_unit::buffered_file::size::parse_size(size_str).unwrap_or(FALLBACK_FREE_MEM_LIMIT)
+    } else {
+        let free_mem = get_free_system_memory().unwrap_or(FALLBACK_FREE_MEM_LIMIT);
+        let target_size = (free_mem as f64 * DEFAULT_FREE_MEM_PERCENTAGE) as u64;
+        std::cmp::max(MIN_SENSIBLE_BUFFER_SIZE, target_size)
+    };
+    std::cmp::min(file_len, capacity_bytes) as usize
+}
+
+fn main() -> std::io::Result<()> {
+    let args = Args::parse();
+    let config = build_config_from_args(&args);
+    let workspace_root =
+        resolve_workspace_root(args.workspace.as_deref(), args.file_path.as_deref());
 
     if let Some(file_path) = args.file_path {
-        // 1. Validate file exists and read its size
         let file_metadata = std::fs::metadata(&file_path)?;
-        let file_len = file_metadata.len();
+        let final_capacity =
+            resolve_buffer_capacity(args.buffer_size.as_deref(), file_metadata.len());
 
-        // 2. Resolve target buffer capacity
-        let capacity_bytes = if let Some(ref custom_size) = args.buffer_size {
-            hexing_unit::buffered_file::size::parse_size(custom_size)
-                .unwrap_or(FALLBACK_FREE_MEM_LIMIT)
-        } else {
-            let free_mem = get_free_system_memory().unwrap_or(FALLBACK_FREE_MEM_LIMIT);
-            let target_size = (free_mem as f64 * DEFAULT_FREE_MEM_PERCENTAGE) as u64;
-            std::cmp::max(MIN_SENSIBLE_BUFFER_SIZE, target_size)
-        };
-
-        // Use the smaller of: resolved capacity or the entire file size
-        let final_capacity = std::cmp::min(file_len, capacity_bytes) as usize;
-
-        // 3. Dispatch based on mode flag
         if args.mcp {
-            run_mcp_server(Some(file_path), final_capacity, config)?;
+            run_mcp_server(
+                workspace_root,
+                args.allow_outside_workspace,
+                Some(file_path),
+                final_capacity,
+            )?;
         } else if args.cli {
             run_cli_stub(file_path, final_capacity)?;
         } else {
-            run_tui(file_path, final_capacity, config)?;
+            run_tui(
+                workspace_root,
+                args.allow_outside_workspace,
+                file_path,
+                final_capacity,
+                config,
+            )?;
         }
     } else if args.mcp {
-        let default_capacity = (FALLBACK_FREE_MEM_LIMIT as f64 * DEFAULT_FREE_MEM_PERCENTAGE) as usize;
-        run_mcp_server(None, default_capacity, config)?;
+        let default_capacity = args
+            .buffer_size
+            .as_deref()
+            .and_then(hexing_unit::buffered_file::size::parse_size)
+            .unwrap_or((FALLBACK_FREE_MEM_LIMIT as f64 * DEFAULT_FREE_MEM_PERCENTAGE) as u64)
+            as usize;
+        run_mcp_server(
+            workspace_root,
+            args.allow_outside_workspace,
+            None,
+            default_capacity,
+        )?;
     } else if args.cli {
         eprintln!("Error: CLI hex dump mode requires a file path argument.");
         std::process::exit(1);
     } else {
-        run_tui_welcome(config)?;
+        run_tui_welcome(workspace_root, args.allow_outside_workspace, config)?;
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_resolve_workspace_root_explicit_and_auto_anchor() {
+        let explicit = PathBuf::from("/tmp/explicit_ws");
+        assert_eq!(
+            resolve_workspace_root(Some(&explicit), None),
+            explicit
+        );
+
+        let base = std::env::temp_dir().join("hexing_main_ws_test");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let file_in_tmp = base.join("sample.bin");
+        std::fs::write(&file_in_tmp, b"abc").unwrap();
+
+        let resolved = resolve_workspace_root(None, Some(&file_in_tmp));
+        let canonical_base = std::fs::canonicalize(&base).unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let canonical_cwd = std::fs::canonicalize(&cwd).unwrap();
+        if canonical_base.starts_with(&canonical_cwd) {
+            assert_eq!(resolved, cwd);
+        } else {
+            assert_eq!(resolved, canonical_base);
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
