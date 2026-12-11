@@ -421,9 +421,23 @@ impl<'ast, 'a> Visit<'ast> for ASTGovernanceVisitor<'a> {
             return;
         }
 
+        let func_expr = &i.func;
+        let func_str = quote::quote!(#func_expr).to_string();
+
+        // Rule 8: Forbidden heap leaks (`Box::leak`) in production code
+        if func_str.contains("Box :: leak") || func_str.contains("Box :: <") && func_str.contains("> :: leak") {
+            self.violations.push(Violation {
+                file_path: self.file_path.to_path_buf(),
+                rule_id: "RULE_8_FORBIDDEN_MEMORY_LEAKS",
+                description: format!(
+                    "Forbidden 'Box::leak' call in function '{:?}': {}",
+                    self.current_fn, func_str
+                ),
+            });
+        }
+
         // Rule 6: System calls in transformer.rs
         if self.rel_path_str.contains("transformer.rs") {
-            let func_str = quote::quote!(#i.func).to_string();
             let resolved = self.alias_table.resolve(&func_str);
             if resolved.contains("Instant :: now")
                 || resolved.contains("SystemTime :: now")
@@ -559,6 +573,22 @@ impl<'ast, 'a> Visit<'ast> for ASTGovernanceVisitor<'a> {
                     rule_id: "RULE_4_LEAKY_ABSTRACTIONS",
                     description: format!(
                         "Forbidden layer import boundary violation in domain module: {}",
+                        use_str
+                    ),
+                });
+            }
+        }
+
+        if self.rel_path_str.contains("plugin.rs") {
+            if use_str.contains("ratatui")
+                || use_str.contains("crate :: ui")
+                || use_str.contains("crate :: mcp")
+            {
+                self.violations.push(Violation {
+                    file_path: self.file_path.to_path_buf(),
+                    rule_id: "RULE_4_LEAKY_ABSTRACTIONS",
+                    description: format!(
+                        "Forbidden frontend import in plugin.rs (must stay decoupled from TUI/MCP): {}",
                         use_str
                     ),
                 });

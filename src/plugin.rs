@@ -1,5 +1,8 @@
-//! Dynamic .dylib shared library loader, plugin registry, and view triad factory module.
+//! Dynamic shared-library loader, C-ABI plugin registry, and `ViewTransformer` factory module.
+//!
+//! Strictly isolated from frontend presentation modules (`ui`, `mcp`, `ratatui`).
 
+use std::borrow::Cow;
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -11,20 +14,10 @@ use crate::abi::{
     FFISlice, FFISliceGuard, FFIStatus, HEXING_ABI_VERSION, MATCH_RANGE_PADDING_LEN,
 };
 use crate::config::{
-    AppAction, PaneKind, PaneMetadata, PaneWidth, Theme, ViewKeyBindings,
-    TRANSFORMER_ID_HEX_SYMBOL, TRANSFORMER_ID_PLAIN_TEXT,
+    PaneKind, PaneMetadata, PaneWidth, TRANSFORMER_ID_HEX_SYMBOL, TRANSFORMER_ID_PLAIN_TEXT,
 };
 use crate::engine::FileEngine;
-use crate::mcp::{HexMcpComponent, McpError, McpViewComponent, PlainTextMcpComponent};
-use crate::transformer::{
-    HexSymbolTransformer, PlainTextTransformer, ViewTransformer,
-};
-use crate::ui::{
-    AppSignal, Component, HexViewComponent, PlainTextViewComponent, ViewComponent, ViewportLayout,
-};
-use ratatui::buffer::Buffer;
-use ratatui::symbols::border::THICK;
-use ratatui::widgets::{Block, Borders, Widget};
+use crate::transformer::{HexSymbolTransformer, PlainTextTransformer, ViewTransformer};
 
 #[derive(Debug, Clone)]
 pub struct PluginDescriptor {
@@ -46,7 +39,7 @@ pub struct NativePlugin {
     /// `instance` MUST be declared BEFORE `_library` so `destroy(instance)` is executed
     /// while the dynamic shared library remains loaded in process memory.
     instance: ReentrantMutex<*mut c_void>,
-    _library: Arc<libloading::Library>,
+    _library: Option<Arc<libloading::Library>>,
 }
 
 unsafe impl Send for NativePlugin {}
@@ -57,13 +50,27 @@ impl NativePlugin {
         descriptor: PluginDescriptor,
         vtable: FFIPluginVTable,
         instance: *mut c_void,
-        _library: Arc<libloading::Library>,
+        library: Arc<libloading::Library>,
     ) -> Self {
         Self {
             descriptor,
             vtable,
             instance: ReentrantMutex::new(instance),
-            _library,
+            _library: Some(library),
+        }
+    }
+
+    /// Constructs a `NativePlugin` backed by an in-process C-ABI vtable without a dynamic library handle.
+    pub fn new_in_process(
+        descriptor: PluginDescriptor,
+        vtable: FFIPluginVTable,
+        instance: *mut c_void,
+    ) -> Self {
+        Self {
+            descriptor,
+            vtable,
+            instance: ReentrantMutex::new(instance),
+            _library: None,
         }
     }
 
@@ -102,8 +109,6 @@ impl Drop for NativePlugin {
     }
 }
 
-use crate::config::ViewMode;
-
 /// Dynamic ViewTransformer implementation with zero-copy persistent flat String buffers.
 #[derive(Debug)]
 pub struct PluginTransformer {
@@ -111,6 +116,7 @@ pub struct PluginTransformer {
     pub pane_buffers: Vec<String>,
     pub pane_line_span_ranges: Vec<Vec<(usize, usize)>>,
     pub agent_buffer: String,
+    ffi_matches_buf: Vec<FFIMatchRange>,
 }
 
 impl PluginTransformer {
@@ -127,7 +133,45 @@ impl PluginTransformer {
             pane_buffers,
             pane_line_span_ranges,
             agent_buffer: String::new(),
+            ffi_matches_buf: Vec::new(),
         }
+    }
+
+    fn populate_single_pane_line(&mut self, pane_idx: usize, line_idx: usize) {
+        while self.pane_buffers.len() <= pane_idx {
+            self.pane_buffers.push(String::new());
+            self.pane_line_span_ranges.push(Vec::new());
+        }
+        let buf = &mut self.pane_buffers[pane_idx];
+        let ranges = &mut self.pane_line_span_ranges[pane_idx];
+        let start = buf.len();
+        self.plugin.call_ffi((), |inst, vtable| {
+            let mut out_slice = FFISlice::empty();
+            let status = unsafe {
+                (vtable.get_pane_line)(inst, pane_idx as u64, line_idx as u64, &mut out_slice)
+            };
+            if status == FFIStatus::OK {
+                let guard = FFISliceGuard::new(out_slice, vtable);
+                if let Ok(line_str) = unsafe { guard.slice.as_str() } {
+                    buf.push_str(line_str);
+                }
+            }
+        });
+        ranges.push((start, buf.len()));
+    }
+
+    fn populate_agent_buffer_from_ffi(&mut self) {
+        let agent_buf = &mut self.agent_buffer;
+        self.plugin.call_ffi((), |inst, vtable| {
+            let mut out_slice = FFISlice::empty();
+            let status = unsafe { (vtable.get_agent_representation)(inst, &mut out_slice) };
+            if status == FFIStatus::OK {
+                let guard = FFISliceGuard::new(out_slice, vtable);
+                if let Ok(agent_str) = unsafe { guard.slice.as_str() } {
+                    agent_buf.push_str(agent_str);
+                }
+            }
+        });
     }
 
     fn populate_buffers_from_ffi(&mut self) {
@@ -136,55 +180,37 @@ impl PluginTransformer {
 
         for pane_idx in 0..pane_count {
             for line_idx in 0..line_count {
-                let line_str = self.plugin.call_ffi(String::new(), |inst, vtable| {
-                    let mut out_slice = FFISlice::empty();
-                    let status = unsafe {
-                        (vtable.get_pane_line)(inst, pane_idx as u64, line_idx as u64, &mut out_slice)
-                    };
-                    if status == FFIStatus::OK {
-                        let guard = FFISliceGuard::new(out_slice, vtable);
-                        unsafe { guard.slice.as_str().unwrap_or("") }.to_string()
-                    } else {
-                        String::new()
-                    }
-                });
-
-                self.push_pane_line(pane_idx, &line_str);
+                self.populate_single_pane_line(pane_idx, line_idx);
             }
         }
 
-        self.agent_buffer = self.plugin.call_ffi(String::new(), |inst, vtable| {
-            let mut out_slice = FFISlice::empty();
-            let status = unsafe { (vtable.get_agent_representation)(inst, &mut out_slice) };
-            if status == FFIStatus::OK {
-                let guard = FFISliceGuard::new(out_slice, vtable);
-                unsafe { guard.slice.as_str().unwrap_or("") }.to_string()
-            } else {
-                String::new()
-            }
-        });
-    }
-
-    fn push_pane_line(&mut self, pane_idx: usize, line_str: &str) {
-        while self.pane_buffers.len() <= pane_idx {
-            self.pane_buffers.push(String::new());
-            self.pane_line_span_ranges.push(Vec::new());
-        }
-        let buf = &mut self.pane_buffers[pane_idx];
-        let ranges = &mut self.pane_line_span_ranges[pane_idx];
-        let start = buf.len();
-        buf.push_str(line_str);
-        ranges.push((start, buf.len()));
+        self.populate_agent_buffer_from_ffi();
     }
 }
 
 impl ViewTransformer for PluginTransformer {
     fn clone_box(&self) -> Box<dyn ViewTransformer + 'static> {
-        Box::new(Self::new(Arc::clone(&self.plugin)))
+        let pane_buffers = self
+            .pane_buffers
+            .iter()
+            .map(|b| String::with_capacity(b.capacity()))
+            .collect();
+        let pane_line_span_ranges = self
+            .pane_line_span_ranges
+            .iter()
+            .map(|r| Vec::with_capacity(r.capacity()))
+            .collect();
+        Box::new(Self {
+            plugin: Arc::clone(&self.plugin),
+            pane_buffers,
+            pane_line_span_ranges,
+            agent_buffer: String::with_capacity(self.agent_buffer.capacity()),
+            ffi_matches_buf: Vec::with_capacity(self.ffi_matches_buf.capacity()),
+        })
     }
 
-    fn id(&self) -> &'static str {
-        Box::leak(self.plugin.descriptor.id.clone().into_boxed_str())
+    fn id(&self) -> &str {
+        &self.plugin.descriptor.id
     }
 
     fn panes(&self) -> &[PaneMetadata] {
@@ -265,16 +291,18 @@ impl ViewTransformer for PluginTransformer {
         }
         self.agent_buffer.clear();
 
-        let ffi_matches: Vec<FFIMatchRange> = matches
-            .iter()
-            .enumerate()
-            .map(|(idx, m)| FFIMatchRange {
+        self.ffi_matches_buf.clear();
+        for (idx, m) in matches.iter().enumerate() {
+            self.ffi_matches_buf.push(FFIMatchRange {
                 start: m.start,
                 end: m.end,
                 is_active: if active_match_idx == Some(idx) { 1 } else { 0 },
                 _padding: [0; MATCH_RANGE_PADDING_LEN],
-            })
-            .collect();
+            });
+        }
+
+        let matches_ptr = self.ffi_matches_buf.as_ptr();
+        let matches_len = self.ffi_matches_buf.len() as u64;
 
         let status = self.plugin.call_ffi(FFIStatus::PANIC, |inst, vtable| unsafe {
             (vtable.transform)(
@@ -284,8 +312,8 @@ impl ViewTransformer for PluginTransformer {
                 cols as u64,
                 start_offset,
                 cursor_offset,
-                ffi_matches.as_ptr(),
-                ffi_matches.len() as u64,
+                matches_ptr,
+                matches_len,
                 active_match_idx.map(|i| i as i64).unwrap_or(-1),
             )
         });
@@ -315,7 +343,10 @@ impl ViewTransformer for PluginTransformer {
 
     #[allow(clippy::needless_lifetimes)]
     fn get_pane_line<'a>(&'a self, pane_idx: usize, line_idx: usize) -> Option<&'a str> {
-        let (buf, ranges) = (self.pane_buffers.get(pane_idx)?, self.pane_line_span_ranges.get(pane_idx)?);
+        let (buf, ranges) = (
+            self.pane_buffers.get(pane_idx)?,
+            self.pane_line_span_ranges.get(pane_idx)?,
+        );
         if line_idx < ranges.len() {
             let (start, end) = ranges[line_idx];
             if start <= end && end <= buf.len() {
@@ -372,249 +403,6 @@ impl ViewTransformer for PluginTransformer {
     }
 }
 
-pub struct PluginTuiView {
-    pub plugin: Arc<NativePlugin>,
-    pub key_bindings: ViewKeyBindings,
-    pub local_row: usize,
-    pub local_col: usize,
-}
-
-impl PluginTuiView {
-    pub fn new(plugin: Arc<NativePlugin>) -> Self {
-        let id = plugin.descriptor.id.clone();
-        Self {
-            plugin,
-            key_bindings: ViewKeyBindings::new(id),
-            local_row: 0,
-            local_col: 0,
-        }
-    }
-}
-
-impl Component for PluginTuiView {
-    fn handle_action(
-        &mut self,
-        action: &AppAction,
-        ctx: &mut crate::ui::AppContext,
-    ) -> crate::Result<bool> {
-        if action == &AppAction::Quit {
-            ctx.emit(AppSignal::Quit);
-            return Ok(true);
-        }
-        if action == &AppAction::ToggleViewMode {
-            ctx.emit(AppSignal::ToggleViewMode);
-            return Ok(true);
-        }
-        if matches!(
-            action,
-            AppAction::MoveCursorLeft
-                | AppAction::MoveCursorRight
-                | AppAction::MoveCursorUp
-                | AppAction::MoveCursorDown
-                | AppAction::ScrollDownPage
-                | AppAction::ScrollUpPage
-                | AppAction::ScrollToTop
-                | AppAction::ScrollToBottom
-        ) {
-            return Ok(false);
-        }
-        Ok(false)
-    }
-}
-
-impl PluginTuiView {
-    pub fn sync_local_cursor(&mut self, global_cursor_offset: u64, view_start_offset: u64, cols: usize) {
-        if cols == 0 || global_cursor_offset < view_start_offset {
-            self.local_row = 0;
-            self.local_col = 0;
-            return;
-        }
-        let fallback = {
-            let relative = (global_cursor_offset - view_start_offset) as usize;
-            (relative / cols, relative % cols)
-        };
-        let (r, c) = self.plugin.call_ffi(fallback, |inst, vtable| {
-            let mut row = 0u64;
-            let mut col = 0u64;
-            let status = unsafe {
-                (vtable.offset_to_local_coords)(
-                    inst,
-                    global_cursor_offset,
-                    view_start_offset,
-                    cols as u64,
-                    &mut row,
-                    &mut col,
-                )
-            };
-            if status == FFIStatus::OK {
-                (row as usize, col as usize)
-            } else {
-                fallback
-            }
-        });
-        self.local_row = r;
-        self.local_col = c;
-    }
-}
-
-impl ViewComponent for PluginTuiView {
-    fn view_id(&self) -> &'static str {
-        Box::leak(self.plugin.descriptor.id.clone().into_boxed_str())
-    }
-
-    fn render_data_area(
-        &self,
-        buf: &mut Buffer,
-        layout: &ViewportLayout,
-        engine: &FileEngine,
-        theme: &Theme,
-    ) {
-        let transformer_panes = engine.transformer.panes();
-        let max_draw_rows = layout.rows;
-        let mut scratch = Vec::with_capacity(32);
-
-        for (pane_idx, (pane, col_rect)) in transformer_panes
-            .iter()
-            .zip(layout.data_panes.iter())
-            .enumerate()
-        {
-            let border_sides = if pane_idx == 0 {
-                Borders::ALL
-            } else {
-                Borders::TOP | Borders::BOTTOM | Borders::RIGHT
-            };
-
-            let block = Block::default()
-                .title(pane.header)
-                .borders(border_sides)
-                .border_set(THICK)
-                .border_style(theme.title);
-
-            let inner_rect = block.inner(*col_rect);
-            Widget::render(block, *col_rect, buf);
-
-            for line_idx in 0..max_draw_rows {
-                scratch.clear();
-                engine.transformer.fill_pane_spans(pane_idx, line_idx, theme, &mut scratch);
-                if scratch.is_empty() {
-                    continue;
-                }
-
-                let y = inner_rect.y + line_idx as u16;
-                let mut local_x = inner_rect.x;
-                let max_x = inner_rect.x + inner_rect.width;
-
-                draw_spans_for_line(buf, y, &mut local_x, max_x, &scratch);
-            }
-        }
-    }
-
-    fn key_bindings(&self) -> &ViewKeyBindings {
-        &self.key_bindings
-    }
-
-    fn sync_local_cursor(&mut self, global_cursor_offset: u64, view_start_offset: u64, cols: usize) {
-        self.plugin.call_ffi((), |inst, vtable| {
-            let mut out_row = 0u64;
-            let mut out_col = 0u64;
-            let _ = unsafe {
-                (vtable.offset_to_local_coords)(
-                    inst,
-                    global_cursor_offset,
-                    view_start_offset,
-                    cols as u64,
-                    &mut out_row,
-                    &mut out_col,
-                )
-            };
-        });
-    }
-
-    fn local_cursor_offset(&self, cols: usize) -> usize {
-        self.local_row * cols + self.local_col
-    }
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
-        self
-    }
-}
-fn draw_spans_for_line(
-    buf: &mut Buffer,
-    y: u16,
-    local_x: &mut u16,
-    max_x: u16,
-    spans: &[ratatui::text::Span],
-) {
-    for span in spans {
-        if *local_x >= max_x {
-            break;
-        }
-        let remaining = (max_x - *local_x) as usize;
-        let width = unicode_width::UnicodeWidthStr::width(span.content.as_ref());
-        if width <= remaining {
-            buf.set_string(*local_x, y, &span.content, span.style);
-            *local_x += width as u16;
-        } else {
-            let mut fit_len = 0;
-            let mut curr_w = 0;
-            for ch in span.content.chars() {
-                let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-                if curr_w + cw > remaining {
-                    break;
-                }
-                curr_w += cw;
-                fit_len += ch.len_utf8();
-            }
-            if fit_len > 0 {
-                buf.set_string(*local_x, y, &span.content[..fit_len], span.style);
-                *local_x += curr_w as u16;
-            }
-            break;
-        }
-    }
-}
-
-pub struct PluginMcpView {
-    pub plugin: Arc<NativePlugin>,
-}
-
-impl PluginMcpView {
-    pub fn new(plugin: Arc<NativePlugin>) -> Self {
-        Self { plugin }
-    }
-}
-
-impl McpViewComponent for PluginMcpView {
-    fn view_id(&self) -> &'static str {
-        Box::leak(self.plugin.descriptor.id.clone().into_boxed_str())
-    }
-
-    fn get_agent_representation<'a>(&'a self, engine: &'a FileEngine) -> &'a str {
-        engine.active_agent_representation()
-    }
-
-    fn tool_schemas(&self) -> Vec<serde_json::Value> {
-        Vec::new()
-    }
-
-    fn invoke_tool(
-        &mut self,
-        tool_name: &str,
-        _args: serde_json::Value,
-    ) -> Result<serde_json::Value, McpError> {
-        Err(McpError::UnknownTool(tool_name.to_string()))
-    }
-}
-
-pub type ViewTriad = (
-    Box<dyn ViewTransformer + Send + Sync>,
-    Box<dyn ViewComponent>,
-    Box<dyn McpViewComponent>,
-);
-
 pub struct PluginManager {
     pub descriptors: Vec<PluginDescriptor>,
     loaded_plugins: std::collections::HashMap<String, Arc<NativePlugin>>,
@@ -658,6 +446,13 @@ impl PluginManager {
         });
     }
 
+    /// Registers a loaded or in-process `NativePlugin` into the manager.
+    pub fn register_plugin(&mut self, plugin: Arc<NativePlugin>) {
+        let desc = plugin.descriptor.clone();
+        self.loaded_plugins.insert(desc.id.clone(), plugin);
+        self.descriptors.push(desc);
+    }
+
     pub fn scan_plugins(&mut self) {
         let mut search_paths = vec![PathBuf::from("./plugins")];
         if let Ok(home) = std::env::var("HOME") {
@@ -684,9 +479,8 @@ impl PluginManager {
                     .unwrap_or(FFIStatus::PANIC);
 
                     if status == FFIStatus::OK && !inst_ptr.is_null() {
-                        let plugin = Arc::new(NativePlugin::new(desc.clone(), vtable, inst_ptr, lib));
-                        self.loaded_plugins.insert(desc.id.clone(), plugin);
-                        self.descriptors.push(desc);
+                        let plugin = Arc::new(NativePlugin::new(desc, vtable, inst_ptr, lib));
+                        self.register_plugin(plugin);
                     }
                 }
             }
@@ -697,53 +491,36 @@ impl PluginManager {
         self.descriptors.clone()
     }
 
-    pub fn set_active_view(&self, view_id: &str, engine: &mut FileEngine) -> crate::Result<()> {
-        if view_id == TRANSFORMER_ID_HEX_SYMBOL {
-            engine.set_view_mode(ViewMode::Hex);
-            Ok(())
-        } else if view_id == TRANSFORMER_ID_PLAIN_TEXT {
-            engine.set_view_mode(ViewMode::PlainText);
-            Ok(())
-        } else if let Some(plugin) = self.loaded_plugins.get(view_id) {
-            let pt = PluginTransformer::new(Arc::clone(plugin));
-            engine.transformer = crate::buffered_file::AppTransformer::Plugin(pt);
-            engine.is_dirty = true;
-            Ok(())
-        } else {
-            Err(crate::Error::InvalidOperation(format!(
-                "Unknown view ID: {}",
-                view_id
-            )))
-        }
+    /// Looks up a loaded native plugin by `view_id` so frontends can construct view-specific adapters.
+    pub fn get_native_plugin(&self, view_id: &str) -> Option<Arc<NativePlugin>> {
+        self.loaded_plugins.get(view_id).map(Arc::clone)
     }
 
-    pub fn instantiate_view(&self, view_id: &str) -> crate::Result<ViewTriad> {
+    /// Uniform factory creating a boxed `ViewTransformer` for built-in and dynamic plugin views.
+    pub fn create_transformer(
+        &self,
+        view_id: &str,
+    ) -> crate::Result<Box<dyn ViewTransformer + Send + Sync>> {
         if view_id == TRANSFORMER_ID_HEX_SYMBOL {
-            return Ok((
-                Box::new(HexSymbolTransformer::default()),
-                Box::new(HexViewComponent::default()),
-                Box::new(HexMcpComponent),
-            ));
+            return Ok(Box::new(HexSymbolTransformer::new()));
         }
         if view_id == TRANSFORMER_ID_PLAIN_TEXT {
-            return Ok((
-                Box::new(PlainTextTransformer::default()),
-                Box::new(PlainTextViewComponent::default()),
-                Box::new(PlainTextMcpComponent),
-            ));
+            return Ok(Box::new(PlainTextTransformer::new()));
         }
-
         if let Some(plugin) = self.loaded_plugins.get(view_id) {
-            let transformer = Box::new(PluginTransformer::new(Arc::clone(plugin)));
-            let tui_view = Box::new(PluginTuiView::new(Arc::clone(plugin)));
-            let mcp_view = Box::new(PluginMcpView::new(Arc::clone(plugin)));
-            Ok((transformer, tui_view, mcp_view))
-        } else {
-            Err(crate::Error::InvalidOperation(format!(
-                "Unknown view ID: {}",
-                view_id
-            )))
+            return Ok(Box::new(PluginTransformer::new(Arc::clone(plugin))));
         }
+        Err(crate::Error::InvalidOperation(format!(
+            "Unknown view ID: {}",
+            view_id
+        )))
+    }
+
+    /// Activates any built-in or dynamic plugin view on `engine` through a single uniform path.
+    pub fn set_active_view(&self, view_id: &str, engine: &mut FileEngine) -> crate::Result<()> {
+        let transformer = self.create_transformer(view_id)?;
+        engine.set_transformer(transformer);
+        Ok(())
     }
 }
 
@@ -854,8 +631,8 @@ unsafe fn ffi_pane_to_pane_metadata(p: &FFIPaneMetadata) -> Option<PaneMetadata>
         PaneKind::Content
     };
     Some(PaneMetadata {
-        id: Box::leak(id_str.to_string().into_boxed_str()),
-        header: Box::leak(header_str.to_string().into_boxed_str()),
+        id: Cow::Owned(id_str.to_string()),
+        header: Cow::Owned(header_str.to_string()),
         suggested_width: width,
         kind,
         worst_case_chars_per_row: |cols| cols * crate::config::layout_consts::WORST_CASE_CHARS_PER_ROW_MULT,
@@ -909,9 +686,24 @@ mod tests {
             id: id.to_string(),
             name: "Test Plugin".to_string(),
             description: "A test plugin descriptor".to_string(),
-            file_path: PathBuf::from("test.dylib"),
+            file_path: PathBuf::from("test.so"),
             mcp_tool_json_schema: "{}".to_string(),
-            panes: Vec::new(),
+            panes: vec![
+                PaneMetadata {
+                    id: Cow::Owned("offset".to_string()),
+                    header: Cow::Owned("Offset".to_string()),
+                    suggested_width: PaneWidth::Fixed(10),
+                    kind: PaneKind::Header,
+                    worst_case_chars_per_row: |_| 10,
+                },
+                PaneMetadata {
+                    id: Cow::Owned("decoded".to_string()),
+                    header: Cow::Owned("Decoded".to_string()),
+                    suggested_width: PaneWidth::Proportional(1),
+                    kind: PaneKind::Content,
+                    worst_case_chars_per_row: |cols| cols * 2,
+                },
+            ],
             is_builtin: false,
         }
     }
@@ -922,14 +714,9 @@ mod tests {
         let desc = make_test_descriptor("reentrant.test");
         let mut dummy_inst: u32 = 12345;
         let inst_ptr = &mut dummy_inst as *mut u32 as *mut c_void;
-        let dummy_lib = unsafe { libloading::Library::new("non_existent_path.dylib").ok() };
-        if let Some(lib) = dummy_lib {
-            let plugin = NativePlugin::new(desc, vtable, inst_ptr, Arc::new(lib));
-            let inner_res = plugin.call_ffi(0, |_, _| {
-                plugin.call_ffi(42, |_, _| 99)
-            });
-            assert_eq!(inner_res, 99);
-        }
+        let plugin = NativePlugin::new_in_process(desc, vtable, inst_ptr);
+        let inner_res = plugin.call_ffi(0, |_, _| plugin.call_ffi(42, |_, _| 99));
+        assert_eq!(inner_res, 99);
     }
 
     #[test]
@@ -938,145 +725,147 @@ mod tests {
         let desc = make_test_descriptor("panic.test");
         let mut dummy_inst: u32 = 12345;
         let inst_ptr = &mut dummy_inst as *mut u32 as *mut c_void;
-        let dummy_lib = unsafe { libloading::Library::new("non_existent_path.dylib").ok() };
-        if let Some(lib) = dummy_lib {
-            let plugin = NativePlugin::new(desc, vtable, inst_ptr, Arc::new(lib));
-            let res = plugin.call_ffi(77, |_, _| {
-                panic!("C-FFI panic inside callback");
-            });
-            assert_eq!(res, 77, "Panic should be caught and return fallback default");
-        }
+        let plugin = NativePlugin::new_in_process(desc, vtable, inst_ptr);
+        let res = plugin.call_ffi(77, |_, _| {
+            panic!("C-FFI panic inside callback");
+        });
+        assert_eq!(res, 77, "Panic should be caught and return fallback default");
     }
 
     #[test]
-    fn test_plugin_transformer_zero_allocation() {
-        let vtable = make_dummy_vtable();
-        let desc = make_test_descriptor("transformer.zero_alloc");
-        let mut dummy_inst: u32 = 12345;
-        let inst_ptr = &mut dummy_inst as *mut u32 as *mut c_void;
-        let dummy_lib = unsafe { libloading::Library::new("non_existent_path.dylib").ok() };
-        if let Some(lib) = dummy_lib {
-            let plugin = Arc::new(NativePlugin::new(desc, vtable, inst_ptr, Arc::new(lib)));
-            let mut transformer = PluginTransformer::new(plugin);
+    fn test_plugin_transformer_populates_buffers_and_preserves_capacity() {
+        static LINE_0_0: &[u8] = b"0x0000";
+        static LINE_1_0: &[u8] = b"MOCK_ROW_0";
+        static LINE_0_1: &[u8] = b"0x0010";
+        static LINE_1_1: &[u8] = b"MOCK_ROW_1";
+        static AGENT_REPR: &[u8] = b"# VIEWPORT: mock\nOffset\tDecoded\n0x0000\tMOCK_ROW_0\n0x0010\tMOCK_ROW_1\n";
 
-            if let Some(buf) = transformer.pane_buffers.get_mut(0) {
-                buf.reserve(100);
-            }
-            let capacity_before = transformer.pane_buffers.first().map(|b| b.capacity()).unwrap_or(0);
-
-            let _ = transformer.transform(&[0x01, 0x02], 16, 0, 0, &[], None);
-
-            let capacity_after = transformer.pane_buffers.first().map(|b| b.capacity()).unwrap_or(0);
-            assert_eq!(capacity_after, capacity_before, "Capacity preserved across transform");
+        unsafe extern "C" fn mock_line_count(_: *const c_void, out: *mut u64) -> FFIStatus {
+            unsafe { *out = 2; }
+            FFIStatus::OK
         }
+        unsafe extern "C" fn mock_get_pane_line(
+            _: *const c_void,
+            pane_idx: u64,
+            line_idx: u64,
+            out: *mut FFISlice,
+        ) -> FFIStatus {
+            let bytes: &[u8] = match (pane_idx, line_idx) {
+                (0, 0) => LINE_0_0,
+                (1, 0) => LINE_1_0,
+                (0, 1) => LINE_0_1,
+                (1, 1) => LINE_1_1,
+                _ => return FFIStatus::INVALID_ARG,
+            };
+            unsafe {
+                *out = FFISlice {
+                    ptr: bytes.as_ptr(),
+                    len: bytes.len() as u64,
+                };
+            }
+            FFIStatus::OK
+        }
+        unsafe extern "C" fn mock_get_agent_repr(_: *const c_void, out: *mut FFISlice) -> FFIStatus {
+            unsafe {
+                *out = FFISlice {
+                    ptr: AGENT_REPR.as_ptr(),
+                    len: AGENT_REPR.len() as u64,
+                };
+            }
+            FFIStatus::OK
+        }
+
+        let mut vtable = make_dummy_vtable();
+        vtable.line_count = mock_line_count;
+        vtable.get_pane_line = mock_get_pane_line;
+        vtable.get_agent_representation = mock_get_agent_repr;
+
+        let desc = make_test_descriptor("plugin.mock_decoder");
+        let mut dummy_inst: u32 = 1;
+        let inst_ptr = &mut dummy_inst as *mut u32 as *mut c_void;
+        let plugin = Arc::new(NativePlugin::new_in_process(desc, vtable, inst_ptr));
+        let mut transformer = PluginTransformer::new(plugin);
+
+        assert_eq!(transformer.id(), "plugin.mock_decoder");
+        transformer.transform(&[0x01, 0x02], 16, 0, 0, &[], None).unwrap();
+
+        assert_eq!(transformer.line_count(), 2);
+        assert_eq!(transformer.get_pane_line(0, 0), Some("0x0000"));
+        assert_eq!(transformer.get_pane_line(1, 0), Some("MOCK_ROW_0"));
+        assert_eq!(transformer.get_pane_line(0, 1), Some("0x0010"));
+        assert_eq!(transformer.get_pane_line(1, 1), Some("MOCK_ROW_1"));
+        assert_eq!(transformer.get_pane_line(0, 2), None);
+        assert!(transformer.get_agent_representation().contains("MOCK_ROW_1"));
+
+        let cap_pane0 = transformer.pane_buffers[0].capacity();
+        let cap_pane1 = transformer.pane_buffers[1].capacity();
+        let cap_agent = transformer.agent_buffer.capacity();
+
+        // Second steady-state transform must reuse capacities without growing
+        transformer.transform(&[0x03, 0x04], 16, 0, 0, &[], None).unwrap();
+        assert_eq!(transformer.pane_buffers[0].capacity(), cap_pane0);
+        assert_eq!(transformer.pane_buffers[1].capacity(), cap_pane1);
+        assert_eq!(transformer.agent_buffer.capacity(), cap_agent);
     }
 
     #[test]
     fn test_plugin_transformer_panic_fallback() {
         let mut vtable = make_dummy_vtable();
-        unsafe extern "C" fn panicking_transform(_: *mut c_void, _: *const u8, _: u64, _: u64, _: u64, _: u64, _: *const FFIMatchRange, _: u64, _: i64) -> FFIStatus {
-            panic!("FFI transform panic");
+        unsafe extern "C" fn panicking_transform(
+            _: *mut c_void,
+            _: *const u8,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: *const FFIMatchRange,
+            _: u64,
+            _: i64,
+        ) -> FFIStatus {
+            FFIStatus::PANIC
         }
         vtable.transform = panicking_transform;
 
         let desc = make_test_descriptor("transformer.panic_fallback");
         let mut dummy_inst: u32 = 12345;
         let inst_ptr = &mut dummy_inst as *mut u32 as *mut c_void;
-        let dummy_lib = unsafe { libloading::Library::new("non_existent_path.dylib").ok() };
-        if let Some(lib) = dummy_lib {
-            let plugin = Arc::new(NativePlugin::new(desc, vtable, inst_ptr, Arc::new(lib)));
-            let mut transformer = PluginTransformer::new(plugin);
+        let plugin = Arc::new(NativePlugin::new_in_process(desc, vtable, inst_ptr));
+        let mut transformer = PluginTransformer::new(plugin);
 
-            let res = transformer.transform(&[0x01, 0x02], 16, 0, 0, &[], None);
-            assert!(res.is_err(), "Transform should return Error on panic");
-        }
+        let res = transformer.transform(&[0x01, 0x02], 16, 0, 0, &[], None);
+        assert!(res.is_err(), "Transform should return Error on panic");
     }
 
     #[test]
-    fn test_plugin_tui_view_action_handling() {
+    fn test_plugin_manager_create_transformer_and_set_active_view() {
+        let mut mgr = PluginManager::new();
+        let mut engine = FileEngine::new(std::env::temp_dir(), 1024);
+
+        // Built-in transformers
+        let hex_tf = mgr.create_transformer(TRANSFORMER_ID_HEX_SYMBOL).unwrap();
+        assert_eq!(hex_tf.id(), TRANSFORMER_ID_HEX_SYMBOL);
+
+        mgr.set_active_view(TRANSFORMER_ID_PLAIN_TEXT, &mut engine).unwrap();
+        assert_eq!(engine.transformer.id(), TRANSFORMER_ID_PLAIN_TEXT);
+
+        // Dynamic plugin via uniform path
         let vtable = make_dummy_vtable();
-        let desc = make_test_descriptor("tui.action_handling");
-        let mut dummy_inst: u32 = 12345;
+        let desc = make_test_descriptor("plugin.custom_disasm");
+        let mut dummy_inst: u32 = 7;
         let inst_ptr = &mut dummy_inst as *mut u32 as *mut c_void;
-        let dummy_lib = unsafe { libloading::Library::new("non_existent_path.dylib").ok() };
-        if let Some(lib) = dummy_lib {
-            let plugin = Arc::new(NativePlugin::new(desc, vtable, inst_ptr, Arc::new(lib)));
-            let mut view = PluginTuiView::new(plugin);
+        let plugin = Arc::new(NativePlugin::new_in_process(desc, vtable, inst_ptr));
+        mgr.register_plugin(plugin);
 
-            let mut signals = Vec::new();
-            let mut mode = crate::config::InputMode::Normal;
-            {
-                let mut ctx = crate::ui::AppContext {
-                    cols: 80,
-                    rows: 24,
-                    input_mode: &mut mode,
-                    signals: &mut signals,
-                };
-                let handled_quit = view.handle_action(&AppAction::Quit, &mut ctx).unwrap();
-                assert!(handled_quit);
-            }
-            assert_eq!(signals.len(), 1);
-            assert!(matches!(signals[0], AppSignal::Quit));
+        assert!(mgr.get_native_plugin("plugin.custom_disasm").is_some());
+        mgr.set_active_view("plugin.custom_disasm", &mut engine).unwrap();
+        assert_eq!(engine.transformer.id(), "plugin.custom_disasm");
 
-            {
-                let mut ctx = crate::ui::AppContext {
-                    cols: 80,
-                    rows: 24,
-                    input_mode: &mut mode,
-                    signals: &mut signals,
-                };
-                let handled_unhandled = view.handle_action(&AppAction::Search, &mut ctx).unwrap();
-                assert!(!handled_unhandled, "Unhandled action returns false for UIApp fallback");
-            }
-        }
+        // Unknown view fails loudly
+        assert!(mgr.set_active_view("plugin.does_not_exist", &mut engine).is_err());
     }
 
     #[test]
-    fn test_plugin_tui_view_sync_local_cursor() {
-        let vtable = make_dummy_vtable();
-        let desc = make_test_descriptor("tui.cursor_sync");
-        let mut dummy_inst: u32 = 12345;
-        let inst_ptr = &mut dummy_inst as *mut u32 as *mut c_void;
-        let dummy_lib = unsafe { libloading::Library::new("non_existent_path.dylib").ok() };
-        if let Some(lib) = dummy_lib {
-            let plugin = Arc::new(NativePlugin::new(desc, vtable, inst_ptr, Arc::new(lib)));
-            let mut view = PluginTuiView::new(plugin);
-
-            view.sync_local_cursor(34, 0, 16);
-            assert_eq!(view.local_row, 0);
-            assert_eq!(view.local_col, 0);
-        }
-    }
-
-    #[test]
-    fn test_plugin_mcp_view_pure_visualizer() {
-        let vtable = make_dummy_vtable();
-        let desc = make_test_descriptor("mcp.pure_visualizer");
-        let mut dummy_inst: u32 = 12345;
-        let inst_ptr = &mut dummy_inst as *mut u32 as *mut c_void;
-        let dummy_lib = unsafe { libloading::Library::new("non_existent_path.dylib").ok() };
-        if let Some(lib) = dummy_lib {
-            let plugin = Arc::new(NativePlugin::new(desc, vtable, inst_ptr, Arc::new(lib)));
-            let mut mcp_view = PluginMcpView::new(plugin);
-
-            assert!(mcp_view.tool_schemas().is_empty());
-            assert!(mcp_view.invoke_tool("dummy_tool", serde_json::Value::Null).is_err());
-        }
-    }
-
-    #[test]
-    fn test_plugin_manager_atomic_instantiation() {
-        let mgr = PluginManager::new();
-        let triad_res = mgr.instantiate_view(TRANSFORMER_ID_HEX_SYMBOL);
-        assert!(triad_res.is_ok());
-        let (transformer, tui_view, mcp_view) = triad_res.unwrap();
-        assert_eq!(transformer.id(), TRANSFORMER_ID_HEX_SYMBOL);
-        assert_eq!(tui_view.view_id(), TRANSFORMER_ID_HEX_SYMBOL);
-        assert_eq!(mcp_view.view_id(), TRANSFORMER_ID_HEX_SYMBOL);
-    }
-
-    #[test]
-    fn test_plugin_manager_raii_cleanup_on_view_switch() {
+    fn test_plugin_manager_raii_cleanup_on_drop() {
         static DESTROY_CALLED: AtomicBool = AtomicBool::new(false);
         DESTROY_CALLED.store(false, Ordering::Relaxed);
 
@@ -1091,16 +880,40 @@ mod tests {
         let desc = make_test_descriptor("manager.raii_cleanup");
         let mut dummy_inst: u32 = 12345;
         let inst_ptr = &mut dummy_inst as *mut u32 as *mut c_void;
-        let dummy_lib = unsafe { libloading::Library::new("non_existent_path.dylib").ok() };
 
-        if let Some(lib) = dummy_lib {
-            {
-                let plugin = Arc::new(NativePlugin::new(desc, vtable, inst_ptr, Arc::new(lib)));
-                let _transformer = PluginTransformer::new(Arc::clone(&plugin));
-                let _tui_view = PluginTuiView::new(Arc::clone(&plugin));
-                let _mcp_view = PluginMcpView::new(Arc::clone(&plugin));
-            }
-            assert!(DESTROY_CALLED.load(Ordering::Relaxed), "NativePlugin::drop should invoke vtable.destroy on Arc drop");
+        {
+            let plugin = Arc::new(NativePlugin::new_in_process(desc, vtable, inst_ptr));
+            let _transformer = PluginTransformer::new(Arc::clone(&plugin));
         }
+        assert!(
+            DESTROY_CALLED.load(Ordering::Relaxed),
+            "NativePlugin::drop should invoke vtable.destroy on Arc drop"
+        );
+    }
+
+    #[test]
+    fn test_ffi_pane_metadata_owned_no_leak() {
+        let id = b"disasm";
+        let header = b"Disassembly";
+        let ffi_pane = FFIPaneMetadata {
+            id: FFISlice {
+                ptr: id.as_ptr(),
+                len: id.len() as u64,
+            },
+            header: FFISlice {
+                ptr: header.as_ptr(),
+                len: header.len() as u64,
+            },
+            width_kind: FFIPaneWidthKind::Proportional,
+            kind: 1,
+            _padding: [0; 6],
+            width_value: 2,
+        };
+
+        let meta = unsafe { ffi_pane_to_pane_metadata(&ffi_pane) }.unwrap();
+        assert_eq!(meta.id, "disasm");
+        assert_eq!(meta.header, "Disassembly");
+        assert_eq!(meta.suggested_width, PaneWidth::Proportional(2));
+        assert_eq!(meta.kind, PaneKind::Content);
     }
 }

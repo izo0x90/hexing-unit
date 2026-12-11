@@ -5,7 +5,6 @@ use std::fmt::Write;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 
-use crate::config::PaneMetadata;
 pub use crate::search::GrepMatch;
 pub use crate::transformer::{SpanDescriptor, ViewTransformer};
 use crate::{Error, Result};
@@ -575,205 +574,10 @@ pub use crate::transformer::HexSymbolTransformer;
 
 pub use crate::transformer::PlainTextTransformer;
 
-#[derive(Debug)]
-pub enum AppTransformer {
-    HexSymbol(HexSymbolTransformer),
-    PlainText(PlainTextTransformer),
-    Plugin(crate::plugin::PluginTransformer),
-}
-
-impl crate::transformer::ViewTransformer for AppTransformer {
-    fn clone_box(&self) -> Box<dyn crate::transformer::ViewTransformer + 'static> {
-        match self {
-            AppTransformer::HexSymbol(t) => t.clone_box(),
-            AppTransformer::PlainText(t) => t.clone_box(),
-            AppTransformer::Plugin(t) => t.clone_box(),
-        }
-    }
-
-    fn id(&self) -> &'static str {
-        match self {
-            AppTransformer::HexSymbol(t) => t.id(),
-            AppTransformer::PlainText(t) => t.id(),
-            AppTransformer::Plugin(t) => t.id(),
-        }
-    }
-
-    fn panes(&self) -> &[PaneMetadata] {
-        match self {
-            AppTransformer::HexSymbol(t) => t.panes(),
-            AppTransformer::PlainText(t) => t.panes(),
-            AppTransformer::Plugin(t) => t.panes(),
-        }
-    }
-
-    fn calculate_cols(&self, total_char_width: usize) -> usize {
-        match self {
-            AppTransformer::HexSymbol(t) => t.calculate_cols(total_char_width),
-            AppTransformer::PlainText(t) => t.calculate_cols(total_char_width),
-            AppTransformer::Plugin(t) => t.calculate_cols(total_char_width),
-        }
-    }
-
-    fn pane_widths(&self, cols: usize) -> Vec<usize> {
-        match self {
-            AppTransformer::HexSymbol(t) => t.pane_widths(cols),
-            AppTransformer::PlainText(t) => t.pane_widths(cols),
-            AppTransformer::Plugin(t) => t.pane_widths(cols),
-        }
-    }
-
-    fn align_to_row_start(&self, offset: u64, cols: usize) -> u64 {
-        match self {
-            AppTransformer::HexSymbol(t) => t.align_to_row_start(offset, cols),
-            AppTransformer::PlainText(t) => t.align_to_row_start(offset, cols),
-            AppTransformer::Plugin(t) => t.align_to_row_start(offset, cols),
-        }
-    }
-
-    fn offset_to_local_coords(&self, offset: u64, view_start: u64, cols: usize) -> (usize, usize) {
-        match self {
-            AppTransformer::HexSymbol(t) => t.offset_to_local_coords(offset, view_start, cols),
-            AppTransformer::PlainText(t) => t.offset_to_local_coords(offset, view_start, cols),
-            AppTransformer::Plugin(t) => t.offset_to_local_coords(offset, view_start, cols),
-        }
-    }
-
-    fn transform(
-        &mut self,
-        bytes: &[u8],
-        cols: usize,
-        start_offset: u64,
-        cursor_offset: u64,
-        matches: &[crate::buffered_file::GrepMatch],
-        active_match_idx: Option<usize>,
-    ) -> crate::Result<()> {
-        match self {
-            AppTransformer::HexSymbol(t) => t.transform(
-                bytes,
-                cols,
-                start_offset,
-                cursor_offset,
-                matches,
-                active_match_idx,
-            ),
-            AppTransformer::PlainText(t) => <PlainTextTransformer as crate::transformer::ViewTransformer>::transform(
-                t,
-                bytes,
-                cols,
-                start_offset,
-                cursor_offset,
-                matches,
-                active_match_idx,
-            ),
-            AppTransformer::Plugin(t) => t.transform(
-                bytes,
-                cols,
-                start_offset,
-                cursor_offset,
-                matches,
-                active_match_idx,
-            ),
-        }
-    }
-
-    fn line_count(&self) -> usize {
-        match self {
-            AppTransformer::HexSymbol(t) => t.line_count(),
-            AppTransformer::PlainText(t) => t.line_count(),
-            AppTransformer::Plugin(t) => t.line_count(),
-        }
-    }
-
-    fn fill_pane_spans<'a>(
-        &'a self,
-        pane_idx: usize,
-        line_idx: usize,
-        theme: &crate::config::Theme,
-        out: &mut Vec<ratatui::text::Span<'a>>,
-    ) {
-        match self {
-            AppTransformer::HexSymbol(t) => t.fill_pane_spans(pane_idx, line_idx, theme, out),
-            AppTransformer::PlainText(t) => t.fill_pane_spans(pane_idx, line_idx, theme, out),
-            AppTransformer::Plugin(t) => t.fill_pane_spans(pane_idx, line_idx, theme, out),
-        }
-    }
-
-    #[allow(clippy::needless_lifetimes)]
-    fn get_pane_line<'a>(&'a self, pane_idx: usize, line_idx: usize) -> Option<&'a str> {
-        match self {
-            AppTransformer::HexSymbol(t) => t.get_pane_line(pane_idx, line_idx),
-            AppTransformer::PlainText(t) => t.get_pane_line(pane_idx, line_idx),
-            AppTransformer::Plugin(t) => t.get_pane_line(pane_idx, line_idx),
-        }
-    }
-
-    #[allow(clippy::needless_lifetimes)]
-    fn get_agent_representation<'a>(&'a self) -> &'a str {
-        match self {
-            AppTransformer::HexSymbol(t) => t.get_agent_representation(),
-            AppTransformer::PlainText(t) => t.get_agent_representation(),
-            AppTransformer::Plugin(t) => t.get_agent_representation(),
-        }
-    }
-
-    fn invoke_tool(&self, tool_name: &str, args_json: &str) -> crate::Result<String> {
-        match self {
-            AppTransformer::HexSymbol(t) => t.invoke_tool(tool_name, args_json),
-            AppTransformer::PlainText(t) => t.invoke_tool(tool_name, args_json),
-            AppTransformer::Plugin(t) => t.invoke_tool(tool_name, args_json),
-        }
-    }
-}
-
-impl AppTransformer {
-    pub fn id(&self) -> &'static str {
-        crate::transformer::ViewTransformer::id(self)
-    }
-
-    pub fn panes(&self) -> &[PaneMetadata] {
-        crate::transformer::ViewTransformer::panes(self)
-    }
-
-    pub fn calculate_cols(&self, total_char_width: usize) -> usize {
-        crate::transformer::ViewTransformer::calculate_cols(self, total_char_width)
-    }
-
-    pub fn align_to_row_start(&self, offset: u64, cols: usize) -> u64 {
-        crate::transformer::ViewTransformer::align_to_row_start(self, offset, cols)
-    }
-
-    pub fn transform(&mut self, bytes: &[u8], cols: usize, start_offset: u64) {
-        let _ = crate::transformer::ViewTransformer::transform(
-            self,
-            bytes,
-            cols,
-            start_offset,
-            start_offset,
-            &[],
-            None,
-        );
-    }
-
-    pub fn line_count(&self) -> usize {
-        crate::transformer::ViewTransformer::line_count(self)
-    }
-
-    #[allow(clippy::needless_lifetimes)]
-    pub fn get_pane_line<'a>(&'a self, pane_idx: usize, line_idx: usize) -> Option<&'a str> {
-        crate::transformer::ViewTransformer::get_pane_line(self, pane_idx, line_idx)
-    }
-
-    #[allow(clippy::needless_lifetimes)]
-    pub fn get_agent_representation<'a>(&'a self) -> &'a str {
-        crate::transformer::ViewTransformer::get_agent_representation(self)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{PaneKind, PaneWidth};
+    use crate::config::{PaneKind, PaneMetadata, PaneWidth};
     use std::fs::OpenOptions;
     use std::io::Write;
 
@@ -1064,8 +868,8 @@ mod tests {
         // Proves PaneKind / PaneWidth / PaneMetadata resolve to the shared
         // crate::config schema (imported, never redefined in this module).
         let meta = PaneMetadata {
-            id: "content",
-            header: "Content",
+            id: std::borrow::Cow::Borrowed("content"),
+            header: std::borrow::Cow::Borrowed("Content"),
             suggested_width: PaneWidth::Proportional(2),
             kind: PaneKind::Content,
             worst_case_chars_per_row: |cols| cols,
@@ -1447,34 +1251,34 @@ mod tests {
     }
 
     #[test]
-    fn test_app_transformer_hex_symbol_variant() {
-        let mut app_tf = AppTransformer::HexSymbol(HexSymbolTransformer::new());
-        assert_eq!(app_tf.id(), crate::config::TRANSFORMER_ID_HEX_SYMBOL);
-        assert_eq!(app_tf.panes().len(), 3);
+    fn test_boxed_view_transformer_hex_symbol() {
+        let mut tf: Box<dyn ViewTransformer + Send + Sync> = Box::new(HexSymbolTransformer::new());
+        assert_eq!(tf.id(), crate::config::TRANSFORMER_ID_HEX_SYMBOL);
+        assert_eq!(tf.panes().len(), 3);
 
-        app_tf.transform(b"hello world!", 16, 0);
-        assert_eq!(app_tf.line_count(), 1);
-        assert!(app_tf.get_pane_line(0, 0).is_some());
-        assert!(app_tf.get_pane_line(1, 0).is_some());
-        assert!(app_tf.get_pane_line(2, 0).is_some());
-        assert_eq!(app_tf.get_pane_line(0, 1), None);
-        assert!(app_tf.get_agent_representation().contains("address\thex\tsymbol"));
+        tf.transform(b"hello world!", 16, 0, 0, &[], None).unwrap();
+        assert_eq!(tf.line_count(), 1);
+        assert!(tf.get_pane_line(0, 0).is_some());
+        assert!(tf.get_pane_line(1, 0).is_some());
+        assert!(tf.get_pane_line(2, 0).is_some());
+        assert_eq!(tf.get_pane_line(0, 1), None);
+        assert!(tf.get_agent_representation().contains("address\thex\tsymbol"));
     }
 
     #[test]
-    fn test_app_transformer_plain_text_variant() {
-        let mut app_tf = AppTransformer::PlainText(PlainTextTransformer::new());
-        assert_eq!(app_tf.id(), crate::config::TRANSFORMER_ID_PLAIN_TEXT);
-        assert_eq!(app_tf.panes().len(), 2);
+    fn test_boxed_view_transformer_plain_text() {
+        let mut tf: Box<dyn ViewTransformer + Send + Sync> = Box::new(PlainTextTransformer::new());
+        assert_eq!(tf.id(), crate::config::TRANSFORMER_ID_PLAIN_TEXT);
+        assert_eq!(tf.panes().len(), 2);
 
-        app_tf.transform(b"line 1\nline 2", 80, 0);
-        assert_eq!(app_tf.line_count(), 2);
-        assert_eq!(app_tf.get_pane_line(0, 0), Some("1"));
-        assert_eq!(app_tf.get_pane_line(1, 0), Some("line 1"));
-        assert_eq!(app_tf.get_pane_line(0, 1), Some("2"));
-        assert_eq!(app_tf.get_pane_line(1, 1), Some("line 2"));
-        assert_eq!(app_tf.get_pane_line(0, 2), None);
-        assert!(app_tf.get_agent_representation().contains("line\tcontent"));
+        tf.transform(b"line 1\nline 2", 80, 0, 0, &[], None).unwrap();
+        assert_eq!(tf.line_count(), 2);
+        assert_eq!(tf.get_pane_line(0, 0), Some("1"));
+        assert_eq!(tf.get_pane_line(1, 0), Some("line 1"));
+        assert_eq!(tf.get_pane_line(0, 1), Some("2"));
+        assert_eq!(tf.get_pane_line(1, 1), Some("line 2"));
+        assert_eq!(tf.get_pane_line(0, 2), None);
+        assert!(tf.get_agent_representation().contains("line\tcontent"));
     }
 
     #[test]

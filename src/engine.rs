@@ -5,10 +5,11 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use crate::buffered_file::{
-    AppTransformer, BufferedFile, BufferedFileView, HexSymbolTransformer, PlainTextTransformer,
+    BufferedFile, BufferedFileView, HexSymbolTransformer, PlainTextTransformer,
 };
 use crate::config::ViewMode;
 use crate::search::{GrepSearchEngine, GrepSearchResult, GrepSearchState};
+use crate::transformer::ViewTransformer;
 use crate::{Error, Result};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,7 +48,7 @@ pub struct FileEngine {
     pub retained_capacity: usize,
 
     pub view_mode: ViewMode,
-    pub transformer: AppTransformer,
+    pub transformer: Box<dyn ViewTransformer + Send + Sync>,
     pub cursor_offset: u64,
     pub is_dirty: bool,
     pub status: EngineStatus,
@@ -81,7 +82,7 @@ impl FileEngine {
             file_path: None,
             retained_capacity,
             view_mode: ViewMode::Hex,
-            transformer: AppTransformer::HexSymbol(HexSymbolTransformer::new()),
+            transformer: Box::new(HexSymbolTransformer::new()),
             cursor_offset: 0,
             is_dirty: true,
             status: EngineStatus::Ready,
@@ -126,17 +127,31 @@ impl FileEngine {
         Ok(())
     }
 
-    /// Pure state setter for ViewMode
+    /// Installs any built-in or dynamic plugin transformer as the active engine transformer.
+    pub fn set_transformer(&mut self, transformer: Box<dyn ViewTransformer + Send + Sync>) {
+        match transformer.id() {
+            crate::config::TRANSFORMER_ID_HEX_SYMBOL => self.view_mode = ViewMode::Hex,
+            crate::config::TRANSFORMER_ID_PLAIN_TEXT => self.view_mode = ViewMode::PlainText,
+            _ => {}
+        }
+        self.transformer = transformer;
+        self.is_dirty = true;
+    }
+
+    /// Pure state setter for built-in ViewMode.
     pub fn set_view_mode(&mut self, mode: ViewMode) {
-        if self.view_mode == mode {
+        let target_id = match mode {
+            ViewMode::Hex => crate::config::TRANSFORMER_ID_HEX_SYMBOL,
+            ViewMode::PlainText => crate::config::TRANSFORMER_ID_PLAIN_TEXT,
+        };
+        if self.view_mode == mode && self.transformer.id() == target_id {
             return;
         }
-        self.view_mode = mode;
-        self.transformer = match mode {
-            ViewMode::Hex => AppTransformer::HexSymbol(HexSymbolTransformer::new()),
-            ViewMode::PlainText => AppTransformer::PlainText(PlainTextTransformer::new()),
+        let transformer: Box<dyn ViewTransformer + Send + Sync> = match mode {
+            ViewMode::Hex => Box::new(HexSymbolTransformer::new()),
+            ViewMode::PlainText => Box::new(PlainTextTransformer::new()),
         };
-        self.is_dirty = true;
+        self.set_transformer(transformer);
     }
 
     /// Single-pass byte formatting for active viewport
@@ -146,15 +161,16 @@ impl FileEngine {
             let start_offset = fv.viewport_start_offset();
             if self.is_dirty || self.transformer.line_count() == 0 {
                 let bytes = fv.active_bytes();
-                let _ = crate::transformer::ViewTransformer::transform(
-                    &mut self.transformer,
+                if let Err(e) = self.transformer.transform(
                     bytes,
                     cols,
                     start_offset,
                     self.cursor_offset,
                     &self.grep_state.matches,
                     self.grep_state.active_match_index,
-                );
+                ) {
+                    self.status = EngineStatus::ErrorBanner(e.to_string());
+                }
                 self.is_dirty = false;
             }
         }
@@ -415,6 +431,24 @@ mod tests {
         assert!(engine.is_dirty);
         assert_eq!(engine.view_mode, ViewMode::PlainText);
         assert_eq!(engine.transformer.id(), crate::config::TRANSFORMER_ID_PLAIN_TEXT);
+    }
+
+    #[test]
+    fn test_set_transformer_unified_dispatch() {
+        let root = std::env::temp_dir();
+        let mut engine = FileEngine::new(root, 1024);
+        engine.is_dirty = false;
+
+        engine.set_transformer(Box::new(PlainTextTransformer::new()));
+        assert!(engine.is_dirty);
+        assert_eq!(engine.view_mode, ViewMode::PlainText);
+        assert_eq!(engine.transformer.id(), crate::config::TRANSFORMER_ID_PLAIN_TEXT);
+
+        engine.is_dirty = false;
+        engine.set_transformer(Box::new(HexSymbolTransformer::new()));
+        assert!(engine.is_dirty);
+        assert_eq!(engine.view_mode, ViewMode::Hex);
+        assert_eq!(engine.transformer.id(), crate::config::TRANSFORMER_ID_HEX_SYMBOL);
     }
 
     #[test]

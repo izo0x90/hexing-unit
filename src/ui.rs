@@ -13,7 +13,11 @@ use ratatui::{
     widgets::{Block, Widget},
 };
 
-use crate::buffered_file::{BufferedFileView, HexSymbolTransformer, PlainTextTransformer, ViewTransformer};
+use std::sync::Arc;
+
+use crate::abi::FFIStatus;
+use crate::buffered_file::{BufferedFileView, ViewTransformer};
+use crate::plugin::NativePlugin;
 use crate::config::{ViewKeyBindings, ViewMode};
 use crate::engine::{EngineStatus, FileEngine};
 use crate::welcome::WelcomeComponent;
@@ -44,19 +48,12 @@ pub fn pane_width_to_constraint(width: PaneWidth) -> Constraint {
 }
 
 pub struct LayerView {
-    pub transformer: Box<dyn ViewTransformer + Send + Sync>,
     pub component: Box<dyn ViewComponent>,
 }
 
 impl LayerView {
-    pub fn new(
-        transformer: Box<dyn ViewTransformer + Send + Sync>,
-        component: Box<dyn ViewComponent>,
-    ) -> Self {
-        Self {
-            transformer,
-            component,
-        }
+    pub fn new(component: Box<dyn ViewComponent>) -> Self {
+        Self { component }
     }
 }
 
@@ -179,7 +176,7 @@ pub trait Component {
 }
 
 pub trait ViewComponent: Component + Send + Sync {
-    fn view_id(&self) -> &'static str;
+    fn view_id(&self) -> &str;
     fn render_data_area(
         &self,
         buf: &mut Buffer,
@@ -237,8 +234,54 @@ pub fn render_pane_line(
     }
 }
 
+/// Shared pane rendering routine consuming the active `ViewTransformer` from `FileEngine`.
+pub fn render_transformer_panes(
+    buf: &mut Buffer,
+    layout: &ViewportLayout,
+    engine: &FileEngine,
+    theme: &Theme,
+) {
+    let transformer_panes = engine.transformer.panes();
+    let max_draw_rows = layout.rows;
+    let mut scratch = Vec::with_capacity(32);
+
+    for (pane_idx, (pane, col_rect)) in transformer_panes
+        .iter()
+        .zip(layout.data_panes.iter())
+        .enumerate()
+    {
+        let border_sides = if pane_idx == 0 {
+            ratatui::widgets::Borders::ALL
+        } else {
+            ratatui::widgets::Borders::TOP
+                | ratatui::widgets::Borders::BOTTOM
+                | ratatui::widgets::Borders::RIGHT
+        };
+
+        let block = Block::default()
+            .title(pane.header.as_ref())
+            .borders(border_sides)
+            .border_set(border::THICK)
+            .border_style(theme.title);
+
+        let inner_rect = block.inner(*col_rect);
+        block.render(*col_rect, buf);
+
+        for line_idx in 0..max_draw_rows {
+            scratch.clear();
+            engine
+                .transformer
+                .fill_pane_spans(pane_idx, line_idx, theme, &mut scratch);
+            if !scratch.is_empty() {
+                let y = inner_rect.y + line_idx as u16;
+                render_pane_line(buf, y, inner_rect.x, inner_rect.width, &scratch);
+            }
+        }
+    }
+}
+
 impl ViewComponent for HexViewComponent {
-    fn view_id(&self) -> &'static str {
+    fn view_id(&self) -> &str {
         crate::config::TRANSFORMER_ID_HEX_SYMBOL
     }
 
@@ -249,39 +292,7 @@ impl ViewComponent for HexViewComponent {
         engine: &FileEngine,
         theme: &Theme,
     ) {
-        let transformer_panes = engine.transformer.panes();
-        let max_draw_rows = layout.rows;
-        let mut scratch = Vec::with_capacity(32);
-
-        for (pane_idx, (pane, col_rect)) in transformer_panes
-            .iter()
-            .zip(layout.data_panes.iter())
-            .enumerate()
-        {
-            let border_sides = if pane_idx == 0 {
-                ratatui::widgets::Borders::ALL
-            } else {
-                ratatui::widgets::Borders::TOP | ratatui::widgets::Borders::BOTTOM | ratatui::widgets::Borders::RIGHT
-            };
-
-            let block = Block::default()
-                .title(pane.header)
-                .borders(border_sides)
-                .border_set(border::THICK)
-                .border_style(theme.title);
-
-            let inner_rect = block.inner(*col_rect);
-            block.render(*col_rect, buf);
-
-            for line_idx in 0..max_draw_rows {
-                scratch.clear();
-                engine.transformer.fill_pane_spans(pane_idx, line_idx, theme, &mut scratch);
-                if !scratch.is_empty() {
-                    let y = inner_rect.y + line_idx as u16;
-                    render_pane_line(buf, y, inner_rect.x, inner_rect.width, &scratch);
-                }
-            }
-        }
+        render_transformer_panes(buf, layout, engine, theme);
     }
 
     fn key_bindings(&self) -> &ViewKeyBindings {
@@ -313,7 +324,7 @@ impl ViewComponent for HexViewComponent {
 }
 
 impl ViewComponent for PlainTextViewComponent {
-    fn view_id(&self) -> &'static str {
+    fn view_id(&self) -> &str {
         crate::config::TRANSFORMER_ID_PLAIN_TEXT
     }
 
@@ -324,39 +335,7 @@ impl ViewComponent for PlainTextViewComponent {
         engine: &FileEngine,
         theme: &Theme,
     ) {
-        let transformer_panes = engine.transformer.panes();
-        let max_draw_rows = layout.rows;
-        let mut scratch = Vec::with_capacity(32);
-
-        for (pane_idx, (pane, col_rect)) in transformer_panes
-            .iter()
-            .zip(layout.data_panes.iter())
-            .enumerate()
-        {
-            let border_sides = if pane_idx == 0 {
-                ratatui::widgets::Borders::ALL
-            } else {
-                ratatui::widgets::Borders::TOP | ratatui::widgets::Borders::BOTTOM | ratatui::widgets::Borders::RIGHT
-            };
-
-            let block = Block::default()
-                .title(pane.header)
-                .borders(border_sides)
-                .border_set(border::THICK)
-                .border_style(theme.title);
-
-            let inner_rect = block.inner(*col_rect);
-            block.render(*col_rect, buf);
-
-            for line_idx in 0..max_draw_rows {
-                scratch.clear();
-                engine.transformer.fill_pane_spans(pane_idx, line_idx, theme, &mut scratch);
-                if !scratch.is_empty() {
-                    let y = inner_rect.y + line_idx as u16;
-                    render_pane_line(buf, y, inner_rect.x, inner_rect.width, &scratch);
-                }
-            }
-        }
+        render_transformer_panes(buf, layout, engine, theme);
     }
 
     fn key_bindings(&self) -> &ViewKeyBindings {
@@ -378,6 +357,102 @@ impl ViewComponent for PlainTextViewComponent {
         self.local_row * cols + self.local_col
     }
 
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+/// TUI frontend adapter wrapping a loaded C-ABI `NativePlugin`.
+pub struct PluginTuiView {
+    pub plugin: Arc<NativePlugin>,
+    pub key_bindings: ViewKeyBindings,
+    pub local_row: usize,
+    pub local_col: usize,
+}
+
+impl PluginTuiView {
+    pub fn new(plugin: Arc<NativePlugin>) -> Self {
+        let id = plugin.descriptor.id.clone();
+        Self {
+            plugin,
+            key_bindings: ViewKeyBindings::new(id),
+            local_row: 0,
+            local_col: 0,
+        }
+    }
+}
+
+impl Component for PluginTuiView {
+    fn handle_action(&mut self, action: &AppAction, ctx: &mut AppContext) -> crate::Result<bool> {
+        if action == &AppAction::Quit {
+            ctx.emit(AppSignal::Quit);
+            return Ok(true);
+        }
+        if action == &AppAction::ToggleViewMode {
+            ctx.emit(AppSignal::ToggleViewMode);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+impl ViewComponent for PluginTuiView {
+    fn view_id(&self) -> &str {
+        &self.plugin.descriptor.id
+    }
+
+    fn render_data_area(
+        &self,
+        buf: &mut Buffer,
+        layout: &ViewportLayout,
+        engine: &FileEngine,
+        theme: &Theme,
+    ) {
+        render_transformer_panes(buf, layout, engine, theme);
+    }
+
+    fn key_bindings(&self) -> &ViewKeyBindings {
+        &self.key_bindings
+    }
+
+    fn sync_local_cursor(&mut self, global_cursor_offset: u64, view_start_offset: u64, cols: usize) {
+        if cols == 0 || global_cursor_offset < view_start_offset {
+            self.local_row = 0;
+            self.local_col = 0;
+            return;
+        }
+        let relative = (global_cursor_offset - view_start_offset) as usize;
+        let fallback = (relative / cols, relative % cols);
+        let (r, c) = self.plugin.call_ffi(fallback, |inst, vtable| {
+            let mut out_row = 0u64;
+            let mut out_col = 0u64;
+            let status = unsafe {
+                (vtable.offset_to_local_coords)(
+                    inst,
+                    global_cursor_offset,
+                    view_start_offset,
+                    cols as u64,
+                    &mut out_row,
+                    &mut out_col,
+                )
+            };
+            if status == FFIStatus::OK {
+                (out_row as usize, out_col as usize)
+            } else {
+                fallback
+            }
+        });
+        self.local_row = r;
+        self.local_col = c;
+    }
+
+    fn local_cursor_offset(&self, cols: usize) -> usize {
+        self.local_row * cols + self.local_col
+    }
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
@@ -757,15 +832,28 @@ impl ViewportLayout {
 impl UIApp {
     pub fn create_layer_view_for_mode(mode: ViewMode) -> AppLayer {
         match mode {
-            ViewMode::Hex => AppLayer::View(LayerView::new(
-                Box::new(HexSymbolTransformer::new()),
-                Box::new(HexViewComponent::default()),
-            )),
-            ViewMode::PlainText => AppLayer::View(LayerView::new(
-                Box::new(PlainTextTransformer::new()),
-                Box::new(PlainTextViewComponent::default()),
-            )),
+            ViewMode::Hex => AppLayer::View(LayerView::new(Box::new(HexViewComponent::default()))),
+            ViewMode::PlainText => {
+                AppLayer::View(LayerView::new(Box::new(PlainTextViewComponent::default())))
+            }
         }
+    }
+
+    /// Creates the TUI `ViewComponent` adapter for a built-in or loaded native plugin view.
+    pub fn create_view_component(&self, view_id: &str) -> crate::Result<Box<dyn ViewComponent>> {
+        if view_id == crate::config::TRANSFORMER_ID_HEX_SYMBOL {
+            return Ok(Box::new(HexViewComponent::default()));
+        }
+        if view_id == crate::config::TRANSFORMER_ID_PLAIN_TEXT {
+            return Ok(Box::new(PlainTextViewComponent::default()));
+        }
+        if let Some(plugin) = self.plugin_manager.get_native_plugin(view_id) {
+            return Ok(Box::new(PluginTuiView::new(plugin)));
+        }
+        Err(crate::Error::InvalidOperation(format!(
+            "Unknown view ID: {}",
+            view_id
+        )))
     }
 
     pub fn new(
@@ -782,7 +870,7 @@ impl UIApp {
 
         let cached_layout = Some(ViewportLayout::compute(
             initial_size,
-            &engine.transformer,
+            engine.transformer.as_ref(),
         ));
         let last_area = Some(initial_size);
 
@@ -1008,12 +1096,17 @@ impl UIApp {
                 self.engine.is_dirty = true;
             }
             AppSignal::SelectView(view_id) => {
-                if self.plugin_manager.set_active_view(&view_id, &mut self.engine).is_ok() {
-                    if let Ok((tf, tui_view, _mcp)) = self.plugin_manager.instantiate_view(&view_id) {
-                        self.replace_base_layer(AppLayer::View(LayerView::new(
-                            tf,
-                            tui_view,
-                        )));
+                match self
+                    .plugin_manager
+                    .set_active_view(&view_id, &mut self.engine)
+                    .and_then(|()| self.create_view_component(&view_id))
+                {
+                    Ok(component) => {
+                        self.replace_base_layer(AppLayer::View(LayerView::new(component)));
+                    }
+                    Err(e) => {
+                        self.engine
+                            .set_status(EngineStatus::ErrorBanner(e.to_string()));
                     }
                 }
                 self.engine.is_dirty = true;
@@ -1193,7 +1286,7 @@ impl UIApp {
             self.last_area = Some(current_area);
             self.cached_layout = Some(ViewportLayout::compute(
                 current_area,
-                &self.engine.transformer,
+                self.engine.transformer.as_ref(),
             ));
         }
 
@@ -1852,6 +1945,7 @@ impl Widget for &UIApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::buffered_file::{HexSymbolTransformer, PlainTextTransformer};
     use std::io::Write;
 
     #[test]
@@ -2582,7 +2676,7 @@ mod tests {
         engine.open_file(&path).unwrap();
 
         let area = Rect::new(0, 0, 80, 24);
-        let layout = ViewportLayout::compute(area, &engine.transformer);
+        let layout = ViewportLayout::compute(area, engine.transformer.as_ref());
 
         engine.transform_active_view(layout.cols, layout.rows);
 
@@ -2629,7 +2723,7 @@ mod tests {
         engine.cursor_offset = 5;
 
         let area = Rect::new(0, 0, 110, 24);
-        let layout = ViewportLayout::compute(area, &engine.transformer);
+        let layout = ViewportLayout::compute(area, engine.transformer.as_ref());
 
         engine.transform_active_view(layout.cols, layout.rows);
 
@@ -2681,5 +2775,72 @@ mod tests {
         assert!(matches!(app.layers.last(), Some(AppLayer::FuzzyFinder(_))));
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_plugin_tui_view_and_select_view_lifecycle() {
+        use crate::abi::{FFIMatchRange, FFIPluginManifest, FFIPluginVTable, FFISlice, HEXING_ABI_VERSION};
+        use crate::plugin::PluginDescriptor;
+        use std::ffi::c_void;
+
+        unsafe extern "C" fn ok_manifest(_: *mut FFIPluginManifest) -> FFIStatus { FFIStatus::OK }
+        unsafe extern "C" fn ok_create(_: *mut *mut c_void) -> FFIStatus { FFIStatus::OK }
+        unsafe extern "C" fn ok_destroy(_: *mut c_void) -> FFIStatus { FFIStatus::OK }
+        unsafe extern "C" fn ok_cols(_: *const c_void, t: u64, out: *mut u64) -> FFIStatus { unsafe { *out = t; }; FFIStatus::OK }
+        unsafe extern "C" fn ok_align(_: *const c_void, o: u64, _: u64, out: *mut u64) -> FFIStatus { unsafe { *out = o; }; FFIStatus::OK }
+        unsafe extern "C" fn mock_coords(_: *const c_void, off: u64, start: u64, cols: u64, r: *mut u64, c: *mut u64) -> FFIStatus {
+            let rel = off.saturating_sub(start);
+            unsafe { *r = rel / cols.max(1); *c = rel % cols.max(1); }
+            FFIStatus::OK
+        }
+        unsafe extern "C" fn ok_transform(_: *mut c_void, _: *const u8, _: u64, _: u64, _: u64, _: u64, _: *const FFIMatchRange, _: u64, _: i64) -> FFIStatus { FFIStatus::OK }
+        unsafe extern "C" fn ok_lines(_: *const c_void, out: *mut u64) -> FFIStatus { unsafe { *out = 0; }; FFIStatus::OK }
+        unsafe extern "C" fn ok_pane(_: *const c_void, _: u64, _: u64, _: *mut FFISlice) -> FFIStatus { FFIStatus::OK }
+        unsafe extern "C" fn ok_agent(_: *const c_void, _: *mut FFISlice) -> FFIStatus { FFIStatus::OK }
+        unsafe extern "C" fn ok_tool(_: *mut c_void, _: *const u8, _: u64, _: u64, _: FFISlice, _: FFISlice, _: *mut FFISlice) -> FFIStatus { FFIStatus::OK }
+        unsafe extern "C" fn ok_free(_: *mut FFISlice) {}
+
+        let vtable = FFIPluginVTable {
+            abi_version: HEXING_ABI_VERSION, _padding0: 0,
+            manifest: ok_manifest, create: ok_create, destroy: ok_destroy,
+            calculate_cols: ok_cols, align_to_row_start: ok_align,
+            offset_to_local_coords: mock_coords, transform: ok_transform,
+            line_count: ok_lines, get_pane_line: ok_pane,
+            get_agent_representation: ok_agent, invoke_tool: ok_tool, free_slice: ok_free,
+        };
+        let desc = PluginDescriptor {
+            id: "plugin.tui_test".to_string(),
+            name: "TUI Test".to_string(),
+            description: "Mock plugin".to_string(),
+            file_path: std::path::PathBuf::from("mock.so"),
+            mcp_tool_json_schema: "{}".to_string(),
+            panes: Vec::new(),
+            is_builtin: false,
+        };
+        let mut inst: u32 = 1;
+        let plugin = Arc::new(NativePlugin::new_in_process(desc, vtable, &mut inst as *mut u32 as *mut c_void));
+
+        let mut tui_view = PluginTuiView::new(Arc::clone(&plugin));
+        assert_eq!(tui_view.view_id(), "plugin.tui_test");
+        tui_view.sync_local_cursor(34, 0, 16);
+        assert_eq!(tui_view.local_row, 2);
+        assert_eq!(tui_view.local_col, 2);
+
+        let engine = FileEngine::new(std::env::temp_dir(), 1024);
+        let mut app = UIApp::new(engine, Config::default(), Rect::new(0, 0, 80, 24));
+        app.plugin_manager.register_plugin(plugin);
+
+        app.handle_signal(AppSignal::SelectView("plugin.tui_test".to_string()), 16, 20).unwrap();
+        assert_eq!(app.engine.transformer.id(), "plugin.tui_test");
+        assert!(app.cached_layout.is_none());
+        if let Some(AppLayer::View(lv)) = app.layers.first() {
+            assert_eq!(lv.component.view_id(), "plugin.tui_test");
+        } else {
+            panic!("Expected View layer after SelectView");
+        }
+
+        // Unknown view must surface ErrorBanner instead of silently dropping
+        app.handle_signal(AppSignal::SelectView("plugin.unknown".to_string()), 16, 20).unwrap();
+        assert!(matches!(app.engine.status(), EngineStatus::ErrorBanner(_)));
     }
 }

@@ -2,14 +2,23 @@
 //!
 //! Asserts programmatically that steady-state TUI rendering hot-paths
 //! (`ViewTransformer::transform()` and `fill_pane_spans()`) perform
-//! EXACTLY ZERO heap allocations across 10,000 dynamic frames.
+//! EXACTLY ZERO heap allocations across dynamic frames for both built-in
+//! transformers and dynamic C-ABI `PluginTransformer` instances.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::borrow::Cow;
 use std::cell::Cell;
+use std::ffi::c_void;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
+use hexing_unit::abi::{
+    FFIMatchRange, FFIPluginManifest, FFIPluginVTable, FFISlice, FFIStatus, HEXING_ABI_VERSION,
+};
 use hexing_unit::buffered_file::GrepMatch;
-use hexing_unit::config::Theme;
+use hexing_unit::config::{PaneKind, PaneMetadata, PaneWidth, Theme};
+use hexing_unit::plugin::{NativePlugin, PluginDescriptor, PluginTransformer};
 use hexing_unit::transformer::{HexSymbolTransformer, PlainTextTransformer, ViewTransformer};
 use ratatui::text::Span;
 
@@ -69,6 +78,138 @@ impl Drop for AllocationGuard {
     }
 }
 
+fn make_mock_plugin_transformer() -> (PluginTransformer, Box<u32>) {
+    static PANE0_LINE: &[u8] = b"0000000000000000-000000000000000f";
+    static PANE1_LINE: &[u8] = b"DEADBEEF CAFEBABE 01234567 89ABCDEF";
+    static AGENT_LINE: &[u8] = b"# VIEWPORT: mock\nOffset\tDecoded\n0000000000000000\tDEADBEEF\n";
+
+    unsafe extern "C" fn mock_manifest(_: *mut FFIPluginManifest) -> FFIStatus { FFIStatus::OK }
+    unsafe extern "C" fn mock_create(_: *mut *mut c_void) -> FFIStatus { FFIStatus::OK }
+    unsafe extern "C" fn mock_destroy(_: *mut c_void) -> FFIStatus { FFIStatus::OK }
+    unsafe extern "C" fn mock_cols(_: *const c_void, t: u64, out: *mut u64) -> FFIStatus {
+        unsafe { *out = t; }
+        FFIStatus::OK
+    }
+    unsafe extern "C" fn mock_align(_: *const c_void, o: u64, _: u64, out: *mut u64) -> FFIStatus {
+        unsafe { *out = o; }
+        FFIStatus::OK
+    }
+    unsafe extern "C" fn mock_coords(
+        _: *const c_void,
+        _: u64,
+        _: u64,
+        _: u64,
+        r: *mut u64,
+        c: *mut u64,
+    ) -> FFIStatus {
+        unsafe {
+            *r = 0;
+            *c = 0;
+        }
+        FFIStatus::OK
+    }
+    unsafe extern "C" fn mock_transform(
+        _: *mut c_void,
+        _: *const u8,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: *const FFIMatchRange,
+        _: u64,
+        _: i64,
+    ) -> FFIStatus {
+        FFIStatus::OK
+    }
+    unsafe extern "C" fn mock_line_count(_: *const c_void, out: *mut u64) -> FFIStatus {
+        unsafe { *out = 16; }
+        FFIStatus::OK
+    }
+    unsafe extern "C" fn mock_get_pane_line(
+        _: *const c_void,
+        pane_idx: u64,
+        _line_idx: u64,
+        out: *mut FFISlice,
+    ) -> FFIStatus {
+        let bytes = if pane_idx == 0 { PANE0_LINE } else { PANE1_LINE };
+        unsafe {
+            *out = FFISlice {
+                ptr: bytes.as_ptr(),
+                len: bytes.len() as u64,
+            };
+        }
+        FFIStatus::OK
+    }
+    unsafe extern "C" fn mock_get_agent_repr(_: *const c_void, out: *mut FFISlice) -> FFIStatus {
+        unsafe {
+            *out = FFISlice {
+                ptr: AGENT_LINE.as_ptr(),
+                len: AGENT_LINE.len() as u64,
+            };
+        }
+        FFIStatus::OK
+    }
+    unsafe extern "C" fn mock_invoke_tool(
+        _: *mut c_void,
+        _: *const u8,
+        _: u64,
+        _: u64,
+        _: FFISlice,
+        _: FFISlice,
+        _: *mut FFISlice,
+    ) -> FFIStatus {
+        FFIStatus::OK
+    }
+    unsafe extern "C" fn mock_free_slice(_: *mut FFISlice) {}
+
+    let vtable = FFIPluginVTable {
+        abi_version: HEXING_ABI_VERSION,
+        _padding0: 0,
+        manifest: mock_manifest,
+        create: mock_create,
+        destroy: mock_destroy,
+        calculate_cols: mock_cols,
+        align_to_row_start: mock_align,
+        offset_to_local_coords: mock_coords,
+        transform: mock_transform,
+        line_count: mock_line_count,
+        get_pane_line: mock_get_pane_line,
+        get_agent_representation: mock_get_agent_repr,
+        invoke_tool: mock_invoke_tool,
+        free_slice: mock_free_slice,
+    };
+
+    let desc = PluginDescriptor {
+        id: "plugin.zero_alloc_mock".to_string(),
+        name: "Zero Alloc Mock".to_string(),
+        description: "In-process C-ABI mock for steady-state zero-alloc profiling".to_string(),
+        file_path: PathBuf::from("mock.so"),
+        mcp_tool_json_schema: "{}".to_string(),
+        panes: vec![
+            PaneMetadata {
+                id: Cow::Owned("offset".to_string()),
+                header: Cow::Owned("Offset".to_string()),
+                suggested_width: PaneWidth::Fixed(33),
+                kind: PaneKind::Header,
+                worst_case_chars_per_row: |_| 33,
+            },
+            PaneMetadata {
+                id: Cow::Owned("decoded".to_string()),
+                header: Cow::Owned("Decoded".to_string()),
+                suggested_width: PaneWidth::Proportional(1),
+                kind: PaneKind::Content,
+                worst_case_chars_per_row: |cols| cols * 2,
+            },
+        ],
+        is_builtin: false,
+    };
+
+    let mut inst = Box::new(42u32);
+    let inst_ptr = (&mut *inst) as *mut u32 as *mut c_void;
+    let plugin = Arc::new(NativePlugin::new_in_process(desc, vtable, inst_ptr));
+    (PluginTransformer::new(plugin), inst)
+}
+
 #[test]
 fn test_steady_state_zero_allocations_dynamic() {
     let theme = Theme::default();
@@ -77,6 +218,7 @@ fn test_steady_state_zero_allocations_dynamic() {
 
     let mut hex_transformer = HexSymbolTransformer::new();
     let mut plain_transformer = PlainTextTransformer::new();
+    let (mut plugin_transformer, _plugin_inst_guard) = make_mock_plugin_transformer();
 
     // 1. Max-Capacity Warmup Phase (Frame 1)
     let _ = ViewTransformer::transform(
@@ -90,6 +232,15 @@ fn test_steady_state_zero_allocations_dynamic() {
     );
     let _ = ViewTransformer::transform(
         &mut plain_transformer,
+        &max_payload,
+        64,
+        0,
+        100,
+        &sample_matches,
+        Some(0),
+    );
+    let _ = ViewTransformer::transform(
+        &mut plugin_transformer,
         &max_payload,
         64,
         0,
@@ -115,6 +266,13 @@ fn test_steady_state_zero_allocations_dynamic() {
     for pane_idx in 0..plain_transformer.panes().len() {
         for line_idx in 0..plain_transformer.line_count() {
             plain_transformer.fill_pane_spans(pane_idx, line_idx, &theme, as_scratch_mut(&mut scratch));
+            scratch.clear();
+        }
+    }
+
+    for pane_idx in 0..plugin_transformer.panes().len() {
+        for line_idx in 0..plugin_transformer.line_count() {
+            plugin_transformer.fill_pane_spans(pane_idx, line_idx, &theme, as_scratch_mut(&mut scratch));
             scratch.clear();
         }
     }
@@ -163,6 +321,26 @@ fn test_steady_state_zero_allocations_dynamic() {
             for pane_idx in 0..plain_transformer.panes().len() {
                 for line_idx in 0..plain_transformer.line_count() {
                     plain_transformer.fill_pane_spans(pane_idx, line_idx, &theme, as_scratch_mut(&mut scratch));
+                    scratch.clear();
+                }
+            }
+
+            // Dynamic transformation + span extraction pass for C-ABI PluginTransformer
+            let _ = ViewTransformer::transform(
+                &mut plugin_transformer,
+                &max_payload[0..1024],
+                cols,
+                offset,
+                cursor,
+                active_matches,
+                active_match,
+            );
+            let _ = plugin_transformer.id();
+            let _ = plugin_transformer.get_agent_representation();
+
+            for pane_idx in 0..plugin_transformer.panes().len() {
+                for line_idx in 0..plugin_transformer.line_count() {
+                    plugin_transformer.fill_pane_spans(pane_idx, line_idx, &theme, as_scratch_mut(&mut scratch));
                     scratch.clear();
                 }
             }

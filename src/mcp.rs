@@ -1,4 +1,7 @@
+use std::sync::Arc;
+
 use crate::engine::FileEngine;
+use crate::plugin::NativePlugin;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum McpError {
@@ -21,7 +24,7 @@ impl std::error::Error for McpError {}
 
 pub trait McpViewComponent: Send + Sync {
     /// Unique view identifier matching its paired ViewTransformer (e.g., "core.hex_symbol", "core.plain_text").
-    fn view_id(&self) -> &'static str;
+    fn view_id(&self) -> &str;
 
     /// Generates the TOON table representation of the viewport state for LLM agent context windows.
     fn get_agent_representation<'a>(&'a self, engine: &'a FileEngine) -> &'a str;
@@ -36,8 +39,8 @@ pub trait McpViewComponent: Send + Sync {
 pub struct HexMcpComponent;
 
 impl McpViewComponent for HexMcpComponent {
-    fn view_id(&self) -> &'static str {
-        "core.hex_symbol"
+    fn view_id(&self) -> &str {
+        crate::config::TRANSFORMER_ID_HEX_SYMBOL
     }
 
     fn get_agent_representation<'a>(&'a self, engine: &'a FileEngine) -> &'a str {
@@ -56,8 +59,8 @@ impl McpViewComponent for HexMcpComponent {
 pub struct PlainTextMcpComponent;
 
 impl McpViewComponent for PlainTextMcpComponent {
-    fn view_id(&self) -> &'static str {
-        "core.plain_text"
+    fn view_id(&self) -> &str {
+        crate::config::TRANSFORMER_ID_PLAIN_TEXT
     }
 
     fn get_agent_representation<'a>(&'a self, engine: &'a FileEngine) -> &'a str {
@@ -69,6 +72,39 @@ impl McpViewComponent for PlainTextMcpComponent {
     }
 
     fn invoke_tool(&mut self, tool_name: &str, _args: serde_json::Value) -> Result<serde_json::Value, McpError> {
+        Err(McpError::UnknownTool(tool_name.to_string()))
+    }
+}
+
+/// MCP frontend adapter wrapping a loaded C-ABI `NativePlugin`.
+pub struct PluginMcpView {
+    pub plugin: Arc<NativePlugin>,
+}
+
+impl PluginMcpView {
+    pub fn new(plugin: Arc<NativePlugin>) -> Self {
+        Self { plugin }
+    }
+}
+
+impl McpViewComponent for PluginMcpView {
+    fn view_id(&self) -> &str {
+        &self.plugin.descriptor.id
+    }
+
+    fn get_agent_representation<'a>(&'a self, engine: &'a FileEngine) -> &'a str {
+        engine.active_agent_representation()
+    }
+
+    fn tool_schemas(&self) -> Vec<serde_json::Value> {
+        Vec::new()
+    }
+
+    fn invoke_tool(
+        &mut self,
+        tool_name: &str,
+        _args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
         Err(McpError::UnknownTool(tool_name.to_string()))
     }
 }
@@ -177,7 +213,7 @@ impl McpServer {
                 format!("Error: {}", err)
             }
         };
-        let view_id = self.engine.transformer.id();
+        let view_id = self.engine.transformer.id().to_string();
         let toon_body = mcp_agent_stream_request_with_bounds(&mut self.engine, cols, rows).unwrap_or("");
         let formatted = format!("# STATUS: {}\n# VIEW: {}\n{}", status_str, view_id, toon_body);
         Ok(serde_json::json!({ "content": [{ "type": "text", "text": formatted }] }))
@@ -247,10 +283,12 @@ impl McpServer {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-
-use crate::engine::FileEngine;
+    use crate::abi::{FFIMatchRange, FFIPluginManifest, FFIPluginVTable, FFISlice, FFIStatus, HEXING_ABI_VERSION};
+    use crate::engine::FileEngine;
+    use crate::plugin::PluginDescriptor;
+    use std::ffi::c_void;
     use std::io::Write;
+    use std::path::PathBuf;
 
     fn create_temp_test_file(name: &str, content: &[u8]) -> std::path::PathBuf {
         let mut path = std::env::temp_dir();
@@ -317,6 +355,59 @@ use crate::engine::FileEngine;
         let plain_mcp: Box<dyn McpViewComponent> = Box::new(PlainTextMcpComponent);
         assert_eq!(plain_mcp.view_id(), "core.plain_text");
         assert!(plain_mcp.tool_schemas().is_empty());
+    }
+
+    #[test]
+    fn test_plugin_mcp_view_pure_visualizer() {
+        unsafe extern "C" fn ok_manifest(_: *mut FFIPluginManifest) -> FFIStatus { FFIStatus::OK }
+        unsafe extern "C" fn ok_create(_: *mut *mut c_void) -> FFIStatus { FFIStatus::OK }
+        unsafe extern "C" fn ok_destroy(_: *mut c_void) -> FFIStatus { FFIStatus::OK }
+        unsafe extern "C" fn ok_cols(_: *const c_void, t: u64, out: *mut u64) -> FFIStatus { unsafe { *out = t; }; FFIStatus::OK }
+        unsafe extern "C" fn ok_align(_: *const c_void, o: u64, _: u64, out: *mut u64) -> FFIStatus { unsafe { *out = o; }; FFIStatus::OK }
+        unsafe extern "C" fn ok_coords(_: *const c_void, _: u64, _: u64, _: u64, r: *mut u64, c: *mut u64) -> FFIStatus { unsafe { *r = 0; *c = 0; }; FFIStatus::OK }
+        unsafe extern "C" fn ok_transform(_: *mut c_void, _: *const u8, _: u64, _: u64, _: u64, _: u64, _: *const FFIMatchRange, _: u64, _: i64) -> FFIStatus { FFIStatus::OK }
+        unsafe extern "C" fn ok_lines(_: *const c_void, out: *mut u64) -> FFIStatus { unsafe { *out = 0; }; FFIStatus::OK }
+        unsafe extern "C" fn ok_pane(_: *const c_void, _: u64, _: u64, _: *mut FFISlice) -> FFIStatus { FFIStatus::OK }
+        unsafe extern "C" fn ok_agent(_: *const c_void, _: *mut FFISlice) -> FFIStatus { FFIStatus::OK }
+        unsafe extern "C" fn ok_tool(_: *mut c_void, _: *const u8, _: u64, _: u64, _: FFISlice, _: FFISlice, _: *mut FFISlice) -> FFIStatus { FFIStatus::OK }
+        unsafe extern "C" fn ok_free(_: *mut FFISlice) {}
+
+        let vtable = FFIPluginVTable {
+            abi_version: HEXING_ABI_VERSION,
+            _padding0: 0,
+            manifest: ok_manifest,
+            create: ok_create,
+            destroy: ok_destroy,
+            calculate_cols: ok_cols,
+            align_to_row_start: ok_align,
+            offset_to_local_coords: ok_coords,
+            transform: ok_transform,
+            line_count: ok_lines,
+            get_pane_line: ok_pane,
+            get_agent_representation: ok_agent,
+            invoke_tool: ok_tool,
+            free_slice: ok_free,
+        };
+        let desc = PluginDescriptor {
+            id: "mcp.pure_visualizer".to_string(),
+            name: "Pure Viz".to_string(),
+            description: "Test MCP view".to_string(),
+            file_path: PathBuf::from("test.so"),
+            mcp_tool_json_schema: "{}".to_string(),
+            panes: Vec::new(),
+            is_builtin: false,
+        };
+        let mut dummy_inst: u32 = 1;
+        let plugin = Arc::new(NativePlugin::new_in_process(
+            desc,
+            vtable,
+            &mut dummy_inst as *mut u32 as *mut c_void,
+        ));
+        let mut mcp_view = PluginMcpView::new(plugin);
+
+        assert_eq!(mcp_view.view_id(), "mcp.pure_visualizer");
+        assert!(mcp_view.tool_schemas().is_empty());
+        assert!(mcp_view.invoke_tool("dummy_tool", serde_json::Value::Null).is_err());
     }
 
     #[test]

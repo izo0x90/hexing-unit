@@ -3,6 +3,7 @@
 //! This module defines core view transformation interfaces, span descriptors, and built-in visualizers.
 //! It is strictly isolated from low-level file I/O in `buffered_file.rs`.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use crate::buffered_file::{special_chars, ByteCategory};
 use ratatui::style::Style;
@@ -75,8 +76,8 @@ pub trait ViewTransformer: Send + Sync {
     /// without copying populated buffer contents or leaking stale data across thread boundaries.
     fn clone_box(&self) -> Box<dyn ViewTransformer + 'static>;
 
-    /// Returns the unique `&'static str` identifier of the visualizer plugin.
-    fn id(&self) -> &'static str;
+    /// Returns the unique identifier of the visualizer plugin.
+    fn id(&self) -> &str;
 
     /// Returns the ordered list of active panes (columns) this transformer outputs.
     fn panes(&self) -> &[PaneMetadata];
@@ -236,24 +237,24 @@ impl HexSymbolTransformer {
         };
 
         let address_pane = PaneMetadata {
-            id: PANE_ID_ADDRESS,
-            header: PANE_ID_ADDRESS,
+            id: Cow::Borrowed(PANE_ID_ADDRESS),
+            header: Cow::Borrowed(PANE_ID_ADDRESS),
             suggested_width: PaneWidth::Fixed(ADDRESS_WIDTH_CHAR as usize),
             kind: PaneKind::Header,
             worst_case_chars_per_row: |_cols| ADDRESS_WIDTH_CHAR as usize,
         };
 
         let hex_pane = PaneMetadata {
-            id: PANE_ID_HEX,
-            header: PANE_ID_HEX,
+            id: Cow::Borrowed(PANE_ID_HEX),
+            header: Cow::Borrowed(PANE_ID_HEX),
             suggested_width: PaneWidth::Proportional(BYTES_PER_CHAR_FACTOR),
             kind: PaneKind::Content,
             worst_case_chars_per_row: |cols| cols * HEX_BYTE_STR_STRIDE,
         };
 
         let symbol_pane = PaneMetadata {
-            id: PANE_ID_SYMBOL,
-            header: PANE_ID_SYMBOL,
+            id: Cow::Borrowed(PANE_ID_SYMBOL),
+            header: Cow::Borrowed(PANE_ID_SYMBOL),
             suggested_width: PaneWidth::Proportional(1),
             kind: PaneKind::Content,
             worst_case_chars_per_row: |cols| cols * (BYTES_PER_CHAR_FACTOR as usize * 2),
@@ -383,7 +384,7 @@ impl HexSymbolTransformer {
             if !first {
                 self.agent_buffer.push('\t');
             }
-            self.agent_buffer.push_str(p.header);
+            self.agent_buffer.push_str(p.header.as_ref());
             first = false;
         }
         self.agent_buffer.push('\n');
@@ -690,7 +691,7 @@ impl ViewTransformer for HexSymbolTransformer {
         })
     }
 
-    fn id(&self) -> &'static str {
+    fn id(&self) -> &str {
         TRANSFORMER_ID_HEX_SYMBOL
     }
 
@@ -866,16 +867,16 @@ impl PlainTextTransformer {
         use crate::config::layout_consts::ADDRESS_WIDTH_CHAR;
 
         let line_num_pane = PaneMetadata {
-            id: PANE_ID_LINE_NUM,
-            header: "line",
+            id: Cow::Borrowed(PANE_ID_LINE_NUM),
+            header: Cow::Borrowed("line"),
             suggested_width: PaneWidth::Fixed(ADDRESS_WIDTH_CHAR as usize),
             kind: PaneKind::Header,
             worst_case_chars_per_row: |_cols| ADDRESS_WIDTH_CHAR as usize,
         };
 
         let content_pane = PaneMetadata {
-            id: PANE_ID_CONTENT,
-            header: "content",
+            id: Cow::Borrowed(PANE_ID_CONTENT),
+            header: Cow::Borrowed("content"),
             suggested_width: PaneWidth::Proportional(1),
             kind: PaneKind::Content,
             worst_case_chars_per_row: |cols| {
@@ -1075,7 +1076,7 @@ impl PlainTextTransformer {
             if !first {
                 self.agent_buffer.push('\t');
             }
-            self.agent_buffer.push_str(p.header);
+            self.agent_buffer.push_str(p.header.as_ref());
             first = false;
         }
         self.agent_buffer.push('\n');
@@ -1263,7 +1264,7 @@ impl ViewTransformer for PlainTextTransformer {
         })
     }
 
-    fn id(&self) -> &'static str {
+    fn id(&self) -> &str {
         TRANSFORMER_ID_PLAIN_TEXT
     }
 

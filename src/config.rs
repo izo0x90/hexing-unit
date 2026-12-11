@@ -70,6 +70,7 @@ pub mod layout_consts {
 }
 use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::style::{Color, Style};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};
@@ -214,12 +215,12 @@ pub enum PaneWidth {
 /// Declarative description of a single visual column (pane): its layout, header
 /// label, programmatic identifier, and semantic role. Enables zero-cost,
 /// declarative per-row size capacity calculations.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct PaneMetadata {
     /// Unique programmatic identifier (e.g. "address", "hex", "symbol").
-    pub id: &'static str,
+    pub id: Cow<'static, str>,
     /// Human-readable header label displayed on the panel border.
-    pub header: &'static str,
+    pub header: Cow<'static, str>,
     /// Horizontal sizing behavior.
     pub suggested_width: PaneWidth,
     /// Semantic role of the pane.
@@ -957,8 +958,8 @@ mod tests {
     #[test]
     fn test_pane_metadata_construction_and_access() {
         let pm = PaneMetadata {
-            id: "hex",
-            header: "Hex Bytes",
+            id: Cow::Borrowed("hex"),
+            header: Cow::Borrowed("Hex Bytes"),
             suggested_width: PaneWidth::Proportional(2),
             kind: PaneKind::Content,
             worst_case_chars_per_row: sample_wc,
@@ -971,10 +972,10 @@ mod tests {
     }
 
     #[test]
-    fn test_pane_metadata_purity_and_copy() {
+    fn test_pane_metadata_purity_and_clone() {
         let pm = PaneMetadata {
-            id: "address",
-            header: "Address",
+            id: Cow::Owned("dynamic_pane".to_string()),
+            header: Cow::Owned("Dynamic Pane".to_string()),
             suggested_width: PaneWidth::Fixed(10),
             kind: PaneKind::Header,
             worst_case_chars_per_row: sample_wc,
@@ -984,9 +985,11 @@ mod tests {
             (pm.worst_case_chars_per_row)(16),
             (pm.worst_case_chars_per_row)(16)
         );
-        // Copy semantics: re-invoke the pointer on the copy.
-        let copy = pm;
-        assert_eq!((copy.worst_case_chars_per_row)(8), 24);
+        // Clone semantics: owned dynamic metadata clones cleanly without leaks.
+        let cloned = pm.clone();
+        assert_eq!(cloned.id, "dynamic_pane");
+        assert_eq!(cloned.header, "Dynamic Pane");
+        assert_eq!((cloned.worst_case_chars_per_row)(8), 24);
         assert_eq!((pm.worst_case_chars_per_row)(8), 24);
     }
 

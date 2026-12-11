@@ -1,4 +1,3 @@
-#![allow(unknown_lints, dead_code, unused_mut, unused_variables)]
 use clap::Parser;
 use std::path::PathBuf;
 use sysinfo::System;
@@ -66,6 +65,7 @@ fn run_cli_stub(file_path: PathBuf, capacity: usize) -> std::io::Result<()> {
     // TODO: Implement streaming CLI hex dump here
     Ok(())
 }
+
 fn process_mcp_request(
     mcp_server: &mut hexing_unit::mcp::McpServer,
     req: serde_json::Value,
@@ -212,8 +212,6 @@ fn run_tui_welcome(config: hexing_unit::config::Config) -> std::io::Result<()> {
     result
 }
 
-
-
 fn main() -> std::io::Result<()> {
     let args = Args::parse();
 
@@ -254,7 +252,6 @@ fn main() -> std::io::Result<()> {
         // Use the smaller of: resolved capacity or the entire file size
         let final_capacity = std::cmp::min(file_len, capacity_bytes) as usize;
 
-        // 3. Dispatch based on CLI flag
         // 3. Dispatch based on mode flag
         if args.mcp {
             run_mcp_server(Some(file_path), final_capacity, config)?;
