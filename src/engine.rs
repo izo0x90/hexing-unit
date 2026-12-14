@@ -144,11 +144,17 @@ impl FileEngine {
             crate::config::DEFAULT_ENGINE_BUFFER_CAPACITY
         };
         let buff_file = BufferedFile::new(file, capacity);
-        let file_view = BufferedFileView::new_at(buff_file, 0, offset)?;
+        let file_size = buff_file.file_size().unwrap_or(0);
+        let clamped_offset = if file_size > 0 {
+            offset.min(file_size.saturating_sub(1))
+        } else {
+            0
+        };
+        let file_view = BufferedFileView::new_at(buff_file, 0, clamped_offset)?;
 
         self.file_view = Some(file_view);
         self.file_path = Some(path_buf);
-        self.cursor_offset = offset;
+        self.cursor_offset = clamped_offset;
         self.is_dirty = true;
         self.status = EngineStatus::Ready;
         Ok(())
@@ -313,11 +319,11 @@ impl FileEngine {
     pub fn search_sync(
         &mut self,
         query: String,
-        offset: u64,
+        start_offset: u64,
         match_limit: usize,
         chunk_size: usize,
     ) -> Result<GrepSearchResult> {
-        self.start_search(query, offset, match_limit, chunk_size)?;
+        self.start_search(query, start_offset, match_limit, chunk_size)?;
         let receiver = self
             .grep_receiver
             .take()

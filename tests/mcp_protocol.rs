@@ -618,6 +618,19 @@ fn test_core_agent_tools_open_file_file_info_search_and_navigate_offset() {
         .as_str()
         .unwrap()
         .contains("# VIEWPORT: "));
+    assert!(nav_in["structuredContent"].get("viewport").is_none());
+
+    // 11b. search without start_offset defaults to current cursor_offset (now 12, past 0xDEADBEEF at 7)
+    let from_cursor = server
+        .handle_tool_call("search", serde_json::json!({ "query": "DE AD BE EF", "mode": "hex" }))
+        .unwrap();
+    assert_eq!(from_cursor["structuredContent"]["start_offset"], 12);
+    assert_eq!(from_cursor["structuredContent"]["match_count"], 0);
+
+    // 11c. Engine directly clamps past-EOF offset in open_file_at_offset (TUI/MCP symmetry)
+    let mut direct_engine = FileEngine::new(ws.clone(), 16384);
+    direct_engine.open_file_at_offset(&inside_file, 999_999).unwrap();
+    assert_eq!(direct_engine.cursor_offset, (data.len() - 1) as u64);
 
     let nav_eof = server
         .handle_tool_call("navigate_offset", serde_json::json!({ "offset": 999_999 }))

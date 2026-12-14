@@ -336,7 +336,7 @@ fn core_session_tool_schemas() -> Vec<serde_json::Value> {
                 "properties": {
                     "query": { "type": "string", "description": "Search pattern (regex/text for mode='text', hex bytes like 'DE AD BE EF' or '0xdeadbeef' for mode='hex')" },
                     "mode": { "type": "string", "enum": ["text", "hex"], "description": "Search interpretation mode: 'text' or 'hex'" },
-                    "start_offset": { "type": "integer", "minimum": 0, "description": "Byte offset to begin searching forward from (defaults to 0)" },
+                    "start_offset": { "type": "integer", "minimum": 0, "description": "Byte offset to begin searching forward from (defaults to current cursor_offset)" },
                     "max_matches": { "type": "integer", "minimum": 1, "maximum": MAX_MCP_SEARCH_MATCHES, "default": DEFAULT_MCP_SEARCH_MAX_MATCHES, "description": "Maximum matches to return (capped at 50)" }
                 },
                 "required": ["query", "mode"],
@@ -790,11 +790,6 @@ impl McpServer {
             .as_ref()
             .and_then(|fv| fv.file_size().ok())
             .unwrap_or(0);
-        self.engine.cursor_offset = if file_size > 0 {
-            offset.min(file_size.saturating_sub(1))
-        } else {
-            0
-        };
 
         let opened_path = self
             .engine
@@ -888,7 +883,7 @@ impl McpServer {
             ));
         }
 
-        let start_offset = args.get("start_offset").and_then(|v| v.as_u64()).unwrap_or(0);
+        let start_offset = args.get("start_offset").and_then(|v| v.as_u64()).unwrap_or(self.engine.cursor_offset);
         let max_matches = args
             .get("max_matches")
             .and_then(|v| v.as_u64())
@@ -943,25 +938,20 @@ impl McpServer {
             })?
             .file_size()
             .map_err(|e| McpError::ExecutionFailed(e.to_string()))?;
-        let clamped_offset = if file_len > 0 {
-            offset.min(file_len.saturating_sub(1))
-        } else {
-            0
-        };
-        let clamped = clamped_offset != offset;
         let cols = args.get("cols").and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(DEFAULT_MCP_COLS);
         let rows = args.get("rows").and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(DEFAULT_MCP_ROWS);
         let include_viewport = args.get("include_viewport").and_then(|v| v.as_bool()).unwrap_or(false);
 
         self.engine
-            .handle_signal(EngineSignal::JumpToOffset(clamped_offset), cols, rows)
+            .handle_signal(EngineSignal::JumpToOffset(offset), cols, rows)
             .map_err(|e| McpError::ExecutionFailed(e.to_string()))?;
 
+        let clamped = self.engine.cursor_offset != offset;
         let mut text = format!(
             "Moved cursor to byte offset {} (file_size={}, clamped={}).",
             self.engine.cursor_offset, file_len, clamped
         );
-        let mut structured = serde_json::json!({
+        let structured = serde_json::json!({
             "status": "ok",
             "cursor_offset": self.engine.cursor_offset,
             "file_size": file_len,
@@ -971,9 +961,6 @@ impl McpServer {
             let vp = self.render_formatted_viewport(Some(cols), Some(rows));
             text.push('\n');
             text.push_str(&vp);
-            if let Some(obj) = structured.as_object_mut() {
-                obj.insert("viewport".to_string(), serde_json::Value::String(vp));
-            }
         }
         Ok(format_mcp_tool_result(
             text,

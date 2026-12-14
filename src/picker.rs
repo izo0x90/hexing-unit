@@ -44,27 +44,24 @@ impl PickerItem {
 
     /// Renders custom preview metadata for non-file items (e.g. View plugins).
     pub fn render_custom_preview(&self, frame: &mut Frame, theme: &Theme, rect: Rect) {
-        match self {
-            PickerItem::View { id, name } => {
-                let lines = vec![
-                    Line::from(vec![
-                        Span::styled("View Name: ", theme.title.bold()),
-                        Span::styled(name, theme.style_other),
-                    ]),
-                    Line::from(vec![
-                        Span::styled("Identifier: ", theme.title.bold()),
-                        Span::styled(id, theme.style_null.italic()),
-                    ]),
-                    Line::from(""),
-                    Line::from(Span::styled(
-                        "Press Enter to activate this view transformer.",
-                        theme.title.bold(),
-                    )),
-                ];
-                let paragraph = Paragraph::new(lines);
-                frame.render_widget(paragraph, rect);
-            }
-            _ => {}
+        if let PickerItem::View { id, name } = self {
+            let lines = vec![
+                Line::from(vec![
+                    Span::styled("View Name: ", theme.title.bold()),
+                    Span::styled(name, theme.style_other),
+                ]),
+                Line::from(vec![
+                    Span::styled("Identifier: ", theme.title.bold()),
+                    Span::styled(id, theme.style_null.italic()),
+                ]),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "Press Enter to activate this view transformer.",
+                    theme.title.bold(),
+                )),
+            ];
+            let paragraph = Paragraph::new(lines);
+            frame.render_widget(paragraph, rect);
         }
     }
 
@@ -275,7 +272,7 @@ impl PickerComponent {
                         scored_items.push((score, item.clone()));
                     }
                 }
-                scored_items.sort_by(|a, b| b.0.cmp(&a.0));
+                scored_items.sort_by_key(|a| std::cmp::Reverse(a.0));
                 self.items = scored_items.into_iter().map(|(_, item)| item).collect();
             }
             self.cursor = if self.items.is_empty() {
