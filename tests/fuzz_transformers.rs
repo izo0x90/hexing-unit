@@ -73,15 +73,20 @@ proptest! {
             }
         }
 
-        // 3. Invariant: BAML-TOON Line Count Parity
+        // 3. Invariant: Official TOON v4.4 round-trip & row-count parity
         let agent_rep = transformer.get_agent_representation();
         if line_count > 0 {
+            let has_active_match = active_match_idx.and_then(|i| matches.get(i)).is_some();
+            let header_lines = if has_active_match { 8 } else { 4 };
             let toon_lines = agent_rep.lines().count();
             prop_assert_eq!(
-                toon_lines, line_count + 2,
-                "BAML-TOON line count mismatch! expected {}, got {}",
-                line_count + 2, toon_lines
+                toon_lines, line_count + header_lines,
+                "TOON v4.4 line count mismatch! expected {}, got {}",
+                line_count + header_lines, toon_lines
             );
+            let decoded: serde_json::Value = toon_format::decode_default(agent_rep)
+                .expect("Fuzzed HexSymbolTransformer output must decode as valid TOON v4.4");
+            prop_assert_eq!(decoded["rows"].as_array().map(Vec::len), Some(line_count));
         }
     }
 
@@ -128,15 +133,20 @@ proptest! {
             }
         }
 
-        // 3. Invariant: BAML-TOON Line Count Parity
+        // 3. Invariant: Official TOON v4.4 round-trip & row-count parity
         let agent_rep = transformer.get_agent_representation();
         if line_count > 0 {
+            let has_active_match = active_match_idx.and_then(|i| matches.get(i)).is_some();
+            let header_lines = if has_active_match { 8 } else { 4 };
             let toon_lines = agent_rep.lines().count();
             prop_assert_eq!(
-                toon_lines, line_count + 2,
-                "BAML-TOON line count mismatch! expected {}, got {}",
-                line_count + 2, toon_lines
+                toon_lines, line_count + header_lines,
+                "TOON v4.4 line count mismatch! expected {}, got {}",
+                line_count + header_lines, toon_lines
             );
+            let decoded: serde_json::Value = toon_format::decode_default(agent_rep)
+                .expect("Fuzzed PlainTextTransformer output must decode as valid TOON v4.4");
+            prop_assert_eq!(decoded["rows"].as_array().map(Vec::len), Some(line_count));
         }
     }
 }

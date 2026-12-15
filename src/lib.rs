@@ -27,6 +27,7 @@ pub mod mcp;
 pub mod picker;
 pub mod plugin;
 pub mod search;
+pub mod toon;
 pub mod transformer;
 pub mod ui;
 pub mod welcome;

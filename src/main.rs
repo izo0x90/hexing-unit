@@ -30,6 +30,10 @@ struct Args {
     #[arg(short, long)]
     mcp: bool,
 
+    /// Include JSON structuredContent alongside TOON text in MCP tool responses (off by default)
+    #[arg(long)]
+    structured_content: bool,
+
     /// Workspace root directory confining file access and fuzzy picking (defaults to current directory)
     #[arg(long, value_name = "DIR")]
     workspace: Option<PathBuf>,
@@ -96,6 +100,7 @@ fn run_cli_stub(file_path: PathBuf, capacity: usize) -> std::io::Result<()> {
 fn run_mcp_server(
     workspace_root: PathBuf,
     allow_outside_workspace: bool,
+    emit_structured_content: bool,
     file_path: Option<PathBuf>,
     capacity: usize,
 ) -> std::io::Result<()> {
@@ -108,6 +113,7 @@ fn run_mcp_server(
     }
     let plugin_manager = hexing_unit::plugin::PluginManager::new();
     let mut mcp_server = hexing_unit::mcp::McpServer::new(engine, plugin_manager);
+    mcp_server.set_emit_structured_content(emit_structured_content);
 
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
@@ -223,6 +229,7 @@ fn main() -> std::io::Result<()> {
             run_mcp_server(
                 workspace_root,
                 args.allow_outside_workspace,
+                args.structured_content,
                 Some(file_path),
                 final_capacity,
             )?;
@@ -247,6 +254,7 @@ fn main() -> std::io::Result<()> {
         run_mcp_server(
             workspace_root,
             args.allow_outside_workspace,
+            args.structured_content,
             None,
             default_capacity,
         )?;
@@ -288,5 +296,17 @@ mod tests {
             assert_eq!(resolved, canonical_base);
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_cli_structured_content_flag_defaults_false_and_parses_true() {
+        let default_args = Args::try_parse_from(["hexing_unit", "--mcp"]).unwrap();
+        assert!(default_args.mcp);
+        assert!(!default_args.structured_content);
+
+        let opt_in_args =
+            Args::try_parse_from(["hexing_unit", "--mcp", "--structured-content"]).unwrap();
+        assert!(opt_in_args.mcp);
+        assert!(opt_in_args.structured_content);
     }
 }

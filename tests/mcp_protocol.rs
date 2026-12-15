@@ -158,19 +158,21 @@ fn test_mcp_agent_stream_request_behavior() {
         engine.file_view.as_ref().unwrap().view_size(),
         expected_cols * DEFAULT_MCP_ROWS
     );
-    assert!(toon.starts_with("# VIEWPORT: "));
+    assert!(toon.starts_with("start_offset: "));
 
     let line_count_val = engine.transformer.line_count();
-    let toon_lines: Vec<&str> = toon.lines().collect();
-    assert_eq!(toon_lines.len(), line_count_val + 2);
-    assert_eq!(toon_lines[1], "address\thex\tsymbol");
+    let decoded: serde_json::Value =
+        toon_format::decode_default(&toon).expect("MCP viewport must decode as valid TOON v4.4");
+    let toon_rows = decoded["rows"].as_array().unwrap();
+    assert_eq!(toon_rows.len(), line_count_val);
 
-    for r in 0..line_count_val {
+    for (r, row) in toon_rows.iter().enumerate().take(line_count_val) {
         let addr_slice = engine.active_pane_line(0, r).unwrap();
         let hex_slice = engine.active_pane_line(1, r).unwrap();
         let sym_slice = engine.active_pane_line(2, r).unwrap();
-        let joined = format!("{}\t{}\t{}", addr_slice, hex_slice, sym_slice);
-        assert_eq!(toon_lines[r + 2], joined);
+        assert_eq!(row["address"].as_str().unwrap(), addr_slice);
+        assert_eq!(row["hex"].as_str().unwrap(), hex_slice);
+        assert_eq!(row["symbol"].as_str().unwrap(), sym_slice);
     }
 
     engine.is_dirty = false;
@@ -243,10 +245,14 @@ fn test_jsonrpc_lifecycle_protocol_versions_and_error_semantics() {
     // 10 lines in, 2 notifications suppressed -> exactly 8 responses
     assert_eq!(responses.len(), 8);
 
-    // id 1: initialize
+    // id 1: initialize (includes TOON v4.4 instructions)
     assert_eq!(responses[0]["id"], 1);
     assert_eq!(responses[0]["result"]["protocolVersion"], MCP_PROTOCOL_VERSION_DEFAULT);
     assert_eq!(responses[0]["result"]["capabilities"]["tools"]["listChanged"], true);
+    assert!(responses[0]["result"]["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("TOON v4.4"));
 
     // id 2: ping
     assert_eq!(responses[1]["id"], 2);
@@ -282,7 +288,7 @@ fn test_jsonrpc_lifecycle_protocol_versions_and_error_semantics() {
         .unwrap()
         .contains("core.hex_symbol"));
 
-    // 2. Re-initialize with 2025-06-18 -> structuredContent enabled on metadata tools, still omitted on read_viewport
+    // 2. Re-initialize with 2025-06-18 (default Pure TOON mode -> structuredContent omitted, TOON v4.4 valid!)
     let open_req = serde_json::json!({
         "jsonrpc": "2.0",
         "id": 9,
@@ -290,7 +296,7 @@ fn test_jsonrpc_lifecycle_protocol_versions_and_error_semantics() {
         "params": { "name": "open_file", "arguments": { "path": path.to_str().unwrap() } }
     })
     .to_string();
-    let v2 = run_jsonrpc_lines(
+    let v2_pure = run_jsonrpc_lines(
         &mut server,
         &[
             r#"{"jsonrpc":"2.0","id":8,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
@@ -298,14 +304,39 @@ fn test_jsonrpc_lifecycle_protocol_versions_and_error_semantics() {
             r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"read_viewport","arguments":{"cols":16,"rows":2}}}"#,
         ],
     );
-    assert_eq!(v2.len(), 3);
-    assert_eq!(v2[0]["result"]["protocolVersion"], MCP_PROTOCOL_VERSION_STRUCTURED);
-    assert_eq!(v2[1]["result"]["structuredContent"]["file_size"], 16);
-    assert!(v2[2]["result"].get("structuredContent").is_none());
-    assert!(v2[2]["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap()
-        .contains("# VIEWPORT: "));
+    assert_eq!(v2_pure.len(), 3);
+    assert_eq!(v2_pure[0]["result"]["protocolVersion"], MCP_PROTOCOL_VERSION_STRUCTURED);
+    assert!(v2_pure[1]["result"].get("structuredContent").is_none());
+    let open_decoded: serde_json::Value = toon_format::decode_default(
+        v2_pure[1]["result"]["content"][0]["text"].as_str().unwrap(),
+    )
+    .expect("open_file Pure TOON must decode cleanly");
+    assert_eq!(open_decoded["file_size"], 16);
+
+    assert!(v2_pure[2]["result"].get("structuredContent").is_none());
+    let vp_text = v2_pure[2]["result"]["content"][0]["text"].as_str().unwrap();
+    let vp_decoded: serde_json::Value =
+        toon_format::decode_default(vp_text).expect("read_viewport must decode as valid TOON v4.4");
+    assert_eq!(vp_decoded["view"], "core.hex_symbol");
+    assert_eq!(vp_decoded["length"], 16);
+    assert_eq!(vp_decoded["rows"].as_array().unwrap().len(), 1);
+
+    // 3. Opt-in --structured-content on 2025-06-18 -> structuredContent matches TOON text identically, still omitted on read_viewport
+    server.set_emit_structured_content(true);
+    let v2_optin = run_jsonrpc_lines(
+        &mut server,
+        &[
+            &open_req,
+            r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"read_viewport","arguments":{"cols":16,"rows":2}}}"#,
+        ],
+    );
+    assert_eq!(v2_optin[0]["result"]["structuredContent"]["file_size"], 16);
+    let optin_decoded: serde_json::Value = toon_format::decode_default(
+        v2_optin[0]["result"]["content"][0]["text"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(optin_decoded, v2_optin[0]["result"]["structuredContent"]);
+    assert!(v2_optin[1]["result"].get("structuredContent").is_none());
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -403,6 +434,30 @@ fn test_dynamic_plugin_mcp_view_tools_list_changed_and_live_bytes() {
     plugin_mgr.register_plugin(plugin);
 
     let mut server = McpServer::new(engine, plugin_mgr);
+    // Verify Pure TOON auto-encoding of plugin JSON works when emit_structured_content is false (default)
+    server.set_emit_structured_content(false);
+    let pure_plugin_res = run_jsonrpc_lines(
+        &mut server,
+        &[
+            r#"{"jsonrpc":"2.0","id":100,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+            r#"{"jsonrpc":"2.0","id":1001,"method":"tools/call","params":{"name":"navigate_offset","arguments":{"offset":0,"cols":16,"rows":2}}}"#,
+            r#"{"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"name":"set_view_mode","arguments":{"view_id":"com.acme.elf"}}}"#,
+            r#"{"jsonrpc":"2.0","id":102,"method":"tools/call","params":{"name":"com_acme_elf__decode_header","arguments":{"verbose":true}}}"#,
+            r#"{"jsonrpc":"2.0","id":103,"method":"tools/call","params":{"name":"set_view_mode","arguments":{"view_id":"core.hex_symbol"}}}"#,
+        ],
+    );
+    // idx 0=init, 1=nav, 2=set_view_mode, 3=notif, 4=plugin_tool, 5=set_view_mode, 6=notif
+    assert!(pure_plugin_res[4]["result"].get("structuredContent").is_none());
+    let plugin_toon_text = pure_plugin_res[4]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    let plugin_decoded: serde_json::Value = toon_format::decode_default(plugin_toon_text)
+        .expect("C-ABI plugin JSON output must be auto-encoded to valid TOON v4.4");
+    assert_eq!(plugin_decoded["tool"], "decode.header");
+    assert_eq!(plugin_decoded["first_four_hex"], "7f454c46");
+
+    // Now enable --structured-content and verify full dual-output parity
+    server.set_emit_structured_content(true);
     let responses = run_jsonrpc_lines(
         &mut server,
         &[
@@ -485,6 +540,7 @@ fn test_core_agent_tools_open_file_file_info_search_and_navigate_offset() {
     let engine = FileEngine::new(ws.clone(), 16384);
     let mut server = McpServer::new(engine, PluginManager::new());
     server.protocol_version = MCP_PROTOCOL_VERSION_STRUCTURED.to_string();
+    server.set_emit_structured_content(true);
 
     // 1. file_info before opening a file
     let info_empty = server.handle_tool_call("file_info", serde_json::json!({})).unwrap();
@@ -614,10 +670,12 @@ fn test_core_agent_tools_open_file_file_info_search_and_navigate_offset() {
     assert_eq!(nav_in["structuredContent"]["cursor_offset"], 12);
     assert_eq!(nav_in["structuredContent"]["clamped"], false);
     assert_eq!(nav_in["structuredContent"]["file_size"], data.len() as u64);
-    assert!(nav_in["content"][0]["text"]
-        .as_str()
-        .unwrap()
-        .contains("# VIEWPORT: "));
+    let nav_text = nav_in["content"][0]["text"].as_str().unwrap();
+    let nav_decoded: serde_json::Value = toon_format::decode_default(nav_text)
+        .expect("navigate_offset(include_viewport=true) must decode as single valid TOON v4.4 doc");
+    assert_eq!(nav_decoded["cursor_offset"], 12);
+    assert_eq!(nav_decoded["viewport"]["view"], "core.hex_symbol");
+    assert!(!nav_decoded["viewport"]["rows"].as_array().unwrap().is_empty());
     assert!(nav_in["structuredContent"].get("viewport").is_none());
 
     // 11b. search without start_offset defaults to current cursor_offset (now 12, past 0xDEADBEEF at 7)

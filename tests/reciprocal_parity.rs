@@ -42,41 +42,35 @@ fn run_hex_parity_test_payload(payload: &[u8], cols: usize, cursor_offset: u64) 
         return;
     }
 
-    // 1. Structured Viewport Header Verification
+    // 1. Structured TOON v4.4 Viewport Verification via official toon-format oracle
     assert!(
-        toon.starts_with("# VIEWPORT: "),
-        "BAML-TOON representation missing # VIEWPORT header!"
+        toon.starts_with("start_offset: "),
+        "TOON v4.4 representation missing start_offset header!"
     );
-    let toon_lines: Vec<&str> = toon.lines().collect();
-
+    let decoded: serde_json::Value =
+        toon_format::decode_default(toon).expect("Hex viewport must decode as valid TOON v4.4");
+    let toon_rows = decoded["rows"]
+        .as_array()
+        .expect("TOON v4.4 viewport missing rows array");
     assert_eq!(
-        toon_lines.len(),
-        line_count + 2,
-        "Line count mismatch between BAML-TOON ({}) and visualizer ({})",
-        toon_lines.len(),
-        line_count + 2
-    );
-
-    assert_eq!(
-        toon_lines[1], "address\thex\tsymbol",
-        "BAML-TOON table header mismatch"
+        toon_rows.len(),
+        line_count,
+        "Row count mismatch between TOON v4.4 ({}) and visualizer ({})",
+        toon_rows.len(),
+        line_count
     );
 
     // 2. Line-by-Line Content Parity Verification
     let mut scratch: Vec<Span> = Vec::with_capacity(128);
 
-    for r in 0..line_count {
+    for (r, row) in toon_rows.iter().enumerate().take(line_count) {
         let p0_line = hex.get_pane_line(0, r).unwrap();
         let p1_line = hex.get_pane_line(1, r).unwrap();
         let p2_line = hex.get_pane_line(2, r).unwrap();
 
-        let expected_row = format!("{}\t{}\t{}", p0_line, p1_line, p2_line);
-        assert_eq!(
-            toon_lines[r + 2],
-            expected_row,
-            "Content mismatch on row {}",
-            r
-        );
+        assert_eq!(row["address"].as_str().unwrap(), p0_line, "Address mismatch on row {}", r);
+        assert_eq!(row["hex"].as_str().unwrap(), p1_line, "Hex mismatch on row {}", r);
+        assert_eq!(row["symbol"].as_str().unwrap(), p2_line, "Symbol mismatch on row {}", r);
 
         // Verify fill_pane_spans produces identical character content
         for pane_idx in 0..3 {
@@ -137,29 +131,36 @@ fn run_plain_parity_test_payload(payload: &[u8], cols: usize, cursor_offset: u64
     }
 
     assert!(
-        toon.starts_with("# VIEWPORT: "),
-        "BAML-TOON representation missing # VIEWPORT header!"
+        toon.starts_with("start_offset: "),
+        "PlainText TOON v4.4 representation missing start_offset header!"
     );
-
-    let toon_lines: Vec<&str> = toon.lines().collect();
+    let decoded: serde_json::Value = toon_format::decode_default(toon)
+        .expect("PlainText viewport must decode as valid TOON v4.4");
+    let toon_rows = decoded["rows"]
+        .as_array()
+        .expect("PlainText TOON v4.4 viewport missing rows array");
     assert_eq!(
-        toon_lines.len(),
-        line_count + 2,
-        "PlainText BAML-TOON line count mismatch"
+        toon_rows.len(),
+        line_count,
+        "PlainText TOON v4.4 row count mismatch"
     );
-    assert_eq!(toon_lines[1], "line\tcontent");
 
     let mut scratch: Vec<Span> = Vec::with_capacity(128);
 
-    for r in 0..line_count {
+    for (r, row) in toon_rows.iter().enumerate().take(line_count) {
         let p0_line = plain.get_pane_line(0, r).unwrap();
         let p1_line = plain.get_pane_line(1, r).unwrap();
 
-        let expected_row = format!("{}\t{}", p0_line, p1_line);
         assert_eq!(
-            toon_lines[r + 2],
-            expected_row,
-            "PlainText Content mismatch on row {}",
+            row["line"].as_str().unwrap(),
+            p0_line,
+            "PlainText line mismatch on row {}",
+            r
+        );
+        assert_eq!(
+            row["content"].as_str().unwrap(),
+            p1_line,
+            "PlainText content mismatch on row {}",
             r
         );
 

@@ -103,6 +103,13 @@ pub const JSONRPC_ERR_INTERNAL: i64 = -32603;
 pub const MCP_PROTOCOL_VERSION_DEFAULT: &str = "2024-11-05";
 pub const MCP_PROTOCOL_VERSION_STRUCTURED: &str = "2025-06-18";
 pub const DEFAULT_ENGINE_BUFFER_CAPACITY: usize = 64 * BYTES_PER_KB as usize;
+pub const TOON_VIEWPORT_HEADER_RESERVE_BYTES: usize = 512;
+pub const TOON_MAX_VIEWPORT_PANES: usize = 16;
+pub const TOON_SCRATCH_MAX_RETAIN_BYTES: usize = BYTES_PER_MB as usize;
+pub const TOON_SCRATCH_SHRINK_TARGET_BYTES: usize = 64 * BYTES_PER_KB as usize;
+pub const TOON_HEX_STACK_BUF_LEN: usize = 18;
+pub const TOON_MIN_HEX_DIGITS: usize = 8;
+pub const MCP_TOON_INSTRUCTIONS: &str = "Tool responses and viewports use TOON v4.4 (Token-Oriented Object Notation, tab-delimited tables, 2-space indentation). Parse key: value fields and key[N\t]{col1\tcol2}: tables directly.";
 
 pub const HEX_CHAR_DIVISOR: usize = 4;
 pub const HEX_ESCAPE_LOOKAHEAD: usize = 3;

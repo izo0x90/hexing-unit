@@ -6,7 +6,8 @@ use crate::config::{
     DEFAULT_MCP_COLS, DEFAULT_MCP_ROWS, DEFAULT_MCP_SEARCH_CHUNK_SIZE,
     DEFAULT_MCP_SEARCH_MAX_MATCHES, JSONRPC_ERR_INVALID_PARAMS, JSONRPC_ERR_METHOD_NOT_FOUND,
     JSONRPC_ERR_PARSE, MAX_MCP_SEARCH_MATCHES, MCP_PROTOCOL_VERSION_DEFAULT,
-    MCP_PROTOCOL_VERSION_STRUCTURED, TRANSFORMER_ID_HEX_SYMBOL, TRANSFORMER_ID_PLAIN_TEXT,
+    MCP_PROTOCOL_VERSION_STRUCTURED, MCP_TOON_INSTRUCTIONS, TRANSFORMER_ID_HEX_SYMBOL,
+    TRANSFORMER_ID_PLAIN_TEXT,
 };
 use crate::engine::{EngineSignal, EngineStatus, FileEngine};
 use crate::plugin::{NativePlugin, PluginManager};
@@ -143,11 +144,15 @@ fn parse_plugin_tool_schemas(raw_schema: &str) -> Vec<serde_json::Value> {
 /// MCP frontend adapter wrapping a loaded C-ABI `NativePlugin`.
 pub struct PluginMcpView {
     pub plugin: Arc<NativePlugin>,
+    toon_buf: String,
 }
 
 impl PluginMcpView {
     pub fn new(plugin: Arc<NativePlugin>) -> Self {
-        Self { plugin }
+        Self {
+            plugin,
+            toon_buf: String::new(),
+        }
     }
 
     fn tool_prefix(&self) -> String {
@@ -213,10 +218,53 @@ impl McpViewComponent for PluginMcpView {
             .invoke_tool_with_bytes(bytes, engine.cursor_offset, matched_raw, &args_json)
             .map_err(|e| McpError::ExecutionFailed(e.to_string()))?;
 
-        let structured = serde_json::from_str::<serde_json::Value>(&output)
-            .ok()
-            .filter(|v| v.is_object());
-        Ok(format_mcp_tool_result(output, structured, true))
+        match serde_json::from_str::<serde_json::Value>(&output) {
+            Ok(val @ (serde_json::Value::Object(_) | serde_json::Value::Array(_))) => {
+                Ok(format_mcp_value_result(val, &mut self.toon_buf, true))
+            }
+            _ => Ok(format_mcp_tool_result(output, None, false)),
+        }
+    }
+}
+
+fn format_mcp_value_result(
+    data: serde_json::Value,
+    toon_buf: &mut String,
+    include_structured: bool,
+) -> serde_json::Value {
+    toon_buf.clear();
+    crate::toon::ToonWriter::new(toon_buf).write_json_value(&data);
+    let text = toon_buf.trim_end_matches('\n').to_string();
+    crate::toon::shrink_toon_scratch_if_oversized(toon_buf);
+    format_mcp_tool_result(text, Some(data), include_structured)
+}
+
+fn append_indented_toon_section(result: &mut serde_json::Value, key: &str, body: &str) {
+    let Some(text) = result
+        .get_mut("content")
+        .and_then(|c| c.get_mut(0))
+        .and_then(|item| item.get_mut("text"))
+        .and_then(|t| t.as_str().map(String::from))
+    else {
+        return;
+    };
+    let mut combined = String::with_capacity(text.len() + body.len() + key.len() + 32);
+    combined.push_str(&text);
+    combined.push('\n');
+    combined.push_str(key);
+    combined.push_str(":\n");
+    for line in body.lines() {
+        combined.push_str("  ");
+        combined.push_str(line);
+        combined.push('\n');
+    }
+    let trimmed = combined.trim_end_matches('\n').to_string();
+    if let Some(slot) = result
+        .get_mut("content")
+        .and_then(|c| c.get_mut(0))
+        .and_then(|item| item.get_mut("text"))
+    {
+        *slot = serde_json::Value::String(trimmed);
     }
 }
 
@@ -425,34 +473,24 @@ fn format_search_matches_output(
     start_offset: u64,
     truncated: bool,
     matches: &[crate::search::GrepMatch],
-) -> (String, serde_json::Value) {
-    let mut lines = Vec::with_capacity(matches.len() + 2);
-    lines.push(format!(
-        "# MATCHES: {} (truncated: {}, start_offset: {})",
-        matches.len(),
-        truncated,
-        start_offset
-    ));
-    lines.push("offset\tlength\tend".to_string());
+) -> serde_json::Value {
     let mut matches_json = Vec::with_capacity(matches.len());
     for m in matches {
         let len = m.end.saturating_sub(m.start);
-        lines.push(format!("{}\t{}\t{}", m.start, len, m.end));
         matches_json.push(serde_json::json!({
             "offset": m.start,
             "length": len,
             "end": m.end,
         }));
     }
-    let structured = serde_json::json!({
+    serde_json::json!({
         "query": query,
         "mode": mode,
         "start_offset": start_offset,
         "match_count": matches.len(),
         "truncated": truncated,
         "matches": matches_json,
-    });
-    (lines.join("\n"), structured)
+    })
 }
 
 fn format_engine_status(status: &EngineStatus) -> String {
@@ -490,6 +528,8 @@ pub struct McpServer {
     pub plugin_manager: PluginManager,
     pub active_view: Box<dyn McpViewComponent>,
     pub protocol_version: String,
+    emit_structured_content: bool,
+    toon_buf: String,
     pending_notifications: Vec<serde_json::Value>,
 }
 
@@ -503,8 +543,14 @@ impl McpServer {
             plugin_manager,
             active_view,
             protocol_version: MCP_PROTOCOL_VERSION_DEFAULT.to_string(),
+            emit_structured_content: false,
+            toon_buf: String::new(),
             pending_notifications: Vec::new(),
         }
+    }
+
+    pub fn set_emit_structured_content(&mut self, enabled: bool) {
+        self.emit_structured_content = enabled;
     }
 
     fn build_component_for_manager(
@@ -531,7 +577,8 @@ impl McpServer {
     }
 
     fn supports_structured_content(&self) -> bool {
-        self.protocol_version.as_str() >= MCP_PROTOCOL_VERSION_STRUCTURED
+        self.emit_structured_content
+            && self.protocol_version.as_str() >= MCP_PROTOCOL_VERSION_STRUCTURED
     }
 
     pub fn tool_schemas(&self) -> Vec<serde_json::Value> {
@@ -618,7 +665,8 @@ impl McpServer {
                 "serverInfo": {
                     "name": "hexing_unit",
                     "version": env!("CARGO_PKG_VERSION")
-                }
+                },
+                "instructions": MCP_TOON_INSTRUCTIONS
             }
         })
     }
@@ -688,9 +736,18 @@ impl McpServer {
     fn render_formatted_viewport(&mut self, cols: Option<usize>, rows: Option<usize>) -> String {
         let status_str = format_engine_status(self.engine.status());
         let view_id = self.engine.transformer.id().to_string();
+        self.toon_buf.clear();
+        {
+            let mut writer = crate::toon::ToonWriter::new(&mut self.toon_buf);
+            writer.write_field_str("status", &status_str);
+            writer.write_field_str("view", &view_id);
+        }
         let toon_body =
             mcp_agent_stream_request_with_bounds(&mut self.engine, cols, rows).unwrap_or("");
-        format!("# STATUS: {}\n# VIEW: {}\n{}", status_str, view_id, toon_body)
+        self.toon_buf.push_str(toon_body);
+        let result = self.toon_buf.trim_end_matches('\n').to_string();
+        crate::toon::shrink_toon_scratch_if_oversized(&mut self.toon_buf);
+        result
     }
 
     fn tool_read_viewport(&mut self, args: serde_json::Value) -> Result<serde_json::Value, McpError> {
@@ -705,24 +762,22 @@ impl McpServer {
         Ok(format_mcp_tool_result(formatted, None, false))
     }
 
-    fn tool_list_available_views(&self) -> Result<serde_json::Value, McpError> {
+    fn tool_list_available_views(&mut self) -> Result<serde_json::Value, McpError> {
         let descriptors = self.plugin_manager.available_views();
-        let mut lines = Vec::with_capacity(descriptors.len() + 1);
-        lines.push("id\tname\tdescription".to_string());
         let mut views_json = Vec::with_capacity(descriptors.len());
         for desc in descriptors {
-            lines.push(format!("{}\t{}\t{}", desc.id, desc.name, desc.description));
             views_json.push(serde_json::json!({
                 "id": desc.id,
                 "name": desc.name,
                 "description": desc.description,
             }));
         }
-        let structured = serde_json::json!({ "views": views_json });
-        Ok(format_mcp_tool_result(
-            lines.join("\n"),
-            Some(structured),
-            self.supports_structured_content(),
+        let data = serde_json::json!({ "views": views_json });
+        let include_structured = self.supports_structured_content();
+        Ok(format_mcp_value_result(
+            data,
+            &mut self.toon_buf,
+            include_structured,
         ))
     }
 
@@ -748,27 +803,16 @@ impl McpServer {
             .iter()
             .filter_map(|t| t.get("name").and_then(|n| n.as_str()).map(String::from))
             .collect();
-        let mut text = format!("Switched active view to '{}'.", view_id);
-        if !view_tools.is_empty() {
-            text.push_str("\nActive view tools:");
-            for tool in &view_tools {
-                let name = tool.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                let desc = tool
-                    .get("description")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                text.push_str(&format!("\n- {}: {}", name, desc));
-            }
-        }
-        let structured = serde_json::json!({
+        let data = serde_json::json!({
             "status": "ok",
             "view_id": view_id,
             "active_view_tools": tool_names,
         });
-        Ok(format_mcp_tool_result(
-            text,
-            Some(structured),
-            self.supports_structured_content(),
+        let include_structured = self.supports_structured_content();
+        Ok(format_mcp_value_result(
+            data,
+            &mut self.toon_buf,
+            include_structured,
         ))
     }
 
@@ -799,11 +843,7 @@ impl McpServer {
             .unwrap_or_else(|| path_str.to_string());
         let view_id = self.engine.transformer.id().to_string();
         let status_str = format_engine_status(self.engine.status());
-        let text = format!(
-            "Opened '{}' ({} bytes) at offset {} in view '{}'.",
-            opened_path, file_size, self.engine.cursor_offset, view_id
-        );
-        let structured = serde_json::json!({
+        let data = serde_json::json!({
             "status": "ok",
             "file_path": opened_path,
             "file_size": file_size,
@@ -811,14 +851,15 @@ impl McpServer {
             "active_view": view_id,
             "engine_status": status_str,
         });
-        Ok(format_mcp_tool_result(
-            text,
-            Some(structured),
-            self.supports_structured_content(),
+        let include_structured = self.supports_structured_content();
+        Ok(format_mcp_value_result(
+            data,
+            &mut self.toon_buf,
+            include_structured,
         ))
     }
 
-    fn tool_file_info(&self) -> Result<serde_json::Value, McpError> {
+    fn tool_file_info(&mut self) -> Result<serde_json::Value, McpError> {
         let view_id = self.engine.transformer.id().to_string();
         let status_str = format_engine_status(self.engine.status());
         let workspace_root = self.engine.workspace_root.display().to_string();
@@ -834,20 +875,7 @@ impl McpServer {
             ),
             None => (false, None, None, None, self.engine.retained_capacity),
         };
-        let text = format!(
-            "file_open={}\nfile_path={}\nworkspace_root={}\nfile_size={}\nactive_view={}\ncursor_offset={}\nviewport_start={}\nviewport_end={}\nbuffer_capacity={}\nstatus={}",
-            file_open,
-            file_path.as_deref().unwrap_or("none"),
-            workspace_root,
-            file_size.map(|v| v.to_string()).unwrap_or_else(|| "none".to_string()),
-            view_id,
-            self.engine.cursor_offset,
-            vp_start.map(|v| v.to_string()).unwrap_or_else(|| "none".to_string()),
-            vp_end.map(|v| v.to_string()).unwrap_or_else(|| "none".to_string()),
-            buf_cap,
-            status_str
-        );
-        let structured = serde_json::json!({
+        let data = serde_json::json!({
             "file_open": file_open,
             "file_path": file_path,
             "workspace_root": workspace_root,
@@ -859,10 +887,11 @@ impl McpServer {
             "buffer_capacity": buf_cap,
             "status": status_str,
         });
-        Ok(format_mcp_tool_result(
-            text,
-            Some(structured),
-            self.supports_structured_content(),
+        let include_structured = self.supports_structured_content();
+        Ok(format_mcp_value_result(
+            data,
+            &mut self.toon_buf,
+            include_structured,
         ))
     }
 
@@ -912,12 +941,12 @@ impl McpServer {
         self.engine.grep_state.active_match_index = if filtered.is_empty() { None } else { Some(0) };
         self.engine.is_dirty = true;
 
-        let (text, structured) =
-            format_search_matches_output(query, mode, start_offset, truncated, &filtered);
-        Ok(format_mcp_tool_result(
-            text,
-            Some(structured),
-            self.supports_structured_content(),
+        let data = format_search_matches_output(query, mode, start_offset, truncated, &filtered);
+        let include_structured = self.supports_structured_content();
+        Ok(format_mcp_value_result(
+            data,
+            &mut self.toon_buf,
+            include_structured,
         ))
     }
 
@@ -947,26 +976,19 @@ impl McpServer {
             .map_err(|e| McpError::ExecutionFailed(e.to_string()))?;
 
         let clamped = self.engine.cursor_offset != offset;
-        let mut text = format!(
-            "Moved cursor to byte offset {} (file_size={}, clamped={}).",
-            self.engine.cursor_offset, file_len, clamped
-        );
-        let structured = serde_json::json!({
+        let data = serde_json::json!({
             "status": "ok",
             "cursor_offset": self.engine.cursor_offset,
             "file_size": file_len,
             "clamped": clamped,
         });
+        let include_structured = self.supports_structured_content();
+        let mut result = format_mcp_value_result(data, &mut self.toon_buf, include_structured);
         if include_viewport {
             let vp = self.render_formatted_viewport(Some(cols), Some(rows));
-            text.push('\n');
-            text.push_str(&vp);
+            append_indented_toon_section(&mut result, "viewport", &vp);
         }
-        Ok(format_mcp_tool_result(
-            text,
-            Some(structured),
-            self.supports_structured_content(),
-        ))
+        Ok(result)
     }
 
     pub fn handle_tool_call(

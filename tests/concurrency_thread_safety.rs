@@ -110,7 +110,7 @@ fn test_lock_free_thread_local_pipelines_via_clone_box() {
                     None,
                 );
                 let hex_rep = hex_local.get_agent_representation();
-                assert!(hex_rep.contains("# VIEWPORT: "));
+                assert!(hex_rep.starts_with("start_offset: "));
                 assert_eq!(hex_local.line_count(), 512 / 16);
 
                 let mut hex_scratch: Vec<Span> = Vec::with_capacity(128);
@@ -131,7 +131,7 @@ fn test_lock_free_thread_local_pipelines_via_clone_box() {
                     None,
                 );
                 let plain_rep = plain_local.get_agent_representation();
-                assert!(plain_rep.contains("# VIEWPORT: "));
+                assert!(plain_rep.starts_with("start_offset: "));
                 assert!(plain_local.line_count() > 0);
 
                 let mut plain_scratch: Vec<Span> = Vec::with_capacity(128);

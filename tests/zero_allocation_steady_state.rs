@@ -216,6 +216,19 @@ fn test_steady_state_zero_allocations_dynamic() {
     let max_payload = common::create_test_payload(65536);
     let sample_matches = common::create_sample_matches();
 
+    let mut adversarial_payload = Vec::with_capacity(1024);
+    for idx in 0..1024 {
+        let b = match idx % 6 {
+            0 => b'"',
+            1 => b'\\',
+            2 => b'\t',
+            3 => b':',
+            4 => b'-',
+            _ => b'\n',
+        };
+        adversarial_payload.push(b);
+    }
+
     let mut hex_transformer = HexSymbolTransformer::new();
     let mut plain_transformer = PlainTextTransformer::new();
     let (mut plugin_transformer, _plugin_inst_guard) = make_mock_plugin_transformer();
@@ -288,10 +301,16 @@ fn test_steady_state_zero_allocations_dynamic() {
             let active_match = if i % 3 == 0 { Some(0) } else { None };
             let active_matches: &[GrepMatch] = if i % 4 == 0 { &sample_matches } else { &[] };
 
+            let frame_slice: &[u8] = if i % 5 == 0 {
+                &adversarial_payload
+            } else {
+                &max_payload[0..1024]
+            };
+
             // Dynamic transformation pass
             let _ = ViewTransformer::transform(
                 &mut hex_transformer,
-                &max_payload[0..1024],
+                frame_slice,
                 cols,
                 offset,
                 cursor,
@@ -309,7 +328,7 @@ fn test_steady_state_zero_allocations_dynamic() {
 
             let _ = ViewTransformer::transform(
                 &mut plain_transformer,
-                &max_payload[0..1024],
+                frame_slice,
                 cols,
                 offset,
                 cursor,

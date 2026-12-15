@@ -306,7 +306,11 @@ impl HexSymbolTransformer {
             .iter()
             .map(|p| (p.worst_case_chars_per_row)(cols))
             .sum();
-        let required_agent_cap = lines * (wcl + dpl) + 32;
+        let row_cap = wcl * 2 + dpl * 2 + dpl + 2;
+        let buffer_bound = (required_address_cap + required_hex_cap + required_str_cap) * 2
+            + lines * (dpl * 2 + dpl + 2);
+        let required_agent_cap = (lines * row_cap).max(buffer_bound)
+            + crate::config::TOON_VIEWPORT_HEADER_RESERVE_BYTES;
 
         if required_address_cap > self.address_buffer.capacity() {
             self.address_buffer.reserve(required_address_cap - self.address_buffer.capacity());
@@ -351,43 +355,16 @@ impl HexSymbolTransformer {
         matches: &[crate::buffered_file::GrepMatch],
         active_match_idx: Option<usize>,
     ) {
-        if let Some(act_idx) = active_match_idx {
-            if let Some(m) = matches.get(act_idx) {
-                let _ = writeln!(
-                    self.agent_buffer,
-                    "# VIEWPORT: start=0x{:08x} len={} cursor=0x{:08x} active_match=0x{:08x}..0x{:08x} ({}/{})",
-                    start_offset,
-                    bytes_len,
-                    cursor_offset,
-                    m.start,
-                    m.end,
-                    act_idx + 1,
-                    matches.len()
-                );
-            } else {
-                let _ = writeln!(
-                    self.agent_buffer,
-                    "# VIEWPORT: start=0x{:08x} len={} cursor=0x{:08x}",
-                    start_offset, bytes_len, cursor_offset
-                );
-            }
-        } else {
-            let _ = writeln!(
-                self.agent_buffer,
-                "# VIEWPORT: start=0x{:08x} len={} cursor=0x{:08x}",
-                start_offset, bytes_len, cursor_offset
-            );
-        }
-
-        let mut first = true;
-        for p in &self.panes {
-            if !first {
-                self.agent_buffer.push('\t');
-            }
-            self.agent_buffer.push_str(p.header.as_ref());
-            first = false;
-        }
-        self.agent_buffer.push('\n');
+        crate::toon::write_viewport_toon_header(
+            &mut self.agent_buffer,
+            &self.panes,
+            self.visible_rows,
+            bytes_len,
+            start_offset,
+            cursor_offset,
+            matches,
+            active_match_idx,
+        );
     }
 
     fn transform_rows_and_panes(
@@ -478,12 +455,14 @@ impl HexSymbolTransformer {
         let hex_row_end_char = self.hex_buffer.len();
         let str_row_end_char = self.str_esc_buffer.len();
 
-        self.agent_buffer.push_str(&self.address_buffer[addr_lo..addr_hi]);
-        self.agent_buffer.push('\t');
-        self.agent_buffer.push_str(&self.hex_buffer[hex_row_start_char..hex_row_end_char]);
-        self.agent_buffer.push('\t');
-        self.agent_buffer.push_str(&self.str_esc_buffer[str_row_start_char..str_row_end_char]);
-        self.agent_buffer.push('\n');
+        let mut w = crate::toon::ToonWriter::new(&mut self.agent_buffer);
+        w.push_raw("  ");
+        w.write_cell_str(&self.address_buffer[addr_lo..addr_hi]);
+        w.push_char('\t');
+        w.write_cell_str(&self.hex_buffer[hex_row_start_char..hex_row_end_char]);
+        w.push_char('\t');
+        w.write_cell_str(&self.str_esc_buffer[str_row_start_char..str_row_end_char]);
+        w.push_char('\n');
     }
 
     fn append_formatted_hex_byte(
@@ -984,12 +963,16 @@ impl PlainTextTransformer {
         let required_text_cap =
             bytes_len * (crate::config::layout_consts::BYTES_PER_CHAR_FACTOR as usize * 2);
 
+        let dpl = self.panes.len();
         let mut worst_case_chars_per_line = 0;
         for pane in &self.panes {
             worst_case_chars_per_line += (pane.worst_case_chars_per_row)(cols);
         }
-        let required_agent_cap =
-            visible_rows * worst_case_chars_per_line + (visible_rows + 1) * 2 + 32;
+        let row_cap = worst_case_chars_per_line * 2 + dpl * 2 + dpl + 2;
+        let buffer_bound = (required_line_cap + required_text_cap) * 2
+            + visible_rows * (dpl * 2 + dpl + 2);
+        let required_agent_cap = (visible_rows * row_cap).max(buffer_bound)
+            + crate::config::TOON_VIEWPORT_HEADER_RESERVE_BYTES;
 
         if required_line_cap > self.line_buffer.capacity() {
             self.line_buffer
@@ -1043,43 +1026,16 @@ impl PlainTextTransformer {
         matches: &[crate::buffered_file::GrepMatch],
         active_match_idx: Option<usize>,
     ) {
-        if let Some(act_idx) = active_match_idx {
-            if let Some(m) = matches.get(act_idx) {
-                let _ = writeln!(
-                    self.agent_buffer,
-                    "# VIEWPORT: start=0x{:08x} len={} cursor=0x{:08x} active_match=0x{:08x}..0x{:08x} ({}/{})",
-                    start_offset,
-                    bytes_len,
-                    cursor_offset,
-                    m.start,
-                    m.end,
-                    act_idx + 1,
-                    matches.len()
-                );
-            } else {
-                let _ = writeln!(
-                    self.agent_buffer,
-                    "# VIEWPORT: start=0x{:08x} len={} cursor=0x{:08x}",
-                    start_offset, bytes_len, cursor_offset
-                );
-            }
-        } else {
-            let _ = writeln!(
-                self.agent_buffer,
-                "# VIEWPORT: start=0x{:08x} len={} cursor=0x{:08x}",
-                start_offset, bytes_len, cursor_offset
-            );
-        }
-
-        let mut first = true;
-        for p in &self.panes {
-            if !first {
-                self.agent_buffer.push('\t');
-            }
-            self.agent_buffer.push_str(p.header.as_ref());
-            first = false;
-        }
-        self.agent_buffer.push('\n');
+        crate::toon::write_viewport_toon_header(
+            &mut self.agent_buffer,
+            &self.panes,
+            self.visible_rows,
+            bytes_len,
+            start_offset,
+            cursor_offset,
+            matches,
+            active_match_idx,
+        );
     }
 
     fn process_plain_text_rows(
@@ -1103,6 +1059,16 @@ impl PlainTextTransformer {
                 matches,
                 active_match_idx,
             );
+            if let (Some(&(ln_s, ln_e)), Some(&(tx_s, tx_e))) =
+                (self.line_boundaries.get(i), self.text_boundaries.get(i))
+            {
+                let mut w = crate::toon::ToonWriter::new(&mut self.agent_buffer);
+                w.push_raw("  ");
+                w.write_cell_str(&self.line_buffer[ln_s..ln_e]);
+                w.push_char('\t');
+                w.write_cell_str(&self.text_buffer[tx_s..tx_e]);
+                w.push_char('\n');
+            }
         }
     }
 
@@ -1150,9 +1116,7 @@ impl PlainTextTransformer {
         self.text_line_span_ranges.push((line_span_start_idx, line_span_end_idx));
         self.text_boundaries.push((line_text_start_byte, line_text_end_byte));
 
-        let line_num_str = &self.line_buffer[line_num_start_byte..line_num_end_byte];
-        let text_str = &self.text_buffer[line_text_start_byte..line_text_end_byte];
-        let _ = writeln!(&mut self.agent_buffer, "{}\t{}", line_num_str, text_str);
+
     }
 
     fn process_plain_text_char(
@@ -1602,36 +1566,37 @@ mod tests {
 
         let _ = ViewTransformer::transform(&mut hex, payload, 16, 0, 0, &[], None);
         let hex_toon = hex.get_agent_representation();
-        assert!(hex_toon.starts_with("# VIEWPORT: "));
-
-        let hex_toon_lines: Vec<&str> = hex_toon.lines().collect();
-        assert!(hex_toon_lines[0].starts_with("# VIEWPORT: "));
-        assert_eq!(hex_toon_lines[1], "address\thex\tsymbol");
+        assert!(hex_toon.starts_with("start_offset: "));
+        let hex_decoded: serde_json::Value =
+            toon_format::decode_default(hex_toon).expect("hex viewport must be valid TOON v4.4");
+        let hex_rows = hex_decoded["rows"].as_array().unwrap();
+        assert_eq!(hex_rows.len(), hex.line_count());
         for row in 0..hex.line_count() {
             let p0 = hex.get_pane_line(0, row).unwrap();
             let p1 = hex.get_pane_line(1, row).unwrap();
             let p2 = hex.get_pane_line(2, row).unwrap();
-            let expected_row = format!("{}\t{}\t{}", p0, p1, p2);
-            assert_eq!(hex_toon_lines[row + 2], expected_row);
+            assert_eq!(hex_rows[row]["address"].as_str().unwrap(), p0);
+            assert_eq!(hex_rows[row]["hex"].as_str().unwrap(), p1);
+            assert_eq!(hex_rows[row]["symbol"].as_str().unwrap(), p2);
         }
 
-        // 2. PlainText BAML-TOON header & output parity
+        // 2. PlainText TOON v4.4 header & output parity
         let plain_panes = plain.panes();
         assert_eq!(plain_panes[0].header, "line");
         assert_eq!(plain_panes[1].header, "content");
 
         let _ = ViewTransformer::transform(&mut plain, payload, 16, 0, 0, &[], None);
         let plain_toon = plain.get_agent_representation();
-        assert!(plain_toon.starts_with("# VIEWPORT: "));
-
-        let plain_toon_lines: Vec<&str> = plain_toon.lines().collect();
-        assert!(plain_toon_lines[0].starts_with("# VIEWPORT: "));
-        assert_eq!(plain_toon_lines[1], "line\tcontent");
+        assert!(plain_toon.starts_with("start_offset: "));
+        let plain_decoded: serde_json::Value = toon_format::decode_default(plain_toon)
+            .expect("plaintext viewport must be valid TOON v4.4");
+        let plain_rows = plain_decoded["rows"].as_array().unwrap();
+        assert_eq!(plain_rows.len(), plain.line_count());
         for row in 0..plain.line_count() {
             let p0 = plain.get_pane_line(0, row).unwrap();
             let p1 = plain.get_pane_line(1, row).unwrap();
-            let expected_row = format!("{}\t{}", p0, p1);
-            assert_eq!(plain_toon_lines[row + 2], expected_row);
+            assert_eq!(plain_rows[row]["line"].as_str().unwrap(), p0);
+            assert_eq!(plain_rows[row]["content"].as_str().unwrap(), p1);
         }
     }
 

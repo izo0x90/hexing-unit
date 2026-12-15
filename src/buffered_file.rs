@@ -1035,12 +1035,15 @@ mod tests {
         let _ = ViewTransformer::transform(&mut hex, bytes, 4, 0, 0, &[], None);
 
         let rep = hex.get_agent_representation();
-        assert!(rep.starts_with("# VIEWPORT: "));
-        let lines: Vec<&str> = rep.lines().collect();
-        assert_eq!(lines.len(), 5); // 1 viewport header + 1 table header + 3 data lines
-        assert_eq!(lines[1], "address\thex\tsymbol");
-        for data_line in &lines[2..] {
-            assert_eq!(data_line.split('\t').count(), 3);
+        assert!(rep.starts_with("start_offset: "));
+        let decoded: serde_json::Value =
+            toon_format::decode_default(rep).expect("valid TOON v4.4 hex viewport");
+        let rows = decoded["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        for row in rows {
+            assert!(row.get("address").is_some());
+            assert!(row.get("hex").is_some());
+            assert!(row.get("symbol").is_some());
         }
     }
 
@@ -1089,7 +1092,7 @@ mod tests {
 
         let _ = ViewTransformer::transform(&mut hex, b"abc", 4, 0, 0, &[], None);
         let rep = hex.get_agent_representation();
-        assert!(rep.starts_with("# VIEWPORT: "));
+        assert!(rep.starts_with("start_offset: "));
     }
 
     #[test]
@@ -1206,12 +1209,15 @@ mod tests {
         let mut plain = PlainTextTransformer::new();
         plain.transform(b"hello\nworld", 10, 0);
         let toon = plain.get_agent_representation();
-        assert!(toon.starts_with("# VIEWPORT: "));
-        let lines: Vec<&str> = toon.lines().collect();
-        assert_eq!(lines.len(), 4); // viewport header + table header + 2 data rows
-        assert_eq!(lines[1], "line\tcontent");
-        assert_eq!(lines[2], "1\thello");
-        assert_eq!(lines[3], "2\tworld");
+        assert!(toon.starts_with("start_offset: "));
+        let decoded: serde_json::Value =
+            toon_format::decode_default(toon).expect("valid TOON v4.4 plaintext viewport");
+        let rows = decoded["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["line"], "1");
+        assert_eq!(rows[0]["content"], "hello");
+        assert_eq!(rows[1]["line"], "2");
+        assert_eq!(rows[1]["content"], "world");
     }
 
     #[test]
