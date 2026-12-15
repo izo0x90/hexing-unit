@@ -364,21 +364,122 @@ pub fn classify_byte(byte: u8) -> ByteCategory {
     }
 }
 
+enum ViewBacking {
+    Legacy(BufferedFile),
+    Backing {
+        backing: crate::backing::FileBacking,
+        viewport_offset: u64,
+        viewport_scratch: Vec<u8>,
+        viewport_len: usize,
+    },
+}
+
 pub struct BufferedFileView {
-    buff_file: BufferedFile,
+    source: ViewBacking,
     start: usize,
     size: usize,
 }
 
 impl BufferedFileView {
+    /// Constructs a `BufferedFileView` backed by a 3-mode [`crate::backing::FileBacking`]
+    /// (`HeapSnapshot` | `Mmap` | `PagedPread`) with zero steady-state allocations per frame.
+    pub fn from_backing(
+        backing: crate::backing::FileBacking,
+        size: usize,
+        at: u64,
+    ) -> Result<BufferedFileView> {
+        let file_len = backing.file_size();
+        let max_start = file_len.saturating_sub(size as u64);
+        let clamped_offset = at.min(max_start);
+        let viewport_scratch = if backing.backing_kind() == crate::backing::BackingKind::PagedPread
+        {
+            Vec::with_capacity(size.max(crate::config::DEFAULT_VIEWPORT_SCRATCH_CAPACITY))
+        } else {
+            Vec::new()
+        };
+
+        let mut view = BufferedFileView {
+            source: ViewBacking::Backing {
+                backing,
+                viewport_offset: clamped_offset,
+                viewport_scratch,
+                viewport_len: 0,
+            },
+            start: 0,
+            size,
+        };
+        view.refresh_backing_viewport()?;
+        Ok(view)
+    }
+
+    #[inline]
+    pub fn backing_kind(&self) -> Option<crate::backing::BackingKind> {
+        match &self.source {
+            ViewBacking::Legacy(_) => None,
+            ViewBacking::Backing { backing, .. } => Some(backing.backing_kind()),
+        }
+    }
+
+    #[inline]
+    pub fn backing(&self) -> Option<&crate::backing::FileBacking> {
+        match &self.source {
+            ViewBacking::Legacy(_) => None,
+            ViewBacking::Backing { backing, .. } => Some(backing),
+        }
+    }
+
+    fn refresh_backing_viewport(&mut self) -> Result<()> {
+        let ViewBacking::Backing {
+            backing,
+            viewport_offset,
+            viewport_scratch,
+            viewport_len,
+        } = &mut self.source
+        else {
+            return Ok(());
+        };
+
+        let _ = backing.check_freshness();
+        let file_len = backing.file_size();
+        let max_start = file_len.saturating_sub(self.size as u64);
+        if *viewport_offset > max_start {
+            *viewport_offset = max_start;
+        }
+        let remaining = file_len.saturating_sub(*viewport_offset);
+        let desired = (self.size as u64).min(remaining) as usize;
+
+        if desired == 0 {
+            *viewport_len = 0;
+            return Ok(());
+        }
+        if let Some(slice) = backing.borrow_slice(*viewport_offset, desired) {
+            *viewport_len = slice.len();
+            return Ok(());
+        }
+
+        viewport_scratch.resize(desired, 0);
+        *viewport_len = backing.read_chunk_at(*viewport_offset, &mut viewport_scratch[..desired])?;
+        Ok(())
+    }
+
     #[inline]
     pub fn shared_buffer(&self) -> std::sync::Arc<Vec<u8>> {
-        self.buff_file.buffer.clone()
+        match &self.source {
+            ViewBacking::Legacy(bf) => bf.buffer.clone(),
+            ViewBacking::Backing { backing, .. } => backing
+                .shared_snapshot()
+                .unwrap_or_else(|| std::sync::Arc::new(self.active_bytes().to_vec())),
+        }
     }
 
     #[inline]
     pub fn viewport_start_offset(&self) -> u64 {
-        self.buff_file.buffer_start_offset_in_file + self.start as u64
+        match &self.source {
+            ViewBacking::Legacy(bf) => bf.buffer_start_offset_in_file + self.start as u64,
+            ViewBacking::Backing {
+                viewport_offset, ..
+            } => *viewport_offset,
+        }
     }
 
     #[inline]
@@ -393,37 +494,96 @@ impl BufferedFileView {
 
     #[inline]
     pub fn active_bytes_len(&self) -> usize {
-        self.data_end().saturating_sub(self.start)
+        self.data_end().saturating_sub(self.start_offset_in_buffer())
     }
 
     #[inline]
     pub fn start_offset_in_buffer(&self) -> usize {
-        self.start
+        match &self.source {
+            ViewBacking::Legacy(_) => self.start,
+            ViewBacking::Backing {
+                backing,
+                viewport_offset,
+                ..
+            } => match backing.backing_kind() {
+                crate::backing::BackingKind::HeapSnapshot => *viewport_offset as usize,
+                crate::backing::BackingKind::Mmap | crate::backing::BackingKind::PagedPread => 0,
+            },
+        }
     }
 
     #[inline]
     pub fn file_size(&self) -> std::io::Result<u64> {
-        self.buff_file.file_size()
+        match &self.source {
+            ViewBacking::Legacy(bf) => bf.file_size(),
+            ViewBacking::Backing { backing, .. } => Ok(backing.file_size()),
+        }
     }
 
     #[inline]
     pub fn buffer_offset(&self) -> u64 {
-        self.buff_file.buffer_start_offset_in_file
+        match &self.source {
+            ViewBacking::Legacy(bf) => bf.buffer_start_offset_in_file,
+            ViewBacking::Backing {
+                backing,
+                viewport_offset,
+                ..
+            } => match backing.backing_kind() {
+                crate::backing::BackingKind::HeapSnapshot => 0,
+                crate::backing::BackingKind::Mmap | crate::backing::BackingKind::PagedPread => {
+                    *viewport_offset
+                }
+            },
+        }
     }
 
     #[inline]
     pub fn buffer_loaded_size(&self) -> usize {
-        self.buff_file.size
+        match &self.source {
+            ViewBacking::Legacy(bf) => bf.size,
+            ViewBacking::Backing {
+                backing,
+                viewport_len,
+                ..
+            } => match backing.backing_kind() {
+                crate::backing::BackingKind::HeapSnapshot => backing.file_size() as usize,
+                crate::backing::BackingKind::Mmap | crate::backing::BackingKind::PagedPread => {
+                    *viewport_len
+                }
+            },
+        }
     }
 
     #[inline]
     pub fn buffer_capacity(&self) -> usize {
-        self.buff_file.buffer.len()
+        match &self.source {
+            ViewBacking::Legacy(bf) => bf.buffer.len(),
+            ViewBacking::Backing {
+                backing,
+                viewport_scratch,
+                ..
+            } => match backing.backing_kind() {
+                crate::backing::BackingKind::HeapSnapshot | crate::backing::BackingKind::Mmap => {
+                    backing.file_size().min(usize::MAX as u64) as usize
+                }
+                crate::backing::BackingKind::PagedPread => viewport_scratch.capacity(),
+            },
+        }
     }
 
     #[inline]
     pub fn active_bytes(&self) -> &[u8] {
-        &self.buff_file.buffer[self.start..self.data_end()]
+        match &self.source {
+            ViewBacking::Legacy(bf) => &bf.buffer[self.start..self.data_end()],
+            ViewBacking::Backing {
+                backing,
+                viewport_offset,
+                viewport_scratch,
+                viewport_len,
+            } => backing
+                .borrow_slice(*viewport_offset, *viewport_len)
+                .unwrap_or(&viewport_scratch[..(*viewport_len).min(viewport_scratch.len())]),
+        }
     }
 
     /// Resizes the viewport to fit the terminal dimensions.
@@ -431,14 +591,15 @@ impl BufferedFileView {
         let new_size = cols * rows;
         if new_size != self.size {
             self.size = new_size;
+            let _ = self.refresh_backing_viewport();
         }
     }
 
     /// Calculates the absolute file offset for the start of a given visible row.
     #[inline]
     pub fn row_start_offset(&self, row_idx: usize, cols: usize) -> u64 {
-        let viewport_abs_start = self.buff_file.buffer_start_offset_in_file.saturating_add(self.start as u64);
-        viewport_abs_start.saturating_add((row_idx as u64).saturating_mul(cols as u64))
+        self.viewport_start_offset()
+            .saturating_add((row_idx as u64).saturating_mul(cols as u64))
     }
 
     pub fn new(buff_file: BufferedFile, size: usize) -> Result<BufferedFileView> {
@@ -448,7 +609,7 @@ impl BufferedFileView {
     pub fn new_at(mut buff_file: BufferedFile, size: usize, at: u64) -> Result<BufferedFileView> {
         let load_meta = buff_file.load_offset_absolute(at)?;
         Ok(BufferedFileView {
-            buff_file,
+            source: ViewBacking::Legacy(buff_file),
             start: load_meta.buff_offset,
             size,
         })
@@ -456,13 +617,25 @@ impl BufferedFileView {
 
     #[inline]
     pub fn data_end(&self) -> usize {
-        let total_file_buff_end = self.buff_file.size;
-        let full_view_end = self.start + self.size;
-
-        if full_view_end > total_file_buff_end {
-            total_file_buff_end
-        } else {
-            full_view_end
+        match &self.source {
+            ViewBacking::Legacy(bf) => {
+                let total_file_buff_end = bf.size;
+                let full_view_end = self.start + self.size;
+                full_view_end.min(total_file_buff_end)
+            }
+            ViewBacking::Backing {
+                backing,
+                viewport_offset,
+                viewport_len,
+                ..
+            } => match backing.backing_kind() {
+                crate::backing::BackingKind::HeapSnapshot => {
+                    (*viewport_offset as usize).saturating_add(*viewport_len)
+                }
+                crate::backing::BackingKind::Mmap | crate::backing::BackingKind::PagedPread => {
+                    *viewport_len
+                }
+            },
         }
     }
 
@@ -472,25 +645,37 @@ impl BufferedFileView {
         let current_abs_start = self.viewport_start_offset();
         let new_abs_start = target_offset.min(max_start);
 
-        if self.buff_file.is_fully_loaded()? {
-            let limit = self.buff_file.size.saturating_sub(self.size);
+        if let ViewBacking::Backing {
+            viewport_offset, ..
+        } = &mut self.source
+        {
+            *viewport_offset = new_abs_start;
+            return self.refresh_backing_viewport();
+        }
+
+        let ViewBacking::Legacy(bf) = &mut self.source else {
+            return Ok(());
+        };
+
+        if bf.is_fully_loaded()? {
+            let limit = bf.size.saturating_sub(self.size);
             self.start = min(new_abs_start as usize, limit);
             return Ok(());
         }
 
-        let buff_start = self.buff_file.buffer_start_offset_in_file;
-        let buff_end = buff_start + self.buff_file.size as u64;
+        let buff_start = bf.buffer_start_offset_in_file;
+        let buff_end = buff_start + bf.size as u64;
         let new_view_end = new_abs_start + self.size as u64;
 
-        let triggers_reload = (new_abs_start < buff_start && !self.buff_file.is_at_top()?)
-            || (new_view_end > buff_end && !self.buff_file.is_at_bottom()?);
+        let triggers_reload = (new_abs_start < buff_start && !bf.is_at_top()?)
+            || (new_view_end > buff_end && !bf.is_at_bottom()?);
 
         if triggers_reload {
-            let read_meta = self.buff_file.load_offset_absolute(new_abs_start)?;
+            let read_meta = bf.load_offset_absolute(new_abs_start)?;
             self.start = read_meta.buff_offset;
         } else if new_abs_start >= current_abs_start {
             let shift = (new_abs_start - current_abs_start) as usize;
-            let limit = self.buff_file.size.saturating_sub(self.size);
+            let limit = bf.size.saturating_sub(self.size);
             self.start = min(self.start.saturating_add(shift), limit);
         } else {
             let shift = (current_abs_start - new_abs_start) as usize;
@@ -525,16 +710,31 @@ impl BufferedFileView {
             current_abs_start.saturating_sub(by_bytes.unsigned_abs())
         };
 
-        if self.buff_file.is_fully_loaded()? {
+        let bf = match &self.source {
+            ViewBacking::Backing {
+                backing,
+                viewport_offset,
+                ..
+            } => {
+                return Ok(match backing.backing_kind() {
+                    crate::backing::BackingKind::HeapSnapshot
+                    | crate::backing::BackingKind::Mmap => false,
+                    crate::backing::BackingKind::PagedPread => new_abs_start != *viewport_offset,
+                });
+            }
+            ViewBacking::Legacy(bf) => bf,
+        };
+
+        if bf.is_fully_loaded()? {
             return Ok(false);
         }
 
-        let buff_start = self.buff_file.buffer_start_offset_in_file;
-        let buff_end = buff_start + self.buff_file.size as u64;
+        let buff_start = bf.buffer_start_offset_in_file;
+        let buff_end = buff_start + bf.size as u64;
         let new_view_end = new_abs_start + self.size as u64;
 
-        let triggers_reload = (new_abs_start < buff_start && !self.buff_file.is_at_top()?)
-            || (new_view_end > buff_end && !self.buff_file.is_at_bottom()?);
+        let triggers_reload = (new_abs_start < buff_start && !bf.is_at_top()?)
+            || (new_view_end > buff_end && !bf.is_at_bottom()?);
 
         Ok(triggers_reload)
     }
@@ -785,6 +985,78 @@ mod tests {
         let res = view.slide_view_by_bytes(20, true).unwrap();
         assert!(res);
         assert_eq!(view.active_bytes(), b"yz01"); // successfully slid and loaded!
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_buffered_file_view_from_backing_all_three_modes_and_invariants() {
+        let content = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        let path = create_temp_test_file("view_backing_modes.bin", content);
+
+        for (mode, expected_kind) in [
+            (crate::backing::BackingMode::Snapshot, crate::backing::BackingKind::HeapSnapshot),
+            (crate::backing::BackingMode::Mmap, crate::backing::BackingKind::Mmap),
+            (crate::backing::BackingMode::PagedPread, crate::backing::BackingKind::PagedPread),
+        ] {
+            let cfg = crate::backing::BackingConfig {
+                mode,
+                ..Default::default()
+            };
+            let backing = crate::backing::FileBacking::open(&path, &cfg).unwrap();
+            let mut view = BufferedFileView::from_backing(backing, 8, 0).unwrap();
+            assert_eq!(view.backing_kind(), Some(expected_kind));
+            assert_eq!(view.active_bytes(), b"01234567");
+            assert_eq!(view.buffer_offset() + view.data_end() as u64, 8);
+            assert_eq!(view.active_bytes_len(), 8);
+
+            let initial_cap = view.buffer_capacity();
+            view.slide_view_to(10).unwrap();
+            assert_eq!(view.active_bytes(), b"abcdefgh");
+            assert_eq!(view.viewport_start_offset(), 10);
+            assert_eq!(view.buffer_offset() + view.data_end() as u64, 18);
+            assert_eq!(view.row_start_offset(1, 4), 14);
+            assert!(view.shared_buffer().len() >= view.buffer_loaded_size());
+
+            // Resize viewport and confirm steady-state scratch capacity is retained for PagedPread.
+            view.resize(4, 3);
+            assert_eq!(view.active_bytes(), b"abcdefghijkl");
+            if expected_kind == crate::backing::BackingKind::PagedPread {
+                assert_eq!(view.buffer_capacity(), initial_cap);
+                assert!(view.will_slide_reload(4).unwrap());
+            } else {
+                assert!(!view.will_slide_reload(4).unwrap());
+            }
+        }
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_buffered_file_view_mmap_truncation_auto_downgrades_on_slide() {
+        let content = vec![b'Z'; 8192];
+        let path = create_temp_test_file("view_mmap_trunc.bin", &content);
+        let cfg = crate::backing::BackingConfig {
+            mode: crate::backing::BackingMode::Mmap,
+            ..Default::default()
+        };
+        let backing = crate::backing::FileBacking::open(&path, &cfg).unwrap();
+        let mut view = BufferedFileView::from_backing(backing, 16, 0).unwrap();
+        assert_eq!(view.backing_kind(), Some(crate::backing::BackingKind::Mmap));
+
+        {
+            let f = OpenOptions::new().write(true).open(&path).unwrap();
+            f.set_len(32).unwrap();
+        }
+
+        view.slide_view_to(4096).unwrap();
+        assert_eq!(
+            view.backing_kind(),
+            Some(crate::backing::BackingKind::PagedPread)
+        );
+        assert_eq!(view.file_size().unwrap(), 32);
+        assert_eq!(view.viewport_start_offset(), 16);
+        assert_eq!(view.active_bytes(), &vec![b'Z'; 16][..]);
 
         let _ = std::fs::remove_file(path);
     }

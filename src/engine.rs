@@ -4,8 +4,9 @@ use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
+use crate::backing::{BackingConfig, FileBacking};
 use crate::buffered_file::{
-    BufferedFile, BufferedFileView, HexSymbolTransformer, PlainTextTransformer,
+    BufferedFileView, HexSymbolTransformer, PlainTextTransformer,
 };
 use crate::config::ViewMode;
 use crate::search::{GrepSearchEngine, GrepSearchResult, GrepSearchState};
@@ -47,6 +48,7 @@ pub struct FileEngine {
     pub file_view: Option<BufferedFileView>,
     pub file_path: Option<PathBuf>,
     pub retained_capacity: usize,
+    pub backing_config: BackingConfig,
 
     pub view_mode: ViewMode,
     pub transformer: Box<dyn ViewTransformer + Send + Sync>,
@@ -83,6 +85,10 @@ impl FileEngine {
             file_view: None,
             file_path: None,
             retained_capacity,
+            backing_config: BackingConfig {
+                max_memory_bytes: (retained_capacity > 0).then_some(retained_capacity as u64),
+                ..BackingConfig::default()
+            },
             view_mode: ViewMode::Hex,
             transformer: Box::new(HexSymbolTransformer::new()),
             cursor_offset: 0,
@@ -106,6 +112,10 @@ impl FileEngine {
 
     pub fn set_workspace_boundary_enforcement(&mut self, enforce: bool) {
         self.enforce_workspace_boundary = enforce;
+    }
+
+    pub fn set_backing_config(&mut self, config: BackingConfig) {
+        self.backing_config = config;
     }
 
     pub fn validate_path_within_workspace(&self, path: &Path) -> Result<PathBuf> {
@@ -137,20 +147,14 @@ impl FileEngine {
         let path_buf = self.validate_path_within_workspace(path.as_ref())?;
         self.cancel_and_join_search();
 
-        let file = std::fs::File::open(&path_buf)?;
-        let capacity = if self.retained_capacity > 0 {
-            self.retained_capacity
-        } else {
-            crate::config::DEFAULT_ENGINE_BUFFER_CAPACITY
-        };
-        let buff_file = BufferedFile::new(file, capacity);
-        let file_size = buff_file.file_size().unwrap_or(0);
+        let backing = FileBacking::open(&path_buf, &self.backing_config)?;
+        let file_size = backing.file_size();
         let clamped_offset = if file_size > 0 {
             offset.min(file_size.saturating_sub(1))
         } else {
             0
         };
-        let file_view = BufferedFileView::new_at(buff_file, 0, clamped_offset)?;
+        let file_view = BufferedFileView::from_backing(backing, 0, clamped_offset)?;
 
         self.file_view = Some(file_view);
         self.file_path = Some(path_buf);

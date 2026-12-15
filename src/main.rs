@@ -2,12 +2,14 @@ use clap::Parser;
 use std::path::{Path, PathBuf};
 use sysinfo::System;
 
+use hexing_unit::backing::{BackingConfig, BackingMode};
 use hexing_unit::engine::FileEngine;
 use hexing_unit::ui;
 
 use hexing_unit::config::{
-    DEFAULT_FREE_MEM_PERCENTAGE, DEFAULT_THEME_PATH, FALLBACK_FREE_MEM_LIMIT,
-    FALLBACK_TERMINAL_HEIGHT, FALLBACK_TERMINAL_WIDTH, MIN_SENSIBLE_BUFFER_SIZE,
+    DEFAULT_FREE_MEM_PERCENTAGE, DEFAULT_HEAP_SNAPSHOT_THRESHOLD, DEFAULT_MAX_MEMORY_FALLBACK,
+    DEFAULT_THEME_PATH, FALLBACK_FREE_MEM_LIMIT, FALLBACK_TERMINAL_HEIGHT, FALLBACK_TERMINAL_WIDTH,
+    MIN_SENSIBLE_BUFFER_SIZE,
 };
 
 #[derive(Parser, Debug)]
@@ -21,6 +23,26 @@ struct Args {
     /// Set a custom buffer capacity (e.g., "512MB", "10KB", or raw bytes "104857600")
     #[arg(short, long, value_name = "SIZE")]
     buffer_size: Option<String>,
+
+    /// File backing strategy: auto (default), snapshot, mmap, or pread
+    #[arg(long, value_name = "MODE")]
+    backing: Option<String>,
+
+    /// Maximum memory budget for automatic backing selection (e.g., "512MB", "4GB")
+    #[arg(long, value_name = "SIZE")]
+    max_memory: Option<String>,
+
+    /// Forbid memory-mapped I/O (downgrades mmap to positional pread)
+    #[arg(long)]
+    no_mmap: bool,
+
+    /// Proactively warm OS read-ahead hints when opening mmap files
+    #[arg(long)]
+    preload: bool,
+
+    /// Force loading files into a 1x-RAM heap snapshot (shorthand for --backing snapshot)
+    #[arg(long)]
+    snapshot: bool,
 
     /// Run in standard CLI output/hex dump mode instead of starting the TUI
     #[arg(short, long)]
@@ -70,6 +92,33 @@ fn get_free_system_memory() -> Option<u64> {
     Some(sys.available_memory())
 }
 
+/// Builds a [`BackingConfig`] from CLI dials combined with live available system memory.
+fn resolve_backing_config(args: &Args) -> BackingConfig {
+    let mode = if args.snapshot {
+        BackingMode::Snapshot
+    } else {
+        args.backing
+            .as_deref()
+            .and_then(BackingMode::parse)
+            .unwrap_or(BackingMode::Auto)
+    };
+    let max_memory_bytes = args
+        .max_memory
+        .as_deref()
+        .and_then(hexing_unit::buffered_file::size::parse_size);
+    let available_memory_bytes =
+        get_free_system_memory().unwrap_or(DEFAULT_MAX_MEMORY_FALLBACK);
+
+    BackingConfig {
+        mode,
+        max_memory_bytes,
+        no_mmap: args.no_mmap,
+        preload: args.preload,
+        heap_snapshot_threshold: DEFAULT_HEAP_SNAPSHOT_THRESHOLD,
+        available_memory_bytes,
+    }
+}
+
 /// Resolves the effective workspace root: uses explicit `--workspace` if provided, else `cwd`,
 /// auto-anchoring to an explicit CLI file's parent directory if that file lies outside `cwd`.
 fn resolve_workspace_root(explicit_workspace: Option<&Path>, file_path: Option<&Path>) -> PathBuf {
@@ -103,9 +152,11 @@ fn run_mcp_server(
     emit_structured_content: bool,
     file_path: Option<PathBuf>,
     capacity: usize,
+    backing_config: BackingConfig,
 ) -> std::io::Result<()> {
     let mut engine = FileEngine::new(workspace_root, capacity);
     engine.set_workspace_boundary_enforcement(!allow_outside_workspace);
+    engine.set_backing_config(backing_config);
     if let Some(path) = file_path {
         engine
             .open_file(&path)
@@ -126,17 +177,11 @@ fn run_tui(
     file_path: PathBuf,
     capacity: usize,
     config: hexing_unit::config::Config,
+    backing_config: BackingConfig,
 ) -> std::io::Result<()> {
-    println!(
-        "Loading '{}' into a {} memory buffer... Please wait.",
-        file_path.display(),
-        hexing_unit::buffered_file::size::format_size(capacity as u64)
-    );
-    use std::io::Write;
-    std::io::stdout().flush()?;
-
     let mut engine = FileEngine::new(workspace_root, capacity);
     engine.set_workspace_boundary_enforcement(!allow_outside_workspace);
+    engine.set_backing_config(backing_config);
     engine
         .open_file(&file_path)
         .map_err(|e| std::io::Error::other(e.to_string()))?;
@@ -159,6 +204,7 @@ fn run_tui_welcome(
     workspace_root: PathBuf,
     allow_outside_workspace: bool,
     config: hexing_unit::config::Config,
+    backing_config: BackingConfig,
 ) -> std::io::Result<()> {
     let free_mem = get_free_system_memory().unwrap_or(FALLBACK_FREE_MEM_LIMIT);
     let target_size = (free_mem as f64 * DEFAULT_FREE_MEM_PERCENTAGE) as u64;
@@ -166,6 +212,7 @@ fn run_tui_welcome(
 
     let mut engine = FileEngine::new(workspace_root, capacity_bytes);
     engine.set_workspace_boundary_enforcement(!allow_outside_workspace);
+    engine.set_backing_config(backing_config);
 
     let terminal = ratatui::init();
     let size = terminal.size().unwrap_or(ratatui::layout::Size::new(
@@ -217,6 +264,7 @@ fn resolve_buffer_capacity(custom_size: Option<&str>, file_len: u64) -> usize {
 fn main() -> std::io::Result<()> {
     let args = Args::parse();
     let config = build_config_from_args(&args);
+    let backing_config = resolve_backing_config(&args);
     let workspace_root =
         resolve_workspace_root(args.workspace.as_deref(), args.file_path.as_deref());
 
@@ -232,6 +280,7 @@ fn main() -> std::io::Result<()> {
                 args.structured_content,
                 Some(file_path),
                 final_capacity,
+                backing_config,
             )?;
         } else if args.cli {
             run_cli_stub(file_path, final_capacity)?;
@@ -242,6 +291,7 @@ fn main() -> std::io::Result<()> {
                 file_path,
                 final_capacity,
                 config,
+                backing_config,
             )?;
         }
     } else if args.mcp {
@@ -257,12 +307,18 @@ fn main() -> std::io::Result<()> {
             args.structured_content,
             None,
             default_capacity,
+            backing_config,
         )?;
     } else if args.cli {
         eprintln!("Error: CLI hex dump mode requires a file path argument.");
         std::process::exit(1);
     } else {
-        run_tui_welcome(workspace_root, args.allow_outside_workspace, config)?;
+        run_tui_welcome(
+            workspace_root,
+            args.allow_outside_workspace,
+            config,
+            backing_config,
+        )?;
     }
 
     Ok(())
@@ -308,5 +364,39 @@ mod tests {
             Args::try_parse_from(["hexing_unit", "--mcp", "--structured-content"]).unwrap();
         assert!(opt_in_args.mcp);
         assert!(opt_in_args.structured_content);
+    }
+
+    #[test]
+    fn test_resolve_backing_config_cli_dials() {
+        let default_args = Args::try_parse_from(["hexing_unit"]).unwrap();
+        let default_cfg = resolve_backing_config(&default_args);
+        assert_eq!(default_cfg.mode, BackingMode::Auto);
+        assert!(default_cfg.max_memory_bytes.is_none());
+        assert!(!default_cfg.no_mmap);
+        assert!(!default_cfg.preload);
+
+        let dialed_args = Args::try_parse_from([
+            "hexing_unit",
+            "--backing",
+            "mmap",
+            "--max-memory",
+            "512MB",
+            "--no-mmap",
+            "--preload",
+        ])
+        .unwrap();
+        let dialed_cfg = resolve_backing_config(&dialed_args);
+        assert_eq!(dialed_cfg.mode, BackingMode::Mmap);
+        assert_eq!(
+            dialed_cfg.max_memory_bytes,
+            Some(512 * hexing_unit::config::BYTES_PER_MB)
+        );
+        assert!(dialed_cfg.no_mmap);
+        assert!(dialed_cfg.preload);
+
+        let snap_args =
+            Args::try_parse_from(["hexing_unit", "--backing", "pread", "--snapshot"]).unwrap();
+        let snap_cfg = resolve_backing_config(&snap_args);
+        assert_eq!(snap_cfg.mode, BackingMode::Snapshot);
     }
 }

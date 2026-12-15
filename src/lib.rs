@@ -18,12 +18,14 @@
 )]
 
 pub mod abi;
+pub mod backing;
 pub mod buffered_file;
 pub mod config;
 pub mod engine;
 pub mod error;
 pub mod logo_data;
 pub mod mcp;
+pub mod os_io;
 pub mod picker;
 pub mod plugin;
 pub mod search;
