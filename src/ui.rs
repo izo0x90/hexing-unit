@@ -89,6 +89,9 @@ pub enum AppSignal {
     JumpToBufferTop,
     JumpToBufferBottom,
     StartSearch { query: String, offset: u64 },
+    FocusSlot(crate::slots::SlotId),
+    CycleSlot(bool),
+    CloseActiveSlot,
 }
 impl AppSignal {
     #[inline]
@@ -154,6 +157,9 @@ impl std::fmt::Debug for AppSignal {
             AppSignal::StartSearch { query, offset } => {
                 write!(f, "StartSearch('{}', {})", query, offset)
             }
+            AppSignal::FocusSlot(id) => write!(f, "FocusSlot({})", id),
+            AppSignal::CycleSlot(forward) => write!(f, "CycleSlot({})", forward),
+            AppSignal::CloseActiveSlot => write!(f, "CloseActiveSlot"),
         }
     }
 }
@@ -862,7 +868,7 @@ impl UIApp {
         initial_size: Rect,
     ) -> UIApp {
         let mut layers = Vec::new();
-        if engine.file_view.is_some() {
+        if engine.active_view().is_some() {
             layers.push(Self::create_layer_view_for_mode(engine.view_mode));
         } else {
             layers.push(AppLayer::Welcome(WelcomeComponent::new()));
@@ -932,8 +938,7 @@ impl UIApp {
 
     pub fn open_file(&mut self, path: std::path::PathBuf) -> crate::Result<()> {
         self.engine.open_file(path)?;
-        let layer = Self::create_layer_view_for_mode(self.engine.view_mode);
-        self.replace_base_layer(layer);
+        self.sync_active_slot_layer();
         Ok(())
     }
 
@@ -952,11 +957,32 @@ impl UIApp {
 
     fn sync_hex_cursor(&mut self, cols: usize) {
         if let Some(AppLayer::View(layer_view)) = self.layers.first_mut() {
-            if let Some(ref fv) = self.engine.file_view {
+            if let Some(fv) = self.engine.active_view() {
                 let view_start = fv.viewport_start_offset();
                 layer_view.component.sync_local_cursor(self.engine.cursor_offset, view_start, cols);
             }
         }
+    }
+
+    /// Synchronizes the base UI layer and local cursor with the newly focused slot
+    /// (or returns to `WelcomeComponent` when the final open slot is closed).
+    pub fn sync_active_slot_layer(&mut self) {
+        if self.engine.active_view().is_none() {
+            self.replace_base_layer(AppLayer::Welcome(WelcomeComponent::new()));
+            return;
+        }
+        let view_id = self.engine.transformer.id().to_string();
+        let layer = match self.create_view_component(&view_id) {
+            Ok(component) => AppLayer::View(LayerView::new(component)),
+            Err(_) => Self::create_layer_view_for_mode(self.engine.view_mode),
+        };
+        self.replace_base_layer(layer);
+        let cols = self
+            .cached_layout
+            .as_ref()
+            .map(|l| l.cols)
+            .unwrap_or(layout_consts::DEFAULT_LAYOUT_COLS);
+        self.sync_hex_cursor(cols);
     }
 
     fn handle_navigation_signal(
@@ -1005,7 +1031,7 @@ impl UIApp {
                 Some(AppSignal::JumpToBufferTop)
             }
             AppSignal::JumpToBufferBottom => {
-                let file_len = self.engine.file_view.as_ref().and_then(|fv| fv.file_size().ok()).unwrap_or(0);
+                let file_len = self.engine.active_view().and_then(|fv| fv.file_size().ok()).unwrap_or(0);
                 self.engine.set_status(EngineStatus::Loading { target_offset: file_len });
                 Some(AppSignal::JumpToBufferBottom)
             }
@@ -1111,6 +1137,28 @@ impl UIApp {
                 }
                 self.engine.is_dirty = true;
             }
+            other => self.handle_slot_lifecycle_signal(other),
+        }
+    }
+
+    fn handle_slot_lifecycle_signal(&mut self, signal: AppSignal) {
+        match signal {
+            AppSignal::FocusSlot(slot_id) => match self.engine.focus_slot(slot_id) {
+                Ok(()) => self.sync_active_slot_layer(),
+                Err(e) => self.engine.set_status(EngineStatus::ErrorBanner(e.to_string())),
+            },
+            AppSignal::CycleSlot(forward) => {
+                self.engine.cycle_focus_slot(forward);
+                self.sync_active_slot_layer();
+            }
+            AppSignal::CloseActiveSlot => {
+                if let Some(fid) = self.engine.slots.focus_id() {
+                    match self.engine.close_slot(fid) {
+                        Ok(_) => self.sync_active_slot_layer(),
+                        Err(e) => self.engine.set_status(EngineStatus::ErrorBanner(e.to_string())),
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1144,9 +1192,7 @@ impl UIApp {
             }
             AppSignal::LoadFileAtOffset(path, offset) => {
                 self.engine.open_file_at_offset(path, offset)?;
-                let layer = Self::create_layer_view_for_mode(self.engine.view_mode);
-                self.replace_base_layer(layer);
-                self.sync_hex_cursor(cols);
+                self.sync_active_slot_layer();
                 self.engine.set_status(EngineStatus::Ready);
                 self.footer_state = FooterState::Normal;
             }
@@ -1182,7 +1228,7 @@ impl UIApp {
         cols: usize,
         _rows: usize,
     ) -> crate::Result<bool> {
-        if let Some(ref file_view) = self.engine.file_view {
+        if let Some(file_view) = self.engine.active_view() {
             match signal {
                 AppSignal::RequestSlide(row_delta, _) => {
                     if cols == 0 {
@@ -1494,13 +1540,34 @@ impl UIApp {
             AppAction::NextMatch | AppAction::PrevMatch => {
                 self.handle_next_prev_match(action, signals);
             }
+            AppAction::NextSlot => signals.push(AppSignal::CycleSlot(true)),
+            AppAction::PrevSlot => signals.push(AppSignal::CycleSlot(false)),
+            AppAction::CloseSlot => signals.push(AppSignal::CloseActiveSlot),
+            AppAction::ToggleSlotSwitcher => self.toggle_slot_switcher_layer(cols, signals),
             _ => {}
         }
     }
 
+    fn toggle_slot_switcher_layer(&mut self, cols: usize, signals: &mut Vec<AppSignal>) {
+        let has_picker = self.layers.iter().any(|l| matches!(l, AppLayer::FuzzyFinder(_)));
+        if has_picker {
+            signals.push(AppSignal::PopLayer);
+            return;
+        }
+        self.engine.sync_focus_slot_metadata();
+        let slots = self.engine.slots.list_slots();
+        let mut picker = crate::picker::PickerComponent::new_slot_switcher(
+            slots,
+            self.engine.transformer.clone_box(),
+            &self.config.picker,
+        );
+        picker.update_preview(cols);
+        signals.push(AppSignal::PushLayer(AppLayer::FuzzyFinder(Box::new(picker))));
+    }
+
     fn sync_cursor_after_directional_move(&mut self, cols: usize) {
         let Some(AppLayer::View(layer_view)) = self.layers.first() else { return; };
-        let Some(ref fv) = self.engine.file_view else { return; };
+        let Some(fv) = self.engine.active_view() else { return; };
 
         let file_len = fv.file_size().unwrap_or(0);
         if file_len > 0 {
@@ -1796,44 +1863,33 @@ impl<'a> MainView<'a> {
                 Span::styled(format!(" /{}█", self.search_input), self.theme.title),
             ]),
             FooterState::BackgroundSearch => self.render_status_label_line(
-                left_block,
-                left_sub,
-                right_str,
-                " [SEARCHING...] ",
-                self.theme.style_control.bold().reversed(),
-                footer_width,
+                left_block, left_sub, right_str, " [SEARCHING...] ",
+                self.theme.style_control.bold().reversed(), footer_width,
             ),
             FooterState::LoadingBlock => self.render_status_label_line(
-                left_block,
-                left_sub,
-                right_str,
-                " [LOADING BLOCK...] ",
-                self.theme.style_digit.bold().reversed(),
-                footer_width,
+                left_block, left_sub, right_str, " [LOADING BLOCK...] ",
+                self.theme.style_digit.bold().reversed(), footer_width,
             ),
             FooterState::CancelSearchPrompt => Line::from(vec![
                 Span::styled(" SEARCH ACTIVE ", self.theme.style_control.bold().reversed()),
                 Span::styled(" Active search running. Load new section and cancel search? (Y/N) ", self.theme.title.bold()),
             ]),
             FooterState::Normal => self.render_status_label_line(
-                left_block,
-                left_sub,
-                right_str,
-                "",
-                self.theme.title,
-                footer_width,
+                left_block, left_sub, right_str, "", self.theme.title, footer_width,
             ),
         }
     }
 
     fn build_footer_left_sub(&self) -> String {
         let quit_key_raw = self.bindings.get_shortcut_string(AppAction::Quit);
-        let quit_key = if quit_key_raw.starts_with('<') {
-            quit_key_raw
-        } else {
-            format!("<{}>", quit_key_raw)
-        };
-        let mut left_sub = format!(" {} │ ", quit_key);
+        let quit_key = if quit_key_raw.starts_with('<') { quit_key_raw } else { format!("<{}>", quit_key_raw) };
+        let slot_prefix = self
+            .engine
+            .slots
+            .focus_id()
+            .map(|fid| format!(" [{}/{}] ", fid, self.engine.slots.len()))
+            .unwrap_or_default();
+        let mut left_sub = format!("{}{} │ ", slot_prefix, quit_key);
         let grep_state = &self.engine.grep_state;
         if let Some(ref err) = grep_state.error {
             left_sub.push_str(&format!("Search: [Error: {}] │ ", err));
@@ -1841,53 +1897,34 @@ impl<'a> MainView<'a> {
             if grep_state.matches.is_empty() {
                 left_sub.push_str(&format!("Search: /{} [no matches] │ ", grep_state.query));
             } else {
-                let idx = grep_state
-                    .active_match_index
-                    .map(|i| i + 1)
-                    .unwrap_or(layout_consts::FIRST_MATCH_INDEX);
-                let total = grep_state.matches.len();
+                let idx = grep_state.active_match_index.map(|i| i + 1).unwrap_or(layout_consts::FIRST_MATCH_INDEX);
                 let plus = if grep_state.has_more_forward { "+" } else { "" };
-                left_sub.push_str(&format!(
-                    "Search: /{} [{}/{}{}] │ ",
-                    grep_state.query, idx, total, plus
-                ));
+                left_sub.push_str(&format!("Search: /{} [{}/{}{}] │ ", grep_state.query, idx, grep_state.matches.len(), plus));
             }
         }
         left_sub
     }
 
+    fn build_footer_backing_badge(&self) -> String {
+        let Some(slot) = self.engine.slots.focus_slot_ref() else { return String::new() };
+        let stale_tag = if slot.stale || slot.view.backing().is_some_and(|b| b.is_stale()) { " [STALE]" } else { "" };
+        let pin_tag = if slot.pinned_regions.is_empty() { String::new() } else { format!(" [{}P]", slot.pinned_regions.len()) };
+        format!("[{}]{}{}", slot.backing_kind().badge_str(), pin_tag, stale_tag)
+    }
+
     fn build_footer_right_str(
-        &self,
-        file_view: &BufferedFileView,
-        footer_width: usize,
-        view_start: u64,
-        view_end: u64,
-        percentage: u32,
+        &self, file_view: &BufferedFileView, footer_width: usize,
+        view_start: u64, view_end: u64, percentage: u32,
     ) -> String {
         let file_size_val = file_view.file_size().unwrap_or(0);
-        let buf_start = file_view.buffer_offset();
-        let buf_loaded = file_view.buffer_loaded_size() as u64;
-        let buf_capacity = file_view.buffer_capacity() as u64;
+        let badge = self.build_footer_backing_badge();
+        let ram_used = self.engine.slots.total_ram_bytes();
+        let fmt = crate::buffered_file::size::format_size;
 
         if footer_width >= layout_consts::LARGE_LAYOUT_BREAKPOINT as usize {
-            format!(
-                "View: 0x{:08x}-0x{:08x} │ Buf: {}/{} @ 0x{:08x} │ {} ({}%)  ",
-                view_start,
-                view_end,
-                crate::buffered_file::size::format_size(buf_loaded),
-                crate::buffered_file::size::format_size(buf_capacity),
-                buf_start,
-                crate::buffered_file::size::format_size(file_size_val),
-                percentage
-            )
+            format!("{} │ View: 0x{:08x}-0x{:08x} │ RAM: {} │ {} ({}%)  ", badge, view_start, view_end, fmt(ram_used), fmt(file_size_val), percentage)
         } else if footer_width >= layout_consts::MEDIUM_LAYOUT_BREAKPOINT as usize {
-            format!(
-                "0x{:08x}-0x{:08x} │ {} ({}%)  ",
-                view_start,
-                view_end,
-                crate::buffered_file::size::format_size(file_size_val),
-                percentage
-            )
+            format!("{} 0x{:08x}-0x{:08x} │ {} ({}%)  ", badge, view_start, view_end, fmt(file_size_val), percentage)
         } else {
             format!("{}%  ", percentage)
         }
@@ -1917,11 +1954,11 @@ impl<'a> MainView<'a> {
 
 impl<'a> Widget for &MainView<'a> {
     fn render(self, _area: Rect, buf: &mut Buffer) {
-        let file_view = match self.engine.file_view {
-            Some(ref fv) => fv,
+        let file_view = match self.engine.active_view() {
+            Some(fv) => fv,
             None => return,
         };
-        let file_path = self.engine.file_path.as_deref().unwrap_or(std::path::Path::new(""));
+        let file_path = self.engine.active_path().unwrap_or(std::path::Path::new(""));
 
         // Title Bar
         let title = Line::from(format!("{}", file_path.display()).bold());
@@ -2421,7 +2458,7 @@ mod tests {
 
         assert_eq!(app.get_cursor_offset(), 0);
 
-        if let Some(ref mut fv) = app.engine.file_view {
+        if let Some(fv) = app.engine.active_view_mut() {
             fv.resize(8, 4);
         }
 

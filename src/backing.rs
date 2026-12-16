@@ -35,6 +35,18 @@ impl BackingMode {
             _ => None,
         }
     }
+
+    /// Returns true if `Auto` or if this explicit backing mode already matches `kind`.
+    #[inline]
+    pub fn matches_kind(self, kind: BackingKind) -> bool {
+        matches!(
+            (self, kind),
+            (Self::Auto, _)
+                | (Self::Snapshot, BackingKind::HeapSnapshot)
+                | (Self::Mmap, BackingKind::Mmap)
+                | (Self::PagedPread, BackingKind::PagedPread)
+        )
+    }
 }
 
 /// Concrete active backing implementation on an open [`FileBacking`].
@@ -54,6 +66,15 @@ impl BackingKind {
             Self::PagedPread => "pread",
         }
     }
+
+    /// Compact uppercase badge label for TUI footer display.
+    pub fn badge_str(&self) -> &'static str {
+        match self {
+            Self::HeapSnapshot => "HEAP",
+            Self::Mmap => "MMAP",
+            Self::PagedPread => "PREAD",
+        }
+    }
 }
 
 /// Policy configuration controlling Smart Auto selection and explicit CLI memory dials.
@@ -65,6 +86,17 @@ pub struct BackingConfig {
     pub preload: bool,
     pub heap_snapshot_threshold: u64,
     pub available_memory_bytes: u64,
+}
+
+impl BackingConfig {
+    /// Effective global private-RAM budget: explicit `--max-memory` if set,
+    /// otherwise `available_memory_bytes * DEFAULT_MMAP_RAM_FRACTION` (50% of available RAM).
+    #[inline]
+    pub fn effective_memory_budget(&self) -> u64 {
+        self.max_memory_bytes.unwrap_or(
+            ((self.available_memory_bytes as f64) * DEFAULT_MMAP_RAM_FRACTION) as u64,
+        )
+    }
 }
 
 impl Default for BackingConfig {
@@ -151,9 +183,7 @@ pub fn resolve_backing_kind(file_len: u64, config: &BackingConfig) -> BackingKin
             }
         }
         BackingMode::Auto => {
-            let auto_ceiling =
-                (config.available_memory_bytes as f64 * DEFAULT_MMAP_RAM_FRACTION) as u64;
-            let effective_budget = config.max_memory_bytes.unwrap_or(auto_ceiling);
+            let effective_budget = config.effective_memory_budget();
             let snapshot_limit = config.heap_snapshot_threshold.min(effective_budget);
 
             if file_len <= snapshot_limit {
@@ -173,6 +203,7 @@ pub struct FileBacking {
     path: PathBuf,
     inner: BackingInner,
     fingerprint: FileFingerprint,
+    live_fingerprint: FileFingerprint,
     stale: bool,
     ram_bytes: u64,
 }
@@ -211,6 +242,7 @@ impl FileBacking {
             path: path.to_path_buf(),
             inner,
             fingerprint,
+            live_fingerprint: fingerprint,
             stale: false,
             ram_bytes,
         })
@@ -239,8 +271,8 @@ impl FileBacking {
     fn open_mmap(file: File, file_len: u64, preload: bool) -> io::Result<BackingInner> {
         let len_usize = usize::try_from(file_len)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "file exceeds address space"))?;
-        // SAFETY: Read-only mapping; external truncation is guarded by `check_freshness()`
-        // which downgrades `Mmap` to `PagedPread` before slice dereference.
+        // SAFETY: Read-only mapping; external truncation is guarded by `guard_before_read()`
+        // and `check_freshness()`, which downgrade `Mmap` to `PagedPread` before slice dereference.
         let mmap = unsafe { MmapOptions::new().len(len_usize).map(&file)? };
         if preload {
             os_io::advise_warm_file(&file, 0, file_len);
@@ -278,6 +310,12 @@ impl FileBacking {
     #[inline]
     pub fn fingerprint(&self) -> &FileFingerprint {
         &self.fingerprint
+    }
+
+    /// Returns the most recently observed disk [`FileFingerprint`].
+    #[inline]
+    pub fn live_fingerprint(&self) -> &FileFingerprint {
+        &self.live_fingerprint
     }
 
     /// Returns whether external mutation or truncation has been detected.
@@ -331,6 +369,21 @@ impl FileBacking {
         }
     }
 
+    /// Zero-cost read safety guard invoked before viewport dereferences.
+    ///
+    /// For `Mmap`, runs `fstat()` on the open descriptor and downgrades to
+    /// `PagedPread` if externally truncated (preventing `SIGBUS`).
+    /// For `HeapSnapshot` and `PagedPread`, this is a zero-syscall no-op.
+    #[inline]
+    pub fn guard_before_read(&mut self) -> Result<FreshnessStatus> {
+        match self.inner {
+            BackingInner::Mmap { .. } => self.check_freshness(),
+            BackingInner::HeapSnapshot { .. } | BackingInner::PagedPread { .. } => {
+                Ok(FreshnessStatus::Fresh)
+            }
+        }
+    }
+
     /// Compares live file metadata against the captured [`FileFingerprint`].
     ///
     /// If an `Mmap` backing was truncated externally (`current.len < fingerprint.len`),
@@ -346,6 +399,8 @@ impl FileBacking {
                 FileFingerprint::from_metadata(&meta)
             }
         };
+
+        self.live_fingerprint = current;
 
         if current.len < self.fingerprint.len {
             self.stale = true;
@@ -400,6 +455,9 @@ mod tests {
         assert_eq!(BackingKind::HeapSnapshot.as_str(), "snapshot");
         assert_eq!(BackingKind::Mmap.as_str(), "mmap");
         assert_eq!(BackingKind::PagedPread.as_str(), "pread");
+        assert_eq!(BackingKind::HeapSnapshot.badge_str(), "HEAP");
+        assert_eq!(BackingKind::Mmap.badge_str(), "MMAP");
+        assert_eq!(BackingKind::PagedPread.badge_str(), "PREAD");
     }
 
     #[test]
@@ -516,6 +574,48 @@ mod tests {
         assert_eq!(empty.borrow_slice(0, 16), Some(&[][..]));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_guard_before_read_skips_stat_for_heap_snapshot_and_guards_mmap() {
+        let path = std::env::temp_dir().join("hexing_backing_guard_test.bin");
+        {
+            let mut f = File::create(&path).unwrap();
+            f.write_all(&vec![b'A'; 4096]).unwrap();
+        }
+
+        // HeapSnapshot: guard_before_read is a zero-syscall no-op even if path is removed.
+        let snap_cfg = BackingConfig {
+            mode: BackingMode::Snapshot,
+            ..Default::default()
+        };
+        let mut snap = FileBacking::open(&path, &snap_cfg).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(snap.guard_before_read().unwrap(), FreshnessStatus::Fresh);
+        assert!(!snap.is_stale());
+        assert!(snap.check_freshness().is_err());
+
+        // Mmap: guard_before_read still detects truncation and downgrades safely.
+        {
+            let mut f = File::create(&path).unwrap();
+            f.write_all(&vec![b'B'; 4096]).unwrap();
+        }
+        let mmap_cfg = BackingConfig {
+            mode: BackingMode::Mmap,
+            ..Default::default()
+        };
+        let mut mapped = FileBacking::open(&path, &mmap_cfg).unwrap();
+        {
+            let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            f.set_len(64).unwrap();
+        }
+        assert_eq!(
+            mapped.guard_before_read().unwrap(),
+            FreshnessStatus::Truncated { current_len: 64 }
+        );
+        assert_eq!(mapped.backing_kind(), BackingKind::PagedPread);
+
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

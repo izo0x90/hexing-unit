@@ -2,6 +2,7 @@ use std::io::{BufRead, Write};
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::backing::BackingMode;
 use crate::config::{
     DEFAULT_MCP_COLS, DEFAULT_MCP_ROWS, DEFAULT_MCP_SEARCH_CHUNK_SIZE,
     DEFAULT_MCP_SEARCH_MAX_MATCHES, JSONRPC_ERR_INVALID_PARAMS, JSONRPC_ERR_METHOD_NOT_FOUND,
@@ -9,8 +10,15 @@ use crate::config::{
     MCP_PROTOCOL_VERSION_STRUCTURED, MCP_TOON_INSTRUCTIONS, TRANSFORMER_ID_HEX_SYMBOL,
     TRANSFORMER_ID_PLAIN_TEXT,
 };
-use crate::engine::{EngineSignal, EngineStatus, FileEngine};
+use crate::engine::{EngineStatus, FileEngine};
+use crate::mcp_schemas::{
+    core_host_tool_schemas, format_empty_file_info_json, format_open_file_info_json,
+    format_open_file_json, format_slot_metadata_json, is_core_tool_name, parse_optional_pin_id,
+};
 use crate::plugin::{NativePlugin, PluginManager};
+use crate::slots::SlotId;
+
+pub use crate::mcp_schemas::parse_optional_slot_id;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum McpError {
@@ -207,15 +215,25 @@ impl McpViewComponent for PluginMcpView {
 
         let args_json =
             serde_json::to_string(&args).map_err(|e| McpError::InvalidArgs(e.to_string()))?;
-        let bytes = engine
-            .file_view
-            .as_ref()
-            .map(|fv| fv.active_bytes())
-            .unwrap_or(&[]);
+        let slot_id = parse_optional_slot_id(&args)?;
+        let (bytes, cursor_offset) = if let Some(sid) = slot_id {
+            let slot = engine
+                .slots
+                .resolve_target(Some(sid))
+                .map_err(|e| McpError::ExecutionFailed(e.to_string()))?;
+            (slot.active_viewport_bytes(), slot.cursor_offset)
+        } else {
+            let bytes = engine
+                .slots
+                .focus_slot_ref()
+                .map(|slot| slot.active_viewport_bytes())
+                .unwrap_or(&[]);
+            (bytes, engine.cursor_offset)
+        };
 
         let output = self
             .plugin
-            .invoke_tool_with_bytes(bytes, engine.cursor_offset, matched_raw, &args_json)
+            .invoke_tool_with_bytes(bytes, cursor_offset, matched_raw, &args_json)
             .map_err(|e| McpError::ExecutionFailed(e.to_string()))?;
 
         match serde_json::from_str::<serde_json::Value>(&output) {
@@ -286,120 +304,6 @@ fn format_mcp_tool_result(
     result
 }
 
-fn is_core_tool_name(name: &str) -> bool {
-    matches!(
-        name,
-        "read_viewport"
-            | "list_available_views"
-            | "set_view_mode"
-            | "navigate_offset"
-            | "open_file"
-            | "file_info"
-            | "search"
-    )
-}
-
-fn core_navigation_tool_schemas() -> Vec<serde_json::Value> {
-    vec![
-        serde_json::json!({
-            "name": "read_viewport",
-            "description": "Reads the formatted viewport table of the active file around the current cursor position. The column structure and formatting automatically adapt to the active view mode.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "cols": { "type": "integer", "minimum": 1, "description": "Optional column/width override for this read" },
-                    "rows": { "type": "integer", "minimum": 1, "description": "Optional row/height override for this read" }
-                },
-                "additionalProperties": false
-            }
-        }),
-        serde_json::json!({
-            "name": "list_available_views",
-            "description": "Lists all registered built-in and dynamic C-ABI plugin views, returning their unique view_id strings, human-readable names, and format descriptions.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }
-        }),
-        serde_json::json!({
-            "name": "set_view_mode",
-            "description": "Switches the active view mode using a view_id from list_available_views. Dynamically transforms how underlying file bytes are structured and displayed.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "view_id": { "type": "string", "description": "Target view mode identifier (e.g. 'core.hex_symbol', 'core.plain_text', or a C-ABI plugin view_id)" }
-                },
-                "required": ["view_id"],
-                "additionalProperties": false
-            }
-        }),
-        serde_json::json!({
-            "name": "navigate_offset",
-            "description": "Moves the file cursor to a target byte offset, clamping to EOF and optionally returning the rendered viewport in one round-trip.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "offset": { "type": "integer", "minimum": 0, "description": "Absolute byte offset in the file" },
-                    "cols": { "type": "integer", "minimum": 1, "description": "Optional column/width override" },
-                    "rows": { "type": "integer", "minimum": 1, "description": "Optional row/height override" },
-                    "include_viewport": { "type": "boolean", "description": "If true, appends the rendered TOON viewport table to the response" }
-                },
-                "required": ["offset"],
-                "additionalProperties": false
-            }
-        }),
-    ]
-}
-
-fn core_session_tool_schemas() -> Vec<serde_json::Value> {
-    vec![
-        serde_json::json!({
-            "name": "open_file",
-            "description": "Opens a file within the configured workspace boundary, optionally jumping directly to a byte offset.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "path": { "type": "string", "description": "Absolute or workspace-relative file path to open" },
-                    "offset": { "type": "integer", "minimum": 0, "description": "Optional initial byte offset (defaults to 0)" }
-                },
-                "required": ["path"],
-                "additionalProperties": false
-            }
-        }),
-        serde_json::json!({
-            "name": "file_info",
-            "description": "Returns metadata for the current session: open file path, file size, active view, cursor offset, viewport range, buffer capacity, and engine status.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }
-        }),
-        serde_json::json!({
-            "name": "search",
-            "description": "Runs a bounded synchronous text or hex byte-pattern search over the open file, returning match offsets and lengths while updating viewport highlights.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "query": { "type": "string", "description": "Search pattern (regex/text for mode='text', hex bytes like 'DE AD BE EF' or '0xdeadbeef' for mode='hex')" },
-                    "mode": { "type": "string", "enum": ["text", "hex"], "description": "Search interpretation mode: 'text' or 'hex'" },
-                    "start_offset": { "type": "integer", "minimum": 0, "description": "Byte offset to begin searching forward from (defaults to current cursor_offset)" },
-                    "max_matches": { "type": "integer", "minimum": 1, "maximum": MAX_MCP_SEARCH_MATCHES, "default": DEFAULT_MCP_SEARCH_MAX_MATCHES, "description": "Maximum matches to return (capped at 50)" }
-                },
-                "required": ["query", "mode"],
-                "additionalProperties": false
-            }
-        }),
-    ]
-}
-
-fn core_host_tool_schemas() -> Vec<serde_json::Value> {
-    let mut schemas = core_navigation_tool_schemas();
-    schemas.extend(core_session_tool_schemas());
-    schemas
-}
-
 fn normalize_hex_query(raw: &str) -> Result<String, McpError> {
     let preprocessed = raw.replace(r"\x", " ").replace(r"\X", " ");
     let mut digits = String::new();
@@ -468,6 +372,7 @@ fn prepare_search_query(query: &str, mode: &str) -> Result<String, McpError> {
 }
 
 fn format_search_matches_output(
+    slot_id: SlotId,
     query: &str,
     mode: &str,
     start_offset: u64,
@@ -484,6 +389,7 @@ fn format_search_matches_output(
         }));
     }
     serde_json::json!({
+        "slot_id": slot_id.to_string(),
         "query": query,
         "mode": mode,
         "start_offset": start_offset,
@@ -510,7 +416,7 @@ pub fn mcp_agent_stream_request_with_bounds(
     cols: Option<usize>,
     rows: Option<usize>,
 ) -> Option<&str> {
-    engine.file_view.as_ref()?;
+    engine.active_view()?;
     let cols = cols.unwrap_or(DEFAULT_MCP_COLS);
     let rows = rows.unwrap_or(DEFAULT_MCP_ROWS);
     engine.transform_active_view(cols, rows);
@@ -733,32 +639,61 @@ impl McpServer {
         Ok(())
     }
 
-    fn render_formatted_viewport(&mut self, cols: Option<usize>, rows: Option<usize>) -> String {
+    fn sync_active_mcp_view(&mut self) {
+        let engine_view_id = self.engine.transformer.id().to_string();
+        if self.active_view.view_id() != engine_view_id {
+            if let Ok(component) = self.create_mcp_component(&engine_view_id) {
+                self.active_view = component;
+                self.pending_notifications.push(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/tools/list_changed"
+                }));
+            }
+        }
+    }
+
+    fn render_formatted_slot_viewport(
+        &mut self,
+        slot_id: Option<SlotId>,
+        cols: Option<usize>,
+        rows: Option<usize>,
+    ) -> Result<String, McpError> {
+        let eff_cols = cols.unwrap_or(DEFAULT_MCP_COLS);
+        let eff_rows = rows.unwrap_or(DEFAULT_MCP_ROWS);
+        let resolved_id = self
+            .engine
+            .slots
+            .resolve_target(slot_id)
+            .map_err(|e| McpError::ExecutionFailed(e.to_string()))?
+            .id;
+        let (view_id, toon_body, stale) = self
+            .engine
+            .render_slot_agent_view(Some(resolved_id), eff_cols, eff_rows)
+            .map_err(|e| McpError::ExecutionFailed(e.to_string()))?;
         let status_str = format_engine_status(self.engine.status());
-        let view_id = self.engine.transformer.id().to_string();
+        let slot_label = resolved_id.to_string();
+
         self.toon_buf.clear();
         {
             let mut writer = crate::toon::ToonWriter::new(&mut self.toon_buf);
+            writer.write_field_str("slot_id", &slot_label);
             writer.write_field_str("status", &status_str);
             writer.write_field_str("view", &view_id);
+            if stale {
+                writer.write_field_bool("stale", true);
+            }
         }
-        let toon_body =
-            mcp_agent_stream_request_with_bounds(&mut self.engine, cols, rows).unwrap_or("");
-        self.toon_buf.push_str(toon_body);
+        self.toon_buf.push_str(&toon_body);
         let result = self.toon_buf.trim_end_matches('\n').to_string();
         crate::toon::shrink_toon_scratch_if_oversized(&mut self.toon_buf);
-        result
+        Ok(result)
     }
 
     fn tool_read_viewport(&mut self, args: serde_json::Value) -> Result<serde_json::Value, McpError> {
-        if self.engine.file_view.is_none() {
-            return Err(McpError::ExecutionFailed(
-                "No file currently open in engine session".to_string(),
-            ));
-        }
+        let slot_id = parse_optional_slot_id(&args)?;
         let cols = args.get("cols").and_then(|v| v.as_u64()).map(|v| v as usize);
         let rows = args.get("rows").and_then(|v| v.as_u64()).map(|v| v as usize);
-        let formatted = self.render_formatted_viewport(cols, rows);
+        let formatted = self.render_formatted_slot_viewport(slot_id, cols, rows)?;
         Ok(format_mcp_tool_result(formatted, None, false))
     }
 
@@ -774,11 +709,7 @@ impl McpServer {
         }
         let data = serde_json::json!({ "views": views_json });
         let include_structured = self.supports_structured_content();
-        Ok(format_mcp_value_result(
-            data,
-            &mut self.toon_buf,
-            include_structured,
-        ))
+        Ok(format_mcp_value_result(data, &mut self.toon_buf, include_structured))
     }
 
     fn tool_set_view_mode(&mut self, args: serde_json::Value) -> Result<serde_json::Value, McpError> {
@@ -786,34 +717,45 @@ impl McpServer {
             .get("view_id")
             .and_then(|v| v.as_str())
             .ok_or_else(|| McpError::InvalidArgs("Missing view_id parameter".to_string()))?;
+        let slot_id = parse_optional_slot_id(&args)?;
+        let targets_focus = slot_id.is_none() || slot_id == self.engine.slots.focus_id();
 
-        let new_component = self.create_mcp_component(view_id)?;
-        self.plugin_manager
-            .set_active_view(view_id, &mut self.engine)
-            .map_err(|e| McpError::ExecutionFailed(e.to_string()))?;
-        self.active_view = new_component;
+        if targets_focus {
+            let new_component = self.create_mcp_component(view_id)?;
+            self.plugin_manager
+                .set_active_view(view_id, &mut self.engine)
+                .map_err(|e| McpError::ExecutionFailed(e.to_string()))?;
+            self.active_view = new_component;
+            self.pending_notifications.push(serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/tools/list_changed"
+            }));
+        } else if let Some(sid) = slot_id {
+            let transformer = self
+                .plugin_manager
+                .create_transformer(view_id)
+                .map_err(|e| McpError::ExecutionFailed(e.to_string()))?;
+            self.engine
+                .slots
+                .set_slot_transformer(sid, transformer)
+                .map_err(|e| McpError::ExecutionFailed(e.to_string()))?;
+        }
 
-        self.pending_notifications.push(serde_json::json!({
-            "jsonrpc": "2.0",
-            "method": "notifications/tools/list_changed"
-        }));
-
-        let view_tools = self.active_view.tool_schemas();
-        let tool_names: Vec<String> = view_tools
+        let tool_names: Vec<String> = self
+            .active_view
+            .tool_schemas()
             .iter()
             .filter_map(|t| t.get("name").and_then(|n| n.as_str()).map(String::from))
             .collect();
+        let slot_label = slot_id.or(self.engine.slots.focus_id()).map(|id| id.to_string());
         let data = serde_json::json!({
             "status": "ok",
+            "slot_id": slot_label,
             "view_id": view_id,
             "active_view_tools": tool_names,
         });
         let include_structured = self.supports_structured_content();
-        Ok(format_mcp_value_result(
-            data,
-            &mut self.toon_buf,
-            include_structured,
-        ))
+        Ok(format_mcp_value_result(data, &mut self.toon_buf, include_structured))
     }
 
     fn tool_open_file(&mut self, args: serde_json::Value) -> Result<serde_json::Value, McpError> {
@@ -822,77 +764,95 @@ impl McpServer {
             .and_then(|v| v.as_str())
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| McpError::InvalidArgs("Missing or empty path parameter".to_string()))?;
-        let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
+        let offset = args.get("offset").and_then(|v| v.as_u64());
+        let backing_override = match args.get("backing").and_then(|v| v.as_str()) {
+            Some(raw) => Some(
+                BackingMode::parse(raw)
+                    .ok_or_else(|| McpError::InvalidArgs(format!("Invalid backing mode '{}'", raw)))?,
+            ),
+            None => None,
+        };
+        let preload_override = args.get("preload").and_then(|v| v.as_bool());
+        let focus = args.get("focus").and_then(|v| v.as_bool()).unwrap_or(true);
 
-        self.engine
-            .open_file_at_offset(Path::new(path_str), offset)
+        let opened = self
+            .engine
+            .open_slot_with_options(
+                Path::new(path_str),
+                offset,
+                backing_override,
+                preload_override,
+                focus,
+            )
             .map_err(|e| McpError::ExecutionFailed(e.to_string()))?;
+        if opened.focused {
+            self.sync_active_mcp_view();
+        }
 
-        let file_size = self
-            .engine
-            .file_view
-            .as_ref()
-            .and_then(|fv| fv.file_size().ok())
-            .unwrap_or(0);
-
-        let opened_path = self
-            .engine
-            .file_path
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| path_str.to_string());
-        let view_id = self.engine.transformer.id().to_string();
+        let (opened_path, view_id) = match self.engine.slots.resolve_target(Some(opened.slot_id)) {
+            Ok(slot) => {
+                let vid = if opened.focused {
+                    self.engine.transformer.id().to_string()
+                } else {
+                    slot.view_id.clone()
+                };
+                (slot.path.display().to_string(), vid)
+            }
+            Err(_) => (path_str.to_string(), self.engine.transformer.id().to_string()),
+        };
         let status_str = format_engine_status(self.engine.status());
-        let data = serde_json::json!({
-            "status": "ok",
-            "file_path": opened_path,
-            "file_size": file_size,
-            "cursor_offset": self.engine.cursor_offset,
-            "active_view": view_id,
-            "engine_status": status_str,
-        });
+        let data = format_open_file_json(&opened, &opened_path, &view_id, &status_str);
         let include_structured = self.supports_structured_content();
-        Ok(format_mcp_value_result(
-            data,
-            &mut self.toon_buf,
-            include_structured,
-        ))
+        Ok(format_mcp_value_result(data, &mut self.toon_buf, include_structured))
     }
 
-    fn tool_file_info(&mut self) -> Result<serde_json::Value, McpError> {
-        let view_id = self.engine.transformer.id().to_string();
+    fn tool_file_info(&mut self, args: serde_json::Value) -> Result<serde_json::Value, McpError> {
+        let slot_id = parse_optional_slot_id(&args)?;
+        self.engine.sync_focus_slot_metadata();
         let status_str = format_engine_status(self.engine.status());
         let workspace_root = self.engine.workspace_root.display().to_string();
-        let file_path = self.engine.file_path.as_ref().map(|p| p.display().to_string());
-        let (file_open, file_size, vp_start, vp_end, buf_cap) = match self.engine.file_view.as_ref()
-        {
-            Some(fv) => (
-                true,
-                fv.file_size().ok(),
-                Some(fv.viewport_start_offset()),
-                Some(fv.viewport_end_offset()),
-                fv.buffer_capacity(),
-            ),
-            None => (false, None, None, None, self.engine.retained_capacity),
-        };
-        let data = serde_json::json!({
-            "file_open": file_open,
-            "file_path": file_path,
-            "workspace_root": workspace_root,
-            "file_size": file_size,
-            "active_view": view_id,
-            "cursor_offset": self.engine.cursor_offset,
-            "viewport_start": vp_start,
-            "viewport_end": vp_end,
-            "buffer_capacity": buf_cap,
-            "status": status_str,
-        });
         let include_structured = self.supports_structured_content();
-        Ok(format_mcp_value_result(
-            data,
-            &mut self.toon_buf,
-            include_structured,
-        ))
+
+        if slot_id.is_none() && self.engine.slots.focus_id().is_none() {
+            let data = format_empty_file_info_json(
+                &workspace_root,
+                self.engine.transformer.id(),
+                self.engine.cursor_offset,
+                self.engine.retained_capacity,
+                &status_str,
+            );
+            return Ok(format_mcp_value_result(data, &mut self.toon_buf, include_structured));
+        }
+
+        let is_focus = slot_id.is_none() || slot_id == self.engine.slots.focus_id();
+        let slot = self
+            .engine
+            .slots
+            .resolve_target_mut(slot_id)
+            .map_err(|e| McpError::ExecutionFailed(e.to_string()))?;
+        let _ = slot.check_freshness();
+        let summary = slot.summary(is_focus);
+        let data = format_open_file_info_json(
+            &summary,
+            &workspace_root,
+            slot.view.viewport_start_offset(),
+            slot.view.viewport_end_offset(),
+            slot.view.buffer_capacity(),
+            &status_str,
+        );
+        Ok(format_mcp_value_result(data, &mut self.toon_buf, include_structured))
+    }
+
+    fn store_slot_search_matches(&mut self, resolved_id: SlotId, matches: &[crate::search::GrepMatch]) {
+        let active_idx = if matches.is_empty() { None } else { Some(0) };
+        if Some(resolved_id) == self.engine.slots.focus_id() {
+            self.engine.grep_state.matches = matches.to_vec();
+            self.engine.grep_state.active_match_index = active_idx;
+            self.engine.is_dirty = true;
+        } else if let Ok(slot) = self.engine.slots.resolve_target_mut(Some(resolved_id)) {
+            slot.grep_state.matches = matches.to_vec();
+            slot.grep_state.active_match_index = active_idx;
+        }
     }
 
     fn tool_search(&mut self, args: serde_json::Value) -> Result<serde_json::Value, McpError> {
@@ -905,14 +865,23 @@ impl McpServer {
             .and_then(|v| v.as_str())
             .ok_or_else(|| McpError::InvalidArgs("Missing mode parameter".to_string()))?;
         let effective_query = prepare_search_query(query, mode)?;
+        let slot_id = parse_optional_slot_id(&args)?;
 
-        if self.engine.file_view.is_none() {
-            return Err(McpError::ExecutionFailed(
-                "No file currently open in engine session".to_string(),
-            ));
-        }
-
-        let start_offset = args.get("start_offset").and_then(|v| v.as_u64()).unwrap_or(self.engine.cursor_offset);
+        let slot = self
+            .engine
+            .slots
+            .resolve_target(slot_id)
+            .map_err(|e| McpError::ExecutionFailed(e.to_string()))?;
+        let resolved_id = slot.id;
+        let default_offset = if Some(resolved_id) == self.engine.slots.focus_id() {
+            self.engine.cursor_offset
+        } else {
+            slot.cursor_offset
+        };
+        let start_offset = args
+            .get("start_offset")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(default_offset);
         let max_matches = args
             .get("max_matches")
             .and_then(|v| v.as_u64())
@@ -921,7 +890,8 @@ impl McpServer {
 
         let result = self
             .engine
-            .search_sync(
+            .search_slot_sync(
+                Some(resolved_id),
                 effective_query,
                 start_offset,
                 max_matches.saturating_mul(2),
@@ -936,18 +906,18 @@ impl McpServer {
             .collect();
         let truncated = result.has_more_forward || filtered.len() > max_matches;
         filtered.truncate(max_matches);
+        self.store_slot_search_matches(resolved_id, &filtered);
 
-        self.engine.grep_state.matches = filtered.clone();
-        self.engine.grep_state.active_match_index = if filtered.is_empty() { None } else { Some(0) };
-        self.engine.is_dirty = true;
-
-        let data = format_search_matches_output(query, mode, start_offset, truncated, &filtered);
+        let data = format_search_matches_output(
+            resolved_id,
+            query,
+            mode,
+            start_offset,
+            truncated,
+            &filtered,
+        );
         let include_structured = self.supports_structured_content();
-        Ok(format_mcp_value_result(
-            data,
-            &mut self.toon_buf,
-            include_structured,
-        ))
+        Ok(format_mcp_value_result(data, &mut self.toon_buf, include_structured))
     }
 
     fn tool_navigate_offset(
@@ -958,37 +928,151 @@ impl McpServer {
             .get("offset")
             .and_then(|v| v.as_u64())
             .ok_or_else(|| McpError::InvalidArgs("Missing or invalid offset parameter".to_string()))?;
-        let file_len = self
+        let slot_id = parse_optional_slot_id(&args)?;
+        let cols = args
+            .get("cols")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(DEFAULT_MCP_COLS);
+        let rows = args
+            .get("rows")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(DEFAULT_MCP_ROWS);
+        let include_viewport = args
+            .get("include_viewport")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let resolved_id = self
             .engine
-            .file_view
-            .as_ref()
-            .ok_or_else(|| {
-                McpError::ExecutionFailed("No file currently open in engine session".to_string())
-            })?
-            .file_size()
-            .map_err(|e| McpError::ExecutionFailed(e.to_string()))?;
-        let cols = args.get("cols").and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(DEFAULT_MCP_COLS);
-        let rows = args.get("rows").and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(DEFAULT_MCP_ROWS);
-        let include_viewport = args.get("include_viewport").and_then(|v| v.as_bool()).unwrap_or(false);
-
-        self.engine
-            .handle_signal(EngineSignal::JumpToOffset(offset), cols, rows)
+            .slots
+            .resolve_target(slot_id)
+            .map_err(|e| McpError::ExecutionFailed(e.to_string()))?
+            .id;
+        let (cursor_offset, file_len, clamped) = self
+            .engine
+            .navigate_slot_offset(Some(resolved_id), offset, cols, rows)
             .map_err(|e| McpError::ExecutionFailed(e.to_string()))?;
 
-        let clamped = self.engine.cursor_offset != offset;
         let data = serde_json::json!({
             "status": "ok",
-            "cursor_offset": self.engine.cursor_offset,
+            "slot_id": resolved_id.to_string(),
+            "cursor_offset": cursor_offset,
             "file_size": file_len,
             "clamped": clamped,
         });
         let include_structured = self.supports_structured_content();
         let mut result = format_mcp_value_result(data, &mut self.toon_buf, include_structured);
         if include_viewport {
-            let vp = self.render_formatted_viewport(Some(cols), Some(rows));
+            let vp = self.render_formatted_slot_viewport(Some(resolved_id), Some(cols), Some(rows))?;
             append_indented_toon_section(&mut result, "viewport", &vp);
         }
         Ok(result)
+    }
+
+    fn tool_list_slots(&mut self) -> Result<serde_json::Value, McpError> {
+        self.engine.sync_focus_slot_metadata();
+        let slots_meta = self.engine.slots.list_slots();
+        let slots_json: Vec<serde_json::Value> = slots_meta
+            .iter()
+            .map(format_slot_metadata_json)
+            .collect();
+        let focus_slot_id = self.engine.slots.focus_id().map(|id| id.to_string());
+        let data = serde_json::json!({
+            "focus_slot_id": focus_slot_id,
+            "slot_count": slots_meta.len(),
+            "total_ram_bytes": self.engine.slots.total_ram_bytes(),
+            "memory_budget_bytes": self.engine.slots.memory_budget(),
+            "slots": slots_json,
+        });
+        let include_structured = self.supports_structured_content();
+        Ok(format_mcp_value_result(data, &mut self.toon_buf, include_structured))
+    }
+
+    fn tool_close_slot(&mut self, args: serde_json::Value) -> Result<serde_json::Value, McpError> {
+        let target_id = parse_optional_slot_id(&args)?
+            .or(self.engine.slots.focus_id())
+            .ok_or_else(|| {
+                McpError::ExecutionFailed("No file currently open in engine session".to_string())
+            })?;
+        let new_focus = self
+            .engine
+            .close_slot(target_id)
+            .map_err(|e| McpError::ExecutionFailed(e.to_string()))?;
+        self.sync_active_mcp_view();
+        let data = serde_json::json!({
+            "status": "ok",
+            "closed_slot_id": target_id.to_string(),
+            "focus_slot_id": new_focus.map(|id| id.to_string()),
+            "open_slots": self.engine.slots.len(),
+        });
+        let include_structured = self.supports_structured_content();
+        Ok(format_mcp_value_result(data, &mut self.toon_buf, include_structured))
+    }
+
+    fn tool_pin_region(&mut self, args: serde_json::Value) -> Result<serde_json::Value, McpError> {
+        let slot_id = parse_optional_slot_id(&args)?;
+        let offset = args
+            .get("offset")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| McpError::InvalidArgs("Missing or invalid offset parameter".to_string()))?;
+        let len = args
+            .get("len")
+            .and_then(|v| v.as_u64())
+            .and_then(|v| usize::try_from(v).ok())
+            .filter(|&v| v > 0)
+            .ok_or_else(|| McpError::InvalidArgs("Missing or invalid len parameter (must be >= 1)".to_string()))?;
+        let label = args.get("label").and_then(|v| v.as_str()).map(String::from);
+
+        let resolved_id = self
+            .engine
+            .slots
+            .resolve_target(slot_id)
+            .map_err(|e| McpError::ExecutionFailed(e.to_string()))?
+            .id;
+        let pin = self
+            .engine
+            .slots
+            .pin_region(Some(resolved_id), offset, len, label)
+            .map_err(|e| McpError::ExecutionFailed(e.to_string()))?;
+        let data = serde_json::json!({
+            "status": "ok",
+            "slot_id": resolved_id.to_string(),
+            "pin_id": pin.id.to_string(),
+            "offset": pin.offset,
+            "len": pin.len,
+            "label": pin.label,
+            "stale": pin.stale,
+            "total_ram_bytes": self.engine.slots.total_ram_bytes(),
+            "memory_budget_bytes": self.engine.slots.memory_budget(),
+        });
+        let include_structured = self.supports_structured_content();
+        Ok(format_mcp_value_result(data, &mut self.toon_buf, include_structured))
+    }
+
+    fn tool_unpin_region(&mut self, args: serde_json::Value) -> Result<serde_json::Value, McpError> {
+        let slot_id = parse_optional_slot_id(&args)?;
+        let pin_id = parse_optional_pin_id(&args)?;
+        let resolved_id = self
+            .engine
+            .slots
+            .resolve_target(slot_id)
+            .map_err(|e| McpError::ExecutionFailed(e.to_string()))?
+            .id;
+        let removed_count = self
+            .engine
+            .slots
+            .unpin_region(Some(resolved_id), pin_id)
+            .map_err(|e| McpError::ExecutionFailed(e.to_string()))?;
+        let data = serde_json::json!({
+            "status": "ok",
+            "slot_id": resolved_id.to_string(),
+            "removed_count": removed_count,
+            "total_ram_bytes": self.engine.slots.total_ram_bytes(),
+        });
+        let include_structured = self.supports_structured_content();
+        Ok(format_mcp_value_result(data, &mut self.toon_buf, include_structured))
     }
 
     pub fn handle_tool_call(
@@ -1002,10 +1086,13 @@ impl McpServer {
             "set_view_mode" => self.tool_set_view_mode(args),
             "navigate_offset" => self.tool_navigate_offset(args),
             "open_file" => self.tool_open_file(args),
-            "file_info" => self.tool_file_info(),
+            "file_info" => self.tool_file_info(args),
             "search" => self.tool_search(args),
+            "list_slots" => self.tool_list_slots(),
+            "close_slot" => self.tool_close_slot(args),
+            "pin_region" => self.tool_pin_region(args),
+            "unpin_region" => self.tool_unpin_region(args),
             _ => self.active_view.invoke_tool(&self.engine, tool_name, args),
         }
     }
 }
-

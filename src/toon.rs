@@ -44,6 +44,13 @@ impl<'a> ToonWriter<'a> {
         self.out.push('\n');
     }
 
+    /// Writes a TOON v4.4 boolean field line (`key: true|false\n`).
+    pub fn write_field_bool(&mut self, key: &str, value: bool) {
+        self.write_indent();
+        self.write_key(key);
+        self.out.push_str(if value { ": true\n" } else { ": false\n" });
+    }
+
     /// Writes a TOON v4.4 tab-delimited tabular array header (`key[N\t]{c1\tc2}:\n`).
     pub fn write_table_header(&mut self, key: &str, row_count: usize, columns: &[&str]) {
         self.write_indent();

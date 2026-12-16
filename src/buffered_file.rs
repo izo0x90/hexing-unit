@@ -428,6 +428,43 @@ impl BufferedFileView {
         }
     }
 
+    #[inline]
+    pub fn backing_mut(&mut self) -> Option<&mut crate::backing::FileBacking> {
+        match &mut self.source {
+            ViewBacking::Legacy(_) => None,
+            ViewBacking::Backing { backing, .. } => Some(backing),
+        }
+    }
+
+    /// Updates viewport byte capacity (`cols * rows`) without triggering backing I/O.
+    #[inline]
+    pub fn set_view_dimensions_no_io(&mut self, cols: usize, rows: usize) {
+        self.size = cols * rows;
+    }
+
+    /// Populates viewport metadata/scratch directly from a pre-loaded private RAM slice
+    /// (such as a covering `PinnedRegion`), bypassing backing `pread` and `stat` syscalls.
+    pub fn sync_viewport_from_slice(&mut self, offset: u64, slice: &[u8]) {
+        let ViewBacking::Backing {
+            backing,
+            viewport_offset,
+            viewport_scratch,
+            viewport_len,
+        } = &mut self.source
+        else {
+            return;
+        };
+        let count = slice.len().min(self.size);
+        *viewport_offset = offset;
+        if backing.borrow_slice(offset, count).is_none() {
+            viewport_scratch.resize(count, 0);
+            if count > 0 {
+                viewport_scratch[..count].copy_from_slice(&slice[..count]);
+            }
+        }
+        *viewport_len = count;
+    }
+
     fn refresh_backing_viewport(&mut self) -> Result<()> {
         let ViewBacking::Backing {
             backing,
@@ -439,7 +476,7 @@ impl BufferedFileView {
             return Ok(());
         };
 
-        let _ = backing.check_freshness();
+        let _ = backing.guard_before_read();
         let file_len = backing.file_size();
         let max_start = file_len.saturating_sub(self.size as u64);
         if *viewport_offset > max_start {

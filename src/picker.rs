@@ -30,6 +30,7 @@ pub enum PickerItem {
         id: String,
         name: String,
     },
+    Slot(crate::slots::SlotMetadata),
 }
 
 impl PickerItem {
@@ -39,6 +40,7 @@ impl PickerItem {
             PickerItem::File { path, .. } => Some(base_dir.join(path)),
             PickerItem::GrepMatch(m) => Some(m.file_path.clone()),
             PickerItem::View { .. } => None,
+            PickerItem::Slot(meta) => Some(meta.path.clone()),
         }
     }
 
@@ -77,13 +79,32 @@ impl PickerItem {
             PickerItem::View { id, name } => {
                 format!("{} ({})", name, id)
             }
+            PickerItem::Slot(meta) => {
+                let focus_mark = if meta.focused { "*" } else { " " };
+                let stale_mark = if meta.stale { " [STALE]" } else { "" };
+                let file_name = meta
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(String::from)
+                    .unwrap_or_else(|| meta.path.display().to_string());
+                format!(
+                    "{}[{}] [{}]{} {} @ 0x{:08x}",
+                    focus_mark,
+                    meta.id,
+                    meta.backing.badge_str(),
+                    stale_mark,
+                    file_name,
+                    meta.cursor_offset
+                )
+            }
         }
     }
 
     /// Returns the exact byte boundaries to highlight inside the live preview pane.
     pub fn highlight_range(&self) -> Option<(u64, u64)> {
         match self {
-            PickerItem::File { .. } | PickerItem::View { .. } => None,
+            PickerItem::File { .. } | PickerItem::View { .. } | PickerItem::Slot(_) => None,
             PickerItem::GrepMatch(m) => Some((m.start, m.end)),
         }
     }
@@ -106,6 +127,7 @@ pub enum PickerMode {
     FileSearch,
     GrepMatches,
     ViewSwitcher,
+    SlotSwitcher,
 }
 
 pub struct PickerComponent {
@@ -225,6 +247,30 @@ impl PickerComponent {
         }
     }
 
+    pub fn new_slot_switcher(
+        slots: Vec<crate::slots::SlotMetadata>,
+        transformer: Box<dyn ViewTransformer>,
+        config: &PickerConfig,
+    ) -> Self {
+        let items: Vec<PickerItem> = slots.into_iter().map(PickerItem::Slot).collect();
+        Self {
+            query: String::new(),
+            cursor: 0,
+            items: items.clone(),
+            all_items: items,
+            mode: PickerMode::SlotSwitcher,
+            active: true,
+            preview_mode: PreviewMode::default(),
+            preview_path: None,
+            preview_view: None,
+            preview_transformer: transformer,
+            file_picker: None,
+            has_more_backward: false,
+            has_more_forward: false,
+            config: config.clone(),
+        }
+    }
+
     pub fn update_search(&mut self) {
         if self.mode == PickerMode::FileSearch {
             if let Some(ref shared_picker) = self.file_picker
@@ -323,6 +369,7 @@ impl PickerComponent {
 
         let load_offset = match selected_item {
             PickerItem::GrepMatch(m) => m.start.saturating_sub(self.config.preview_context_offset),
+            PickerItem::Slot(meta) => meta.cursor_offset,
             _ => 0,
         };
 
@@ -430,6 +477,7 @@ impl PickerComponent {
             PickerMode::FileSearch => "Search Files",
             PickerMode::GrepMatches => "Matches Query",
             PickerMode::ViewSwitcher => "Switch View Mode",
+            PickerMode::SlotSwitcher => "Switch Open Slot",
         };
         let input_block = Block::bordered()
             .title(search_title)
@@ -455,6 +503,7 @@ impl PickerComponent {
                 format!("Matches ({})", actual_matches)
             }
             PickerMode::ViewSwitcher => format!("Available Views ({})", self.items.len()),
+            PickerMode::SlotSwitcher => format!("Open Slots ({})", self.items.len()),
         };
         let results_block = Block::bordered()
             .title(results_title)
@@ -687,6 +736,10 @@ impl PickerComponent {
             }
             PickerItem::View { id, .. } => {
                 ctx.emit(AppSignal::SelectView(id.clone()));
+                ctx.emit(AppSignal::PopLayer);
+            }
+            PickerItem::Slot(meta) => {
+                ctx.emit(AppSignal::FocusSlot(meta.id));
                 ctx.emit(AppSignal::PopLayer);
             }
         }

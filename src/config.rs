@@ -110,6 +110,7 @@ pub const DEFAULT_VIEWPORT_SCRATCH_CAPACITY: usize = 64 * BYTES_PER_KB as usize;
 pub const DEFAULT_MMAP_RAM_FRACTION: f64 = 0.50;
 pub const DEFAULT_MAX_MEMORY_FALLBACK: u64 = 256 * BYTES_PER_MB;
 pub const DEFAULT_RDADVISE_MAX_CHUNK: usize = 512 * BYTES_PER_MB as usize;
+pub const DEFAULT_MAX_OPEN_SLOTS: usize = 32;
 pub const TOON_VIEWPORT_HEADER_RESERVE_BYTES: usize = 512;
 pub const TOON_MAX_VIEWPORT_PANES: usize = 16;
 pub const TOON_SCRATCH_MAX_RETAIN_BYTES: usize = BYTES_PER_MB as usize;
@@ -315,6 +316,10 @@ pub enum AppAction {
     ToggleMatchesPicker,
     JumpToBufferTop,
     JumpToBufferBottom,
+    NextSlot,
+    PrevSlot,
+    ToggleSlotSwitcher,
+    CloseSlot,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -546,6 +551,10 @@ fn populate_normal_action_keys(
     );
     map.insert((n, vec![(KeyCode::Char('c'), KeyModifiers::CONTROL)]), AppAction::CancelSearch);
     map.insert((n, vec![(KeyCode::Esc, KeyModifiers::NONE)]), AppAction::DismissFinder);
+    map.insert((n, vec![(KeyCode::Char(']'), KeyModifiers::NONE), (KeyCode::Char('s'), KeyModifiers::NONE)]), AppAction::NextSlot);
+    map.insert((n, vec![(KeyCode::Char('['), KeyModifiers::NONE), (KeyCode::Char('s'), KeyModifiers::NONE)]), AppAction::PrevSlot);
+    map.insert((n, vec![(KeyCode::Char('g'), KeyModifiers::NONE), (KeyCode::Char('s'), KeyModifiers::NONE)]), AppAction::ToggleSlotSwitcher);
+    map.insert((n, vec![(KeyCode::Char('g'), KeyModifiers::NONE), (KeyCode::Char('x'), KeyModifiers::NONE)]), AppAction::CloseSlot);
 }
 
 #[allow(clippy::type_complexity)]
@@ -776,6 +785,10 @@ impl KeyBindings {
             "ToggleMatchesPicker" => Some(AppAction::ToggleMatchesPicker),
             "JumpToBufferTop" => Some(AppAction::JumpToBufferTop),
             "JumpToBufferBottom" => Some(AppAction::JumpToBufferBottom),
+            "NextSlot" => Some(AppAction::NextSlot),
+            "PrevSlot" => Some(AppAction::PrevSlot),
+            "ToggleSlotSwitcher" => Some(AppAction::ToggleSlotSwitcher),
+            "CloseSlot" => Some(AppAction::CloseSlot),
             _ => None,
         }
     }
@@ -877,6 +890,10 @@ impl AppAction {
             AppAction::ToggleMatchesPicker => "Toggle Matches Picker",
             AppAction::JumpToBufferTop => "Jump to Top of Active Loaded Buffer",
             AppAction::JumpToBufferBottom => "Jump to Bottom of Active Loaded Buffer",
+            AppAction::NextSlot => "Switch to Next Open Slot",
+            AppAction::PrevSlot => "Switch to Previous Open Slot",
+            AppAction::ToggleSlotSwitcher => "Open Slot Switcher",
+            AppAction::CloseSlot => "Close Active Slot",
         }
     }
 }

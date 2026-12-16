@@ -155,7 +155,7 @@ fn test_mcp_agent_stream_request_behavior() {
     let toon = mcp_agent_stream_request(&mut engine).unwrap().to_string();
 
     assert_eq!(
-        engine.file_view.as_ref().unwrap().view_size(),
+        engine.active_view().unwrap().view_size(),
         expected_cols * DEFAULT_MCP_ROWS
     );
     assert!(toon.starts_with("start_offset: "));
@@ -475,9 +475,9 @@ fn test_dynamic_plugin_mcp_view_tools_list_changed_and_live_bytes() {
     // 8 requests + 2 notifications/tools/list_changed = 10 JSON-RPC messages
     assert_eq!(responses.len(), 10);
 
-    // Before switching: 7 core tools, no plugin tool
+    // Before switching: 11 core tools, no plugin tool
     let tools_before = responses[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools_before.len(), 7);
+    assert_eq!(tools_before.len(), 11);
     assert!(!tools_before
         .iter()
         .any(|t| t["name"] == "com_acme_elf__decode_header"));
@@ -497,7 +497,7 @@ fn test_dynamic_plugin_mcp_view_tools_list_changed_and_live_bytes() {
 
     // tools/list after switching (idx 5) includes namespaced plugin tool
     let tools_after = responses[5]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools_after.len(), 8);
+    assert_eq!(tools_after.len(), 12);
     assert!(tools_after
         .iter()
         .any(|t| t["name"] == "com_acme_elf__decode_header"));
@@ -513,7 +513,7 @@ fn test_dynamic_plugin_mcp_view_tools_list_changed_and_live_bytes() {
     // Switching back emits notification (idx 8) and removes plugin tool from tools/list (idx 9)
     assert_eq!(responses[8]["method"], "notifications/tools/list_changed");
     let tools_restored = responses[9]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools_restored.len(), 7);
+    assert_eq!(tools_restored.len(), 11);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -705,4 +705,137 @@ fn test_core_agent_tools_open_file_file_info_search_and_navigate_offset() {
 
     let _ = inside_file;
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_mcp_multi_slot_ambient_isolation_and_pin_region() {
+    let dir = create_temp_dir("hexing_mcp_multislot_pins");
+    let file_a = create_temp_test_file(&dir, "alpha.bin", b"ALPHA_HEADER_0123456789_ALPHA_TAIL");
+    let file_b = create_temp_test_file(&dir, "beta.bin", b"BETA_PAYLOAD_DEADBEEF_BETA_MARKER_END");
+
+    let engine = FileEngine::new(dir.clone(), 64 * 1024);
+    let mut server = McpServer::new(engine, PluginManager::new());
+
+    // 1. tools/list advertises all 4 new slot/pin tools
+    let names: Vec<String> = server
+        .tool_schemas()
+        .iter()
+        .filter_map(|t| t["name"].as_str().map(String::from))
+        .collect();
+    for expected in ["list_slots", "close_slot", "pin_region", "unpin_region"] {
+        assert!(names.contains(&expected.to_string()), "Missing tool {}", expected);
+    }
+
+    // 2. Open s1 (Focus) and s2 (Ambient, explicit PagedPread)
+    let open1 = server
+        .handle_tool_call(
+            "open_file",
+            serde_json::json!({ "path": "alpha.bin", "offset": 6, "focus": true }),
+        )
+        .unwrap();
+    let d1: serde_json::Value =
+        toon_format::decode_default(open1["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(d1["slot_id"], "s1");
+    assert_eq!(d1["focused"], true);
+    assert_eq!(d1["cursor_offset"], 6);
+
+    let open2 = server
+        .handle_tool_call(
+            "open_file",
+            serde_json::json!({ "path": "beta.bin", "backing": "pread", "focus": false }),
+        )
+        .unwrap();
+    let d2: serde_json::Value =
+        toon_format::decode_default(open2["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(d2["slot_id"], "s2");
+    assert_eq!(d2["focused"], false);
+    assert_eq!(d2["backing"], "pread");
+
+    // 3. Ambient set_view_mode, navigate_offset, search, read_viewport on s2 leave Focus s1 untouched
+    let _ = server
+        .handle_tool_call(
+            "set_view_mode",
+            serde_json::json!({ "slot_id": "s2", "view_id": "core.plain_text" }),
+        )
+        .unwrap();
+    assert_eq!(server.engine.transformer.id(), "core.hex_symbol");
+
+    let nav2 = server
+        .handle_tool_call(
+            "navigate_offset",
+            serde_json::json!({ "slot_id": "s2", "offset": 13, "cols": 16, "rows": 2, "include_viewport": true }),
+        )
+        .unwrap();
+    let nav2_dec: serde_json::Value =
+        toon_format::decode_default(nav2["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(nav2_dec["slot_id"], "s2");
+    assert_eq!(nav2_dec["cursor_offset"], 13);
+    assert_eq!(nav2_dec["viewport"]["view"], "core.plain_text");
+    assert_eq!(server.engine.cursor_offset, 6);
+
+    let search2 = server
+        .handle_tool_call(
+            "search",
+            serde_json::json!({ "slot_id": "s2", "query": "MARKER", "mode": "text", "start_offset": 0 }),
+        )
+        .unwrap();
+    let search2_dec: serde_json::Value =
+        toon_format::decode_default(search2["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(search2_dec["slot_id"], "s2");
+    assert_eq!(search2_dec["match_count"], 1);
+    assert!(server.engine.grep_state.matches.is_empty());
+
+    // 4. pin_region on s2 (PagedPread) copies slice into private RAM & reports via list_slots / file_info
+    let pin_res = server
+        .handle_tool_call(
+            "pin_region",
+            serde_json::json!({ "slot_id": "s2", "offset": 13, "len": 8, "label": "magic" }),
+        )
+        .unwrap();
+    let pin_dec: serde_json::Value =
+        toon_format::decode_default(pin_res["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(pin_dec["slot_id"], "s2");
+    assert_eq!(pin_dec["pin_id"], "p1");
+    assert_eq!(pin_dec["len"], 8);
+
+    let list_res = server.handle_tool_call("list_slots", serde_json::json!({})).unwrap();
+    let list_dec: serde_json::Value =
+        toon_format::decode_default(list_res["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(list_dec["focus_slot_id"], "s1");
+    assert_eq!(list_dec["slot_count"], 2);
+    assert_eq!(list_dec["slots"].as_array().unwrap().len(), 2);
+
+    // 5. Mutate beta.bin on disk -> file_info(s2) flags stale, unpin_region releases RAM
+    std::fs::write(&file_b, b"OVERWRITTEN_CONTENT_FOR_STALE_DETECTION_TEST").unwrap();
+    let info2 = server
+        .handle_tool_call("file_info", serde_json::json!({ "slot_id": "s2" }))
+        .unwrap();
+    let info2_dec: serde_json::Value =
+        toon_format::decode_default(info2["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(info2_dec["stale"], true);
+    assert_eq!(info2_dec["pinned_bytes"], 8);
+
+    let unpin_res = server
+        .handle_tool_call(
+            "unpin_region",
+            serde_json::json!({ "slot_id": "s2", "pin_id": "p1" }),
+        )
+        .unwrap();
+    let unpin_dec: serde_json::Value =
+        toon_format::decode_default(unpin_res["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(unpin_dec["removed_count"], 1);
+
+    // 6. close_slot on s1 promotes s2 to Focus and syncs its PlainText view
+    let close1 = server
+        .handle_tool_call("close_slot", serde_json::json!({ "slot_id": "s1" }))
+        .unwrap();
+    let close1_dec: serde_json::Value =
+        toon_format::decode_default(close1["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(close1_dec["closed_slot_id"], "s1");
+    assert_eq!(close1_dec["focus_slot_id"], "s2");
+    assert_eq!(close1_dec["open_slots"], 1);
+    assert_eq!(server.engine.transformer.id(), "core.plain_text");
+
+    let _ = file_a;
+    let _ = std::fs::remove_dir_all(&dir);
 }
