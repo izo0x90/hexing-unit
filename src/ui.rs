@@ -972,16 +972,16 @@ impl UIApp {
             return;
         }
         let view_id = self.engine.transformer.id().to_string();
-        let layer = match self.create_view_component(&view_id) {
-            Ok(component) => AppLayer::View(LayerView::new(component)),
-            Err(_) => Self::create_layer_view_for_mode(self.engine.view_mode),
-        };
-        self.replace_base_layer(layer);
         let cols = self
             .cached_layout
             .as_ref()
             .map(|l| l.cols)
             .unwrap_or(layout_consts::DEFAULT_LAYOUT_COLS);
+        let layer = match self.create_view_component(&view_id) {
+            Ok(component) => AppLayer::View(LayerView::new(component)),
+            Err(_) => Self::create_layer_view_for_mode(self.engine.view_mode),
+        };
+        self.replace_base_layer(layer);
         self.sync_hex_cursor(cols);
     }
 
@@ -1122,6 +1122,11 @@ impl UIApp {
                 self.engine.is_dirty = true;
             }
             AppSignal::SelectView(view_id) => {
+                let cols = self
+                    .cached_layout
+                    .as_ref()
+                    .map(|l| l.cols)
+                    .unwrap_or(layout_consts::DEFAULT_LAYOUT_COLS);
                 match self
                     .plugin_manager
                     .set_active_view(&view_id, &mut self.engine)
@@ -1129,6 +1134,7 @@ impl UIApp {
                 {
                     Ok(component) => {
                         self.replace_base_layer(AppLayer::View(LayerView::new(component)));
+                        self.sync_hex_cursor(cols);
                     }
                     Err(e) => {
                         self.engine
@@ -1489,40 +1495,54 @@ impl UIApp {
         }
     }
 
+    fn toggle_picker_layer<F>(&mut self, signals: &mut Vec<AppSignal>, build: F)
+    where
+        F: FnOnce(&mut Self) -> crate::picker::PickerComponent,
+    {
+        if self.layers.iter().any(|l| matches!(l, AppLayer::FuzzyFinder(_))) {
+            signals.push(AppSignal::PopLayer);
+            return;
+        }
+        let picker = build(self).with_workspace_boundary(
+            self.engine.workspace_root.clone(),
+            self.engine.enforce_workspace_boundary,
+        );
+        signals.push(AppSignal::PushLayer(AppLayer::FuzzyFinder(Box::new(picker))));
+    }
+
     fn handle_global_unconsumed_action(&mut self, action: &AppAction, cols: usize, signals: &mut Vec<AppSignal>) {
         match action {
-            AppAction::ToggleFuzzyFinder => {
-                let has_picker = self.layers.iter().any(|l| matches!(l, AppLayer::FuzzyFinder(_)));
-                if has_picker {
-                    signals.push(AppSignal::PopLayer);
-                } else {
-                    let mut finder = crate::picker::PickerComponent::new_file_search(
-                        self.engine.shared_picker.clone(),
-                        self.engine.transformer.clone_box(),
-                        &self.config.picker,
-                    );
-                    finder.active = true;
-                    finder.update_search();
-                    finder.update_preview(cols);
-                    signals.push(AppSignal::PushLayer(AppLayer::FuzzyFinder(Box::new(finder))));
-                }
-            }
-            AppAction::ToggleMatchesPicker => {
-                let has_picker = self.layers.iter().any(|l| matches!(l, AppLayer::FuzzyFinder(_)));
-                if has_picker {
-                    signals.push(AppSignal::PopLayer);
-                } else {
-                    let picker = crate::picker::PickerComponent::new_grep_matches(
-                        self.engine.grep_state.matches.clone(),
-                        self.engine.grep_state.query.clone(),
-                        self.engine.grep_state.has_more_backward,
-                        self.engine.grep_state.has_more_forward,
-                        self.engine.transformer.clone_box(),
-                        &self.config.picker,
-                    );
-                    signals.push(AppSignal::PushLayer(AppLayer::FuzzyFinder(Box::new(picker))));
-                }
-            }
+            AppAction::ToggleFuzzyFinder => self.toggle_picker_layer(signals, |app| {
+                let mut finder = crate::picker::PickerComponent::new_file_search(
+                    app.engine.shared_picker.clone(),
+                    app.engine.transformer.clone_box(),
+                    &app.config.picker,
+                );
+                finder.active = true;
+                finder.update_search();
+                finder.update_preview(cols);
+                finder
+            }),
+            AppAction::ToggleMatchesPicker => self.toggle_picker_layer(signals, |app| {
+                crate::picker::PickerComponent::new_grep_matches(
+                    app.engine.grep_state.matches.clone(),
+                    app.engine.grep_state.query.clone(),
+                    app.engine.grep_state.has_more_backward,
+                    app.engine.grep_state.has_more_forward,
+                    app.engine.transformer.clone_box(),
+                    &app.config.picker,
+                )
+            }),
+            AppAction::ToggleSlotSwitcher => self.toggle_picker_layer(signals, |app| {
+                app.engine.sync_focus_slot_metadata();
+                let mut picker = crate::picker::PickerComponent::new_slot_switcher(
+                    app.engine.slots.list_slots(),
+                    app.engine.transformer.clone_box(),
+                    &app.config.picker,
+                );
+                picker.update_preview(cols);
+                picker
+            }),
             AppAction::Search => {
                 self.footer_state = FooterState::SearchPrompt;
                 self.search_input.clear();
@@ -1537,32 +1557,12 @@ impl UIApp {
                 self.footer_state = FooterState::Normal;
                 self.engine.is_dirty = true;
             }
-            AppAction::NextMatch | AppAction::PrevMatch => {
-                self.handle_next_prev_match(action, signals);
-            }
+            AppAction::NextMatch | AppAction::PrevMatch => self.handle_next_prev_match(action, signals),
             AppAction::NextSlot => signals.push(AppSignal::CycleSlot(true)),
             AppAction::PrevSlot => signals.push(AppSignal::CycleSlot(false)),
             AppAction::CloseSlot => signals.push(AppSignal::CloseActiveSlot),
-            AppAction::ToggleSlotSwitcher => self.toggle_slot_switcher_layer(cols, signals),
             _ => {}
         }
-    }
-
-    fn toggle_slot_switcher_layer(&mut self, cols: usize, signals: &mut Vec<AppSignal>) {
-        let has_picker = self.layers.iter().any(|l| matches!(l, AppLayer::FuzzyFinder(_)));
-        if has_picker {
-            signals.push(AppSignal::PopLayer);
-            return;
-        }
-        self.engine.sync_focus_slot_metadata();
-        let slots = self.engine.slots.list_slots();
-        let mut picker = crate::picker::PickerComponent::new_slot_switcher(
-            slots,
-            self.engine.transformer.clone_box(),
-            &self.config.picker,
-        );
-        picker.update_preview(cols);
-        signals.push(AppSignal::PushLayer(AppLayer::FuzzyFinder(Box::new(picker))));
     }
 
     fn sync_cursor_after_directional_move(&mut self, cols: usize) {
@@ -2380,7 +2380,7 @@ mod tests {
     #[test]
     fn test_cancel_search_warning_prompt_and_free_movement() {
         let path = std::env::temp_dir().join("test_ui_cancel_prompt.txt");
-        let content = vec![b'a'; 100];
+        let content = vec![b'a'; crate::config::DEFAULT_PREAD_WINDOW_BYTES + 4096];
         {
             let mut file = std::fs::File::create(&path).unwrap();
             file.write_all(&content).unwrap();

@@ -839,3 +839,489 @@ fn test_mcp_multi_slot_ambient_isolation_and_pin_region() {
     let _ = file_a;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_mcp_option_c_resumable_search_progress_and_cancel() {
+    let dir = create_temp_dir("hexing_mcp_option_c_search");
+    // Build a 10 MiB PagedPread file spanning multiple 4 MiB chunks with known markers.
+    let total_size = 10 * 1024 * 1024;
+    let mut blob = vec![b'.'; total_size];
+    let marker_offsets = [128usize, 4 * 1024 * 1024 - 4, 8 * 1024 * 1024 - 3, total_size - 64];
+    for &off in &marker_offsets {
+        blob[off..off + 8].copy_from_slice(b"FINDME99");
+    }
+    let _big_path = create_temp_test_file(&dir, "giant_stream.bin", &blob);
+
+    let engine = FileEngine::new(dir.clone(), 64 * 1024);
+    let mut server = McpServer::new(engine, PluginManager::new());
+
+    // Open in explicit PagedPread mode
+    let _ = server
+        .handle_tool_call(
+            "open_file",
+            serde_json::json!({ "path": "giant_stream.bin", "backing": "pread", "focus": true }),
+        )
+        .unwrap();
+
+    // 1. Resumable forward pagination with max_scan_bytes = 4 MiB (hits boundary-straddling markers!)
+    let mut found_fwd = Vec::new();
+    let mut next = Some(0u64);
+    let mut slices = 0usize;
+    while let Some(off) = next {
+        slices += 1;
+        assert!(slices < 10, "forward Option C loop did not terminate");
+        let resp = server
+            .handle_tool_call(
+                "search",
+                serde_json::json!({
+                    "query": "FINDME99",
+                    "mode": "text",
+                    "direction": "forward",
+                    "start_offset": off,
+                    "max_matches": 20,
+                    "max_scan_bytes": 4 * 1024 * 1024,
+                    "timeout_ms": 0
+                }),
+            )
+            .unwrap();
+        let dec: serde_json::Value =
+            toon_format::decode_default(resp["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(dec["direction"], "forward");
+        if let Some(arr) = dec["matches"].as_array() {
+            for item in arr {
+                found_fwd.push(item["offset"].as_u64().unwrap());
+            }
+        }
+        if dec["done"] == true {
+            assert_eq!(dec["stop_reason"], "eof");
+            assert_eq!(dec["truncated"], false);
+            assert!(dec["next_offset"].is_null());
+            next = None;
+        } else {
+            assert_eq!(dec["truncated"], true);
+            next = dec["next_offset"].as_u64();
+            assert!(next.is_some());
+        }
+    }
+    let expected: Vec<u64> = marker_offsets.iter().map(|&o| o as u64).collect();
+    assert_eq!(found_fwd, expected);
+    assert!(slices >= 3, "Expected multi-slice forward pagination");
+
+    // 2. Resumable backward pagination from EOF to BOF
+    let mut found_bwd = Vec::new();
+    let mut bwd_next = Some(total_size as u64);
+    let mut bwd_slices = 0usize;
+    while let Some(off) = bwd_next {
+        bwd_slices += 1;
+        assert!(bwd_slices < 10, "backward Option C loop did not terminate");
+        let resp = server
+            .handle_tool_call(
+                "search",
+                serde_json::json!({
+                    "query": "FINDME99",
+                    "mode": "text",
+                    "direction": "backward",
+                    "start_offset": off,
+                    "max_matches": 20,
+                    "max_scan_bytes": 4 * 1024 * 1024,
+                    "timeout_ms": 0
+                }),
+            )
+            .unwrap();
+        let dec: serde_json::Value =
+            toon_format::decode_default(resp["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(dec["direction"], "backward");
+        if let Some(arr) = dec["matches"].as_array() {
+            for item in arr {
+                found_bwd.push(item["offset"].as_u64().unwrap());
+            }
+        }
+        if dec["done"] == true {
+            assert_eq!(dec["stop_reason"], "bof");
+            assert!(dec["next_offset"].is_null());
+            bwd_next = None;
+        } else {
+            bwd_next = dec["next_offset"].as_u64();
+            assert!(bwd_next.is_some());
+        }
+    }
+    found_bwd.sort();
+    assert_eq!(found_bwd, expected);
+
+    // 3. Live notifications/progress & notifications/cancelled over run_stdio
+    let req_progress = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 101,
+        "method": "tools/call",
+        "params": {
+            "name": "search",
+            "arguments": {
+                "query": "FINDME99",
+                "mode": "text",
+                "start_offset": 0,
+                "max_scan_bytes": 0,
+                "timeout_ms": 0
+            },
+            "_meta": { "progressToken": "scan-tok-1" }
+        }
+    });
+    // Send pre-queued notifications/cancelled BEFORE request 102 to test early-cancel race safety!
+    let cancel_102 = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": { "requestId": 102, "reason": "user aborted" }
+    });
+    let req_cancelled = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 102,
+        "method": "tools/call",
+        "params": {
+            "name": "search",
+            "arguments": {
+                "query": "FINDME99",
+                "mode": "text",
+                "start_offset": 512,
+                "max_scan_bytes": 0,
+                "timeout_ms": 0
+            }
+        }
+    });
+    let input_lines = format!("{}\n{}\n{}\n", req_progress, cancel_102, req_cancelled);
+    let mut output_buf = Vec::new();
+    server
+        .run_stdio(std::io::Cursor::new(input_lines.into_bytes()), &mut output_buf)
+        .unwrap();
+
+    let out_str = String::from_utf8(output_buf).unwrap();
+    let msgs: Vec<serde_json::Value> = out_str
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+
+    let progress_notifs: Vec<&serde_json::Value> = msgs
+        .iter()
+        .filter(|m| m.get("method").and_then(|v| v.as_str()) == Some("notifications/progress"))
+        .collect();
+    assert!(
+        progress_notifs.len() >= 2,
+        "Expected live notifications/progress frames per 4 MiB chunk, got {}",
+        progress_notifs.len()
+    );
+    assert_eq!(progress_notifs[0]["params"]["progressToken"], "scan-tok-1");
+
+    let resp_101 = msgs.iter().find(|m| m.get("id") == Some(&serde_json::json!(101))).unwrap();
+    let dec_101: serde_json::Value = toon_format::decode_default(
+        resp_101["result"]["content"][0]["text"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(dec_101["match_count"], 4);
+    assert_eq!(dec_101["stop_reason"], "eof");
+
+    let resp_102 = msgs.iter().find(|m| m.get("id") == Some(&serde_json::json!(102))).unwrap();
+    let dec_102: serde_json::Value = toon_format::decode_default(
+        resp_102["result"]["content"][0]["text"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(dec_102["stop_reason"], "cancelled");
+    assert_eq!(dec_102["done"], false);
+    assert_eq!(dec_102["next_offset"], 512);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+struct ChannelReader {
+    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl ChannelReader {
+    fn new(rx: std::sync::mpsc::Receiver<Vec<u8>>) -> Self {
+        Self {
+            rx,
+            buf: Vec::new(),
+            pos: 0,
+        }
+    }
+}
+
+impl std::io::Read for ChannelReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        while self.pos >= self.buf.len() {
+            match self.rx.recv() {
+                Ok(chunk) => {
+                    self.buf = chunk;
+                    self.pos = 0;
+                }
+                Err(_) => return Ok(0),
+            }
+        }
+        let avail = self.buf.len() - self.pos;
+        let n = avail.min(out.len());
+        out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+struct GatedLineWriter {
+    tx: std::sync::mpsc::Sender<String>,
+    pending: Vec<u8>,
+    gate_rx: Option<std::sync::mpsc::Receiver<()>>,
+    gated_once: bool,
+}
+
+impl std::io::Write for GatedLineWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.pending.extend_from_slice(buf);
+        while let Some(pos) = self.pending.iter().position(|&b| b == b'\n') {
+            let line_bytes: Vec<u8> = self.pending.drain(..=pos).collect();
+            let line = String::from_utf8_lossy(&line_bytes).trim().to_string();
+            if !line.is_empty() {
+                let is_progress = line.contains("notifications/progress");
+                let _ = self.tx.send(line);
+                if is_progress && !self.gated_once {
+                    self.gated_once = true;
+                    if let Some(ref rx) = self.gate_rx {
+                        let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
+                    }
+                }
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct BrokenPipeWriter;
+
+impl std::io::Write for BrokenPipeWriter {
+    fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "simulated broken pipe",
+        ))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "simulated broken pipe",
+        ))
+    }
+}
+
+#[test]
+fn test_mcp_live_inflight_cancel_escaped_slash_and_progress_ordering() {
+    let dir = std::env::temp_dir().join("hexing_mcp_live_cancel_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let big_file = dir.join("live_12m.bin");
+    // 12 MiB file -> 3 x 4 MiB chunks in PagedPread mode
+    let f = std::fs::File::create(&big_file).unwrap();
+    f.set_len(12 * 1024 * 1024).unwrap();
+    drop(f);
+
+    let mut engine = FileEngine::new(dir.clone(), 4096);
+    engine.set_backing_config(hexing_unit::backing::BackingConfig {
+        mode: hexing_unit::backing::BackingMode::PagedPread,
+        ..Default::default()
+    });
+    engine.open_file(&big_file).unwrap();
+    let mut server = McpServer::new(engine, PluginManager::new());
+
+    let (in_tx, in_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let (out_tx, out_rx) = std::sync::mpsc::channel::<String>();
+    let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+
+    let reader = BufReader::new(ChannelReader::new(in_rx));
+    let writer = GatedLineWriter {
+        tx: out_tx,
+        pending: Vec::new(),
+        gate_rx: Some(gate_rx),
+        gated_once: false,
+    };
+
+    let server_thread = std::thread::spawn(move || server.run_stdio(reader, writer));
+
+    // Send search request id=501 with progressToken
+    let req_501 = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 501,
+        "method": "tools/call",
+        "params": {
+            "name": "search",
+            "arguments": {
+                "query": "NEVER_PRESENT_NEEDLE",
+                "mode": "text",
+                "start_offset": 0,
+                "max_scan_bytes": 0,
+                "timeout_ms": 0
+            },
+            "_meta": { "progressToken": "live-tok-501" }
+        }
+    });
+    in_tx
+        .send(format!("{}\n", req_501).into_bytes())
+        .unwrap();
+
+    // 1. First frame received MUST be a live notifications/progress BEFORE the final response
+    let first_line = out_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("expected live progress notification");
+    let first_msg: serde_json::Value = serde_json::from_str(&first_line).unwrap();
+    assert_eq!(first_msg["method"], "notifications/progress");
+    assert_eq!(first_msg["params"]["progressToken"], "live-tok-501");
+
+    // 2. While search is paused mid-flight at chunk 1, send RFC-8259 escaped notifications\/cancelled!
+    let escaped_cancel = r#"{"jsonrpc":"2.0","method":"notifications\/cancelled","params":{"requestId":501,"reason":"live abort"}}"#;
+    in_tx
+        .send(format!("{}\n", escaped_cancel).into_bytes())
+        .unwrap();
+    // Give reader thread a brief moment to flip ActiveCancelTracker, then release chunk 1 gate
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    let _ = gate_tx.send(());
+
+    // Close stdin and wait for final response
+    drop(in_tx);
+    server_thread.join().unwrap().unwrap();
+
+    let mut remaining: Vec<serde_json::Value> = Vec::new();
+    while let Ok(line) = out_rx.try_recv() {
+        remaining.push(serde_json::from_str(&line).unwrap());
+    }
+    let resp_501 = remaining
+        .iter()
+        .find(|m| m.get("id") == Some(&serde_json::json!(501)))
+        .expect("expected response for id=501");
+    let dec: serde_json::Value = toon_format::decode_default(
+        resp_501["result"]["content"][0]["text"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(dec["stop_reason"], "cancelled");
+    assert_eq!(dec["done"], false);
+    assert_eq!(dec["next_offset"], 4 * 1024 * 1024);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_mcp_broken_pipe_exits_without_hanging_on_blocking_stdin() {
+    let dir = std::env::temp_dir().join("hexing_mcp_broken_pipe_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let engine = FileEngine::new(dir.clone(), 1024);
+    let mut server = McpServer::new(engine, PluginManager::new());
+
+    // Keep in_tx ALIVE (simulating blocking stdin that never reaches EOF)
+    let (in_tx, in_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    in_tx
+        .send(br#"{"jsonrpc":"2.0","id":1,"method":"ping"}
+"#.to_vec())
+        .unwrap();
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let reader = BufReader::new(ChannelReader::new(in_rx));
+        let res = server.run_stdio(reader, BrokenPipeWriter);
+        let _ = done_tx.send(res);
+    });
+
+    let res = done_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("run_stdio deadlocked waiting on blocking stdin after BrokenPipe");
+    assert!(res.is_err());
+    assert_eq!(res.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+
+    drop(in_tx);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_mcp_strict_arg_validation_utf8_recovery_and_late_cancel_safety() {
+    let dir = std::env::temp_dir().join("hexing_mcp_strict_args_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sample = dir.join("sample.bin");
+    std::fs::write(&sample, b"hello world 41 42 hello").unwrap();
+
+    let mut engine = FileEngine::new(dir.clone(), 4096);
+    engine.open_file(&sample).unwrap();
+    let mut server = McpServer::new(engine, PluginManager::new());
+
+    // 1. OOM / invalid bounds on read_viewport and navigate_offset are rejected with InvalidArgs
+    assert!(matches!(
+        server.handle_tool_call("read_viewport", serde_json::json!({ "cols": 0 })),
+        Err(hexing_unit::mcp::McpError::InvalidArgs(_))
+    ));
+    assert!(matches!(
+        server.handle_tool_call("read_viewport", serde_json::json!({ "cols": 100_000 })),
+        Err(hexing_unit::mcp::McpError::InvalidArgs(_))
+    ));
+    assert!(matches!(
+        server.handle_tool_call("read_viewport", serde_json::json!({ "cols": 1024, "rows": 1024 })),
+        Err(hexing_unit::mcp::McpError::InvalidArgs(_))
+    ));
+    assert!(matches!(
+        server.handle_tool_call("search", serde_json::json!({ "query": "hello", "mode": "text", "max_matches": 0 })),
+        Err(hexing_unit::mcp::McpError::InvalidArgs(_))
+    ));
+    assert!(matches!(
+        server.handle_tool_call("search", serde_json::json!({ "query": "hello", "mode": "text", "start_offset": -1 })),
+        Err(hexing_unit::mcp::McpError::InvalidArgs(_))
+    ));
+    assert!(matches!(
+        server.handle_tool_call("open_file", serde_json::json!({ "path": "sample.bin", "backing": 123 })),
+        Err(hexing_unit::mcp::McpError::InvalidArgs(_))
+    ));
+
+    // 2. Late cancel for a finished request ID must NOT poison a reused request ID
+    let r1 = server.process_request(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 77,
+        "method": "tools/call",
+        "params": { "name": "search", "arguments": { "query": "hello", "mode": "text" } }
+    }));
+    assert_eq!(r1.len(), 1);
+    let late_cancel = server.process_request(serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": { "requestId": 77 }
+    }));
+    assert!(late_cancel.is_empty());
+    let r2 = server.process_request(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 77,
+        "method": "tools/call",
+        "params": { "name": "search", "arguments": { "query": "hello", "mode": "text" } }
+    }));
+    let dec2: serde_json::Value = toon_format::decode_default(
+        r2[0]["result"]["content"][0]["text"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(dec2["stop_reason"], "eof");
+    assert_eq!(dec2["match_count"], 2);
+
+    // 3. Invalid UTF-8 line over run_stdio emits JSON-RPC -32700 Parse Error and keeps serving
+    let mut raw_stream = Vec::new();
+    raw_stream.extend_from_slice(&[0xFF, 0xFE, b'\n']);
+    raw_stream.extend_from_slice(br#"{"jsonrpc":"2.0","id":88,"method":"ping"}
+"#);
+    let mut out = Vec::new();
+    server.run_stdio(Cursor::new(raw_stream), &mut out).unwrap();
+    let lines: Vec<serde_json::Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["error"]["code"], -32700);
+    assert_eq!(lines[1]["id"], 88);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

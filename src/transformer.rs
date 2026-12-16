@@ -313,37 +313,37 @@ impl HexSymbolTransformer {
             + crate::config::TOON_VIEWPORT_HEADER_RESERVE_BYTES;
 
         if required_address_cap > self.address_buffer.capacity() {
-            self.address_buffer.reserve(required_address_cap - self.address_buffer.capacity());
+            self.address_buffer.reserve(required_address_cap.saturating_sub(self.address_buffer.len()));
         }
         if required_hex_cap > self.hex_buffer.capacity() {
-            self.hex_buffer.reserve(required_hex_cap - self.hex_buffer.capacity());
+            self.hex_buffer.reserve(required_hex_cap.saturating_sub(self.hex_buffer.len()));
         }
         if required_str_cap > self.str_esc_buffer.capacity() {
-            self.str_esc_buffer.reserve(required_str_cap - self.str_esc_buffer.capacity());
+            self.str_esc_buffer.reserve(required_str_cap.saturating_sub(self.str_esc_buffer.len()));
         }
         if required_agent_cap > self.agent_buffer.capacity() {
-            self.agent_buffer.reserve(required_agent_cap - self.agent_buffer.capacity());
+            self.agent_buffer.reserve(required_agent_cap.saturating_sub(self.agent_buffer.len()));
         }
 
         if lines > self.address_line_span_ranges.capacity() {
-            self.address_line_span_ranges.reserve(lines - self.address_line_span_ranges.capacity());
+            self.address_line_span_ranges.reserve(lines.saturating_sub(self.address_line_span_ranges.len()));
         }
         if lines > self.hex_line_span_ranges.capacity() {
-            self.hex_line_span_ranges.reserve(lines - self.hex_line_span_ranges.capacity());
+            self.hex_line_span_ranges.reserve(lines.saturating_sub(self.hex_line_span_ranges.len()));
         }
         if lines > self.str_line_span_ranges.capacity() {
-            self.str_line_span_ranges.reserve(lines - self.str_line_span_ranges.capacity());
+            self.str_line_span_ranges.reserve(lines.saturating_sub(self.str_line_span_ranges.len()));
         }
 
         if lines > self.address_span_descriptors.capacity() {
-            self.address_span_descriptors.reserve(lines - self.address_span_descriptors.capacity());
+            self.address_span_descriptors.reserve(lines.saturating_sub(self.address_span_descriptors.len()));
         }
         let est_descriptors = bytes_len * 2;
         if est_descriptors > self.hex_span_descriptors.capacity() {
-            self.hex_span_descriptors.reserve(est_descriptors - self.hex_span_descriptors.capacity());
+            self.hex_span_descriptors.reserve(est_descriptors.saturating_sub(self.hex_span_descriptors.len()));
         }
         if est_descriptors > self.str_span_descriptors.capacity() {
-            self.str_span_descriptors.reserve(est_descriptors - self.str_span_descriptors.capacity());
+            self.str_span_descriptors.reserve(est_descriptors.saturating_sub(self.str_span_descriptors.len()));
         }
     }
 
@@ -976,36 +976,36 @@ impl PlainTextTransformer {
 
         if required_line_cap > self.line_buffer.capacity() {
             self.line_buffer
-                .reserve(required_line_cap - self.line_buffer.capacity());
+                .reserve(required_line_cap.saturating_sub(self.line_buffer.len()));
         }
         if required_text_cap > self.text_buffer.capacity() {
             self.text_buffer
-                .reserve(required_text_cap - self.text_buffer.capacity());
+                .reserve(required_text_cap.saturating_sub(self.text_buffer.len()));
         }
         if required_agent_cap > self.agent_buffer.capacity() {
             self.agent_buffer
-                .reserve(required_agent_cap - self.agent_buffer.capacity());
+                .reserve(required_agent_cap.saturating_sub(self.agent_buffer.len()));
         }
         let est_descriptors = visible_rows * crate::config::HEX_ESCAPE_BYTE_LEN;
         if est_descriptors > self.text_span_descriptors.capacity() {
             self.text_span_descriptors
-                .reserve(est_descriptors - self.text_span_descriptors.capacity());
+                .reserve(est_descriptors.saturating_sub(self.text_span_descriptors.len()));
         }
         if visible_rows > self.line_line_span_ranges.capacity() {
             self.line_line_span_ranges
-                .reserve(visible_rows - self.line_line_span_ranges.capacity());
+                .reserve(visible_rows.saturating_sub(self.line_line_span_ranges.len()));
         }
         if visible_rows > self.text_line_span_ranges.capacity() {
             self.text_line_span_ranges
-                .reserve(visible_rows - self.text_line_span_ranges.capacity());
+                .reserve(visible_rows.saturating_sub(self.text_line_span_ranges.len()));
         }
         if visible_rows > self.line_boundaries.capacity() {
             self.line_boundaries
-                .reserve(visible_rows - self.line_boundaries.capacity());
+                .reserve(visible_rows.saturating_sub(self.line_boundaries.len()));
         }
         if visible_rows > self.text_boundaries.capacity() {
             self.text_boundaries
-                .reserve(visible_rows - self.text_boundaries.capacity());
+                .reserve(visible_rows.saturating_sub(self.text_boundaries.len()));
         }
 
         self.line_buffer.clear();

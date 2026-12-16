@@ -139,12 +139,15 @@ pub struct PickerComponent {
     pub active: bool,
     pub preview_mode: PreviewMode,
     pub preview_path: Option<PathBuf>,
+    pub last_preview_key: Option<(PathBuf, u64)>,
     pub preview_view: Option<BufferedFileView>,
     pub preview_transformer: Box<dyn ViewTransformer>,
     pub file_picker: Option<SharedFilePicker>,
     pub has_more_backward: bool,
     pub has_more_forward: bool,
     pub config: PickerConfig,
+    pub workspace_root: Option<PathBuf>,
+    pub enforce_workspace_boundary: bool,
 }
 
 impl PickerComponent {
@@ -162,12 +165,15 @@ impl PickerComponent {
             active: true,
             preview_mode: PreviewMode::default(),
             preview_path: None,
+            last_preview_key: None,
             preview_view: None,
             preview_transformer: transformer,
             file_picker: Some(shared_picker),
             has_more_backward: false,
             has_more_forward: false,
             config: config.clone(),
+            workspace_root: None,
+            enforce_workspace_boundary: true,
         };
         s.update_search();
         s
@@ -207,12 +213,15 @@ impl PickerComponent {
             active: true,
             preview_mode: PreviewMode::default(),
             preview_path: None,
+            last_preview_key: None,
             preview_view: None,
             preview_transformer: transformer,
             file_picker: None,
             has_more_backward,
             has_more_forward,
             config: config.clone(),
+            workspace_root: None,
+            enforce_workspace_boundary: true,
         }
     }
 
@@ -238,12 +247,15 @@ impl PickerComponent {
             active: true,
             preview_mode: PreviewMode::default(),
             preview_path: None,
+            last_preview_key: None,
             preview_view: None,
             preview_transformer: transformer,
             file_picker: None,
             has_more_backward: false,
             has_more_forward: false,
             config: config.clone(),
+            workspace_root: None,
+            enforce_workspace_boundary: true,
         }
     }
 
@@ -262,13 +274,23 @@ impl PickerComponent {
             active: true,
             preview_mode: PreviewMode::default(),
             preview_path: None,
+            last_preview_key: None,
             preview_view: None,
             preview_transformer: transformer,
             file_picker: None,
             has_more_backward: false,
             has_more_forward: false,
             config: config.clone(),
+            workspace_root: None,
+            enforce_workspace_boundary: true,
         }
+    }
+
+    /// Configures the workspace boundary enforced when loading live file previews.
+    pub fn with_workspace_boundary(mut self, root: PathBuf, enforce: bool) -> Self {
+        self.workspace_root = Some(root);
+        self.enforce_workspace_boundary = enforce;
+        self
     }
 
     pub fn update_search(&mut self) {
@@ -335,6 +357,7 @@ impl PickerComponent {
             None => {
                 self.preview_view = None;
                 self.preview_path = None;
+                self.last_preview_key = None;
                 return;
             }
         };
@@ -342,10 +365,14 @@ impl PickerComponent {
         if selected_item.is_sentinel() {
             self.preview_view = None;
             self.preview_path = None;
+            self.last_preview_key = None;
             return;
         }
 
-        let mut base_path = PathBuf::from(".");
+        let mut base_path = self
+            .workspace_root
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("."));
         if let Some(ref shared_picker) = self.file_picker
             && let Ok(picker_guard) = shared_picker.read()
             && let Some(ref p) = *picker_guard
@@ -357,6 +384,7 @@ impl PickerComponent {
             None => {
                 self.preview_view = None;
                 self.preview_path = None;
+                self.last_preview_key = None;
                 return;
             }
         };
@@ -364,6 +392,7 @@ impl PickerComponent {
         if full_path.is_dir() {
             self.preview_view = None;
             self.preview_path = Some(full_path);
+            self.last_preview_key = None;
             return;
         }
 
@@ -373,23 +402,43 @@ impl PickerComponent {
             _ => 0,
         };
 
-        let is_same_file = Some(&full_path) == self.preview_path.as_ref();
-        let is_same_offset = match &self.preview_view {
-            Some(view) => view.buffer_offset() == load_offset,
-            None => false,
-        };
-
-        if is_same_file && is_same_offset {
+        let key = (full_path.clone(), load_offset);
+        if self.last_preview_key.as_ref() == Some(&key) {
             return;
         }
 
         self.preview_path = Some(full_path.clone());
-
-        self.load_file_preview(&full_path, load_offset, cols);
+        self.last_preview_key = Some(key);
+        self.load_file_preview(&full_path, &base_path, load_offset, cols);
     }
 
-    fn load_file_preview(&mut self, full_path: &Path, load_offset: u64, cols: usize) {
-        match std::fs::OpenOptions::new().read(true).open(full_path) {
+    fn load_file_preview(
+        &mut self,
+        full_path: &Path,
+        fallback_root: &Path,
+        load_offset: u64,
+        cols: usize,
+    ) {
+        let target_path = if self.enforce_workspace_boundary {
+            let root = self.workspace_root.as_deref().unwrap_or(fallback_root);
+            let Ok(canonical_root) = std::fs::canonicalize(root) else {
+                self.preview_view = None;
+                return;
+            };
+            let Ok(canonical_target) = std::fs::canonicalize(full_path) else {
+                self.preview_view = None;
+                return;
+            };
+            if !canonical_target.starts_with(&canonical_root) {
+                self.preview_view = None;
+                return;
+            }
+            canonical_target
+        } else {
+            full_path.to_path_buf()
+        };
+
+        match crate::os_io::open_regular_file_readonly(&target_path) {
             Ok(file) => {
                 let buff_file = crate::buffered_file::BufferedFile::new(
                     file,

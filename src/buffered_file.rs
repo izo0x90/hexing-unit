@@ -364,6 +364,7 @@ pub fn classify_byte(byte: u8) -> ByteCategory {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum ViewBacking {
     Legacy(BufferedFile),
     Backing {
@@ -371,7 +372,39 @@ enum ViewBacking {
         viewport_offset: u64,
         viewport_scratch: Vec<u8>,
         viewport_len: usize,
+        window_start: u64,
+        window_len: usize,
     },
+}
+
+fn try_reserve_window_buf(buf: &mut Vec<u8>, target: usize, minimum: usize) -> Result<usize> {
+    if buf.len() >= target {
+        return Ok(target);
+    }
+    let extra = target.saturating_sub(buf.len());
+    if buf.try_reserve_exact(extra).is_ok() {
+        buf.resize(target, 0);
+        return Ok(target);
+    }
+    if minimum < target {
+        if buf.len() >= minimum {
+            return Ok(minimum);
+        }
+        let min_extra = minimum.saturating_sub(buf.len());
+        buf.try_reserve_exact(min_extra).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::OutOfMemory,
+                format!("Viewport window allocation failed for {} bytes", minimum),
+            )
+        })?;
+        buf.resize(minimum, 0);
+        return Ok(minimum);
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::OutOfMemory,
+        format!("Viewport window allocation failed for {} bytes", target),
+    )
+    .into())
 }
 
 pub struct BufferedFileView {
@@ -382,7 +415,8 @@ pub struct BufferedFileView {
 
 impl BufferedFileView {
     /// Constructs a `BufferedFileView` backed by a 3-mode [`crate::backing::FileBacking`]
-    /// (`HeapSnapshot` | `Mmap` | `PagedPread`) with zero steady-state allocations per frame.
+    /// (`HeapSnapshot` | `Mmap` | `PagedPread`) with a 1 MiB sliding read-ahead window
+    /// on `PagedPread` and zero steady-state allocations per frame.
     pub fn from_backing(
         backing: crate::backing::FileBacking,
         size: usize,
@@ -391,12 +425,12 @@ impl BufferedFileView {
         let file_len = backing.file_size();
         let max_start = file_len.saturating_sub(size as u64);
         let clamped_offset = at.min(max_start);
-        let viewport_scratch = if backing.backing_kind() == crate::backing::BackingKind::PagedPread
-        {
-            Vec::with_capacity(size.max(crate::config::DEFAULT_VIEWPORT_SCRATCH_CAPACITY))
-        } else {
-            Vec::new()
-        };
+        let mut viewport_scratch = Vec::new();
+        if backing.backing_kind() == crate::backing::BackingKind::PagedPread && size > 0 {
+            let capped_file = file_len.min(usize::MAX as u64) as usize;
+            let target = size.max(crate::config::DEFAULT_PREAD_WINDOW_BYTES.min(capped_file));
+            let _ = try_reserve_window_buf(&mut viewport_scratch, target, size);
+        }
 
         let mut view = BufferedFileView {
             source: ViewBacking::Backing {
@@ -404,6 +438,8 @@ impl BufferedFileView {
                 viewport_offset: clamped_offset,
                 viewport_scratch,
                 viewport_len: 0,
+                window_start: 0,
+                window_len: 0,
             },
             start: 0,
             size,
@@ -439,7 +475,71 @@ impl BufferedFileView {
     /// Updates viewport byte capacity (`cols * rows`) without triggering backing I/O.
     #[inline]
     pub fn set_view_dimensions_no_io(&mut self, cols: usize, rows: usize) {
-        self.size = cols * rows;
+        self.size = cols.saturating_mul(rows);
+    }
+
+    /// Returns true if a `FileBacking` view has no direct slice and an invalidated
+    /// read window despite a non-empty file and viewport (e.g. after `check_freshness`).
+    #[inline]
+    pub fn needs_viewport_resync(&self) -> bool {
+        match &self.source {
+            ViewBacking::Legacy(_) => false,
+            ViewBacking::Backing {
+                backing,
+                viewport_offset,
+                viewport_len,
+                window_len,
+                ..
+            } => {
+                self.size > 0
+                    && backing.file_size() > 0
+                    && backing.borrow_slice(*viewport_offset, *viewport_len).is_none()
+                    && *window_len == 0
+            }
+        }
+    }
+
+    /// Returns the `[start, end)` byte range currently resident in memory/window
+    /// (used by `gb` / `gB` JumpToBufferTop / JumpToBufferBottom across all 3 backings).
+    #[inline]
+    pub fn resident_window_range(&self) -> (u64, u64) {
+        match &self.source {
+            ViewBacking::Legacy(bf) => (
+                bf.buffer_start_offset_in_file,
+                bf.buffer_start_offset_in_file.saturating_add(bf.size as u64),
+            ),
+            ViewBacking::Backing {
+                backing,
+                window_start,
+                window_len,
+                viewport_offset,
+                viewport_len,
+                ..
+            } => match backing.backing_kind() {
+                crate::backing::BackingKind::HeapSnapshot | crate::backing::BackingKind::Mmap => {
+                    (0, backing.file_size())
+                }
+                crate::backing::BackingKind::PagedPread => {
+                    if *window_len > 0 {
+                        (*window_start, window_start.saturating_add(*window_len as u64))
+                    } else {
+                        (
+                            *viewport_offset,
+                            viewport_offset.saturating_add(*viewport_len as u64),
+                        )
+                    }
+                }
+            },
+        }
+    }
+
+    /// Invalidates any cached `PagedPread` read-ahead window (e.g., after external
+    /// disk mutation is detected during `check_freshness`).
+    #[inline]
+    pub fn invalidate_read_window(&mut self) {
+        if let ViewBacking::Backing { window_len, .. } = &mut self.source {
+            *window_len = 0;
+        }
     }
 
     /// Populates viewport metadata/scratch directly from a pre-loaded private RAM slice
@@ -450,6 +550,8 @@ impl BufferedFileView {
             viewport_offset,
             viewport_scratch,
             viewport_len,
+            window_start,
+            window_len,
         } = &mut self.source
         else {
             return;
@@ -457,9 +559,13 @@ impl BufferedFileView {
         let count = slice.len().min(self.size);
         *viewport_offset = offset;
         if backing.borrow_slice(offset, count).is_none() {
-            viewport_scratch.resize(count, 0);
-            if count > 0 {
+            if count > 0 && try_reserve_window_buf(viewport_scratch, count, count).is_ok() {
                 viewport_scratch[..count].copy_from_slice(&slice[..count]);
+                *window_start = offset;
+                *window_len = count;
+            } else if count == 0 {
+                *window_start = offset;
+                *window_len = 0;
             }
         }
         *viewport_len = count;
@@ -471,31 +577,64 @@ impl BufferedFileView {
             viewport_offset,
             viewport_scratch,
             viewport_len,
+            window_start,
+            window_len,
         } = &mut self.source
         else {
             return Ok(());
         };
 
-        let _ = backing.guard_before_read();
+        backing.guard_before_read()?;
         let file_len = backing.file_size();
         let max_start = file_len.saturating_sub(self.size as u64);
         if *viewport_offset > max_start {
             *viewport_offset = max_start;
         }
-        let remaining = file_len.saturating_sub(*viewport_offset);
+        let vp_start = *viewport_offset;
+        let remaining = file_len.saturating_sub(vp_start);
         let desired = (self.size as u64).min(remaining) as usize;
 
         if desired == 0 {
             *viewport_len = 0;
             return Ok(());
         }
-        if let Some(slice) = backing.borrow_slice(*viewport_offset, desired) {
+        if let Some(slice) = backing.borrow_slice(vp_start, desired) {
             *viewport_len = slice.len();
             return Ok(());
         }
 
-        viewport_scratch.resize(desired, 0);
-        *viewport_len = backing.read_chunk_at(*viewport_offset, &mut viewport_scratch[..desired])?;
+        // Fast path: viewport fits inside the cached 1 MiB PagedPread window (0 syscalls, 0 allocs).
+        let vp_end = vp_start.saturating_add(desired as u64);
+        let win_end = (*window_start).saturating_add(*window_len as u64);
+        if *window_len > 0 && vp_start >= *window_start && vp_end <= win_end {
+            *viewport_len = desired;
+            return Ok(());
+        }
+
+        let capped_file = file_len.min(usize::MAX as u64) as usize;
+        let default_win = crate::config::DEFAULT_PREAD_WINDOW_BYTES;
+        let target_win = desired.max(default_win.min(capped_file));
+        if viewport_scratch.capacity() > default_win.saturating_mul(2) && target_win <= default_win {
+            viewport_scratch.truncate(default_win);
+            viewport_scratch.shrink_to_fit();
+        }
+        let alloc_len = try_reserve_window_buf(viewport_scratch, target_win, desired)?;
+        let half_slack = alloc_len.saturating_sub(desired) / 2;
+        let max_win_start = file_len.saturating_sub(alloc_len as u64);
+        let raw_win_start = vp_start.saturating_sub(half_slack as u64).min(max_win_start);
+        let aligned_start = crate::os_io::page_align_down(raw_win_start);
+        let new_win_start = if aligned_start.saturating_add(alloc_len as u64) >= vp_end {
+            aligned_start
+        } else {
+            raw_win_start
+        };
+        let read_len = (file_len.saturating_sub(new_win_start)).min(alloc_len as u64) as usize;
+
+        let n = backing.read_chunk_at(new_win_start, &mut viewport_scratch[..read_len])?;
+        *window_start = new_win_start;
+        *window_len = n;
+        let rel = vp_start.saturating_sub(new_win_start) as usize;
+        *viewport_len = n.saturating_sub(rel).min(desired);
         Ok(())
     }
 
@@ -521,7 +660,7 @@ impl BufferedFileView {
 
     #[inline]
     pub fn viewport_end_offset(&self) -> u64 {
-        self.viewport_start_offset() + self.size as u64
+        self.viewport_start_offset().saturating_add(self.size as u64)
     }
 
     #[inline]
@@ -617,15 +756,23 @@ impl BufferedFileView {
                 viewport_offset,
                 viewport_scratch,
                 viewport_len,
+                window_start,
+                window_len,
             } => backing
                 .borrow_slice(*viewport_offset, *viewport_len)
-                .unwrap_or(&viewport_scratch[..(*viewport_len).min(viewport_scratch.len())]),
+                .unwrap_or_else(|| {
+                    let valid_end = (*window_len).min(viewport_scratch.len());
+                    let rel = viewport_offset.saturating_sub(*window_start) as usize;
+                    let start = rel.min(valid_end);
+                    let end = start.saturating_add(*viewport_len).min(valid_end);
+                    &viewport_scratch[start..end]
+                }),
         }
     }
 
     /// Resizes the viewport to fit the terminal dimensions.
     pub fn resize(&mut self, cols: usize, rows: usize) {
-        let new_size = cols * rows;
+        let new_size = cols.saturating_mul(rows);
         if new_size != self.size {
             self.size = new_size;
             let _ = self.refresh_backing_viewport();
@@ -750,13 +897,26 @@ impl BufferedFileView {
         let bf = match &self.source {
             ViewBacking::Backing {
                 backing,
-                viewport_offset,
+                window_start,
+                window_len,
                 ..
             } => {
                 return Ok(match backing.backing_kind() {
-                    crate::backing::BackingKind::HeapSnapshot
-                    | crate::backing::BackingKind::Mmap => false,
-                    crate::backing::BackingKind::PagedPread => new_abs_start != *viewport_offset,
+                    crate::backing::BackingKind::HeapSnapshot => false,
+                    crate::backing::BackingKind::Mmap if !backing.is_stale() => false,
+                    crate::backing::BackingKind::Mmap |
+                    crate::backing::BackingKind::PagedPread => {
+                        let remaining = file_len.saturating_sub(new_abs_start);
+                        let desired = (self.size as u64).min(remaining);
+                        if desired == 0 {
+                            false
+                        } else {
+                            let win_end = (*window_start).saturating_add(*window_len as u64);
+                            *window_len == 0
+                                || new_abs_start < *window_start
+                                || new_abs_start.saturating_add(desired) > win_end
+                        }
+                    }
                 });
             }
             ViewBacking::Legacy(bf) => bf,
@@ -1060,11 +1220,53 @@ mod tests {
             assert_eq!(view.active_bytes(), b"abcdefghijkl");
             if expected_kind == crate::backing::BackingKind::PagedPread {
                 assert_eq!(view.buffer_capacity(), initial_cap);
-                assert!(view.will_slide_reload(4).unwrap());
-            } else {
-                assert!(!view.will_slide_reload(4).unwrap());
             }
+            // Small file fits inside the 1 MiB PagedPread read-ahead window (0-syscall hit).
+            assert!(!view.will_slide_reload(4).unwrap());
         }
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_paged_pread_one_mib_sliding_window_and_pin_handoff() {
+        let total_len = crate::config::DEFAULT_PREAD_WINDOW_BYTES + 16_384;
+        let mut content = vec![0u8; total_len];
+        for (i, b) in content.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        let path = create_temp_test_file("view_pread_1mib_window.bin", &content);
+        let cfg = crate::backing::BackingConfig {
+            mode: crate::backing::BackingMode::PagedPread,
+            ..Default::default()
+        };
+        let backing = crate::backing::FileBacking::open(&path, &cfg).unwrap();
+        let mut view = BufferedFileView::from_backing(backing, 64, 0).unwrap();
+        assert_eq!(view.active_bytes(), &content[0..64]);
+
+        // Sliding within the 1 MiB window is a 0-syscall hit (will_slide_reload == false).
+        assert!(!view.will_slide_reload(4096).unwrap());
+        let cap_before = view.buffer_capacity();
+        view.slide_view_to(4096).unwrap();
+        assert_eq!(view.active_bytes(), &content[4096..4160]);
+        assert_eq!(view.buffer_capacity(), cap_before);
+
+        // Sliding past the 1 MiB window triggers a refill and serves exact disk bytes.
+        let far_offset = (crate::config::DEFAULT_PREAD_WINDOW_BYTES + 4096) as u64;
+        assert!(view.will_slide_reload((far_offset - 4096) as i64).unwrap());
+        view.slide_view_to(far_offset).unwrap();
+        assert_eq!(
+            view.active_bytes(),
+            &content[far_offset as usize..far_offset as usize + 64]
+        );
+
+        // Pin handoff via sync_viewport_from_slice resets window bounds cleanly;
+        // sliding outside the pinned slice refills a fresh disk window.
+        let synthetic_pin = vec![0xAAu8; 64];
+        view.sync_viewport_from_slice(1024, &synthetic_pin);
+        assert_eq!(view.active_bytes(), &synthetic_pin[..]);
+        view.slide_view_to(2048).unwrap();
+        assert_eq!(view.active_bytes(), &content[2048..2112]);
 
         let _ = std::fs::remove_file(path);
     }

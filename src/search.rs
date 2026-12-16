@@ -1,6 +1,6 @@
 
 
-use regex_syntax::ast::{Ast, Error as AstError, Flag, FlagsItemKind, GroupKind, Visitor, visit};
+use regex_syntax::ast::{Ast, Error as AstError, Flag, FlagsItemKind, GroupKind, Visitor};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -63,6 +63,77 @@ impl Visitor for QueryFlagsTracker {
     }
 }
 
+/// Explicit query interpretation mode for [`ParsedSearchQuery::parse_with_mode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QueryMode {
+    /// TUI auto-detection: space-separated hex pairs or `\xNN` trigger raw-byte hex mode.
+    #[default]
+    Auto,
+    /// Strictly text/regex mode (never hijacked into hex byte mode).
+    Text,
+    /// Strictly raw hex byte sequence (`"DE AD"`, `"DEAD"`, `"0xDE 0xAD"`).
+    Hex,
+}
+
+/// Validates and normalizes a strict hex query into space-separated lowercase byte pairs.
+/// Rejects bare `"0x"`, non-hex characters, and odd-nibble tokens (e.g. `"0x1 0x2"`, `"A B"`).
+pub fn normalize_hex_query(raw: &str) -> crate::Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(crate::Error::InvalidOperation(
+            "Hex query cannot be empty".to_string(),
+        ));
+    }
+    let preprocessed = trimmed.replace(r"\x", " ").replace(r"\X", " ");
+    let mut digits = String::with_capacity(preprocessed.len());
+    for token in preprocessed.split(|c: char| c.is_whitespace() || c == ':' || c == ',') {
+        if token.is_empty() {
+            continue;
+        }
+        let stripped = token
+            .strip_prefix("0x")
+            .or_else(|| token.strip_prefix("0X"))
+            .unwrap_or(token);
+        if stripped.is_empty() || !stripped.len().is_multiple_of(2) {
+            return Err(crate::Error::InvalidOperation(format!(
+                "Hex token '{}' must contain a non-empty even number of hex digits",
+                token
+            )));
+        }
+        for ch in stripped.chars() {
+            if !ch.is_ascii_hexdigit() {
+                return Err(crate::Error::InvalidOperation(format!(
+                    "Invalid hex character '{}' in query",
+                    ch
+                )));
+            }
+            digits.push(ch.to_ascii_lowercase());
+        }
+    }
+    if digits.is_empty() || !digits.len().is_multiple_of(2) {
+        return Err(crate::Error::InvalidOperation(
+            "Hex query must contain an even number of hex digits".to_string(),
+        ));
+    }
+    let mut out = String::with_capacity(digits.len() + digits.len() / 2);
+    for (idx, chunk) in digits.as_bytes().chunks(2).enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        out.push(chunk[0] as char);
+        out.push(chunk[1] as char);
+    }
+    Ok(out)
+}
+
+fn compile_byte_literal_regex(bytes: &[u8]) -> crate::Result<regex::bytes::Regex> {
+    let mut pattern = String::from("(?-u)");
+    for &byte in bytes {
+        pattern.push_str(&format!("\\x{:02x}", byte));
+    }
+    Ok(regex::bytes::Regex::new(&pattern)?)
+}
+
 #[derive(Debug, Clone)]
 pub struct ParsedSearchQuery {
     pub query: String,
@@ -72,7 +143,58 @@ pub struct ParsedSearchQuery {
 
 impl ParsedSearchQuery {
     pub fn parse(query: &str) -> crate::Result<Self> {
+        Self::parse_with_mode(query, QueryMode::Auto)
+    }
+
+    fn parse_strict_hex(query: &str) -> crate::Result<Self> {
+        let normalized = normalize_hex_query(query)?;
+        let mut bytes = Vec::new();
+        for part in normalized.split_whitespace() {
+            let b = u8::from_str_radix(part, crate::config::HEX_RADIX)
+                .map_err(|_| crate::Error::InvalidOperation(format!("Invalid hex byte '{}'", part)))?;
+            bytes.push(b);
+        }
+        Ok(Self {
+            query: query.to_string(),
+            is_hex: true,
+            regex: Some(compile_byte_literal_regex(&bytes)?),
+        })
+    }
+
+    fn build_auto_hex_regex(clean_query: &str) -> crate::Result<regex::bytes::Regex> {
+        let decoded = if is_space_separated_hex(clean_query) {
+            clean_query
+                .split_whitespace()
+                .filter_map(|p| u8::from_str_radix(p, crate::config::HEX_RADIX).ok())
+                .collect()
+        } else {
+            decode_backslash_hex_escapes(clean_query)
+        };
+        compile_byte_literal_regex(&decoded)
+    }
+
+    pub fn parse_with_mode(query: &str, mode: QueryMode) -> crate::Result<Self> {
         if query.is_empty() {
+            return Ok(Self {
+                query: query.to_string(),
+                is_hex: mode == QueryMode::Hex,
+                regex: None,
+            });
+        }
+        if mode == QueryMode::Hex {
+            return Self::parse_strict_hex(query);
+        }
+
+        let mut forced_case = None;
+        let mut clean_query = query.to_string();
+        if clean_query.ends_with("\\c") {
+            forced_case = Some(true);
+            clean_query.truncate(clean_query.len() - 2);
+        } else if clean_query.ends_with("\\C") {
+            forced_case = Some(false);
+            clean_query.truncate(clean_query.len() - 2);
+        }
+        if clean_query.is_empty() {
             return Ok(Self {
                 query: query.to_string(),
                 is_hex: false,
@@ -80,57 +202,21 @@ impl ParsedSearchQuery {
             });
         }
 
-        let mut forced_case_insensitivity = None;
-        let mut clean_query = query.to_string();
-
-        if clean_query.ends_with("\\c") {
-            forced_case_insensitivity = Some(true);
-            clean_query.truncate(clean_query.len() - 2);
-        } else if clean_query.ends_with("\\C") {
-            forced_case_insensitivity = Some(false);
-            clean_query.truncate(clean_query.len() - 2);
-        }
-
-        let is_case_insensitive = forced_case_insensitivity
-            .unwrap_or_else(|| !clean_query.chars().any(|c| c.is_uppercase()));
-
-        let is_hex =
-            is_space_separated_hex(&clean_query) || contains_backslash_hex_escape(&clean_query);
-
-        let regex = if is_hex {
-            let decoded = if is_space_separated_hex(&clean_query) {
-                let mut bytes = Vec::new();
-                for part in clean_query.split_whitespace() {
-                    if let Ok(b) = u8::from_str_radix(part, crate::config::HEX_RADIX) {
-                        bytes.push(b);
-                    }
-                }
-                bytes
-            } else {
-                decode_backslash_hex_escapes(&clean_query)
-            };
-
-            let mut regex_pattern = String::from("(?-u)");
-            for &byte in &decoded {
-                regex_pattern.push_str(&format!("\\x{:02x}", byte));
-            }
-            let re = regex::bytes::Regex::new(&regex_pattern)?;
-            Some(re)
+        let case_insensitive =
+            forced_case.unwrap_or_else(|| !clean_query.chars().any(|c| c.is_uppercase()));
+        let is_hex = mode == QueryMode::Auto
+            && (is_space_separated_hex(&clean_query) || contains_backslash_hex_escape(&clean_query));
+        let re = if is_hex {
+            Self::build_auto_hex_regex(&clean_query)?
         } else {
-            let ast = regex_syntax::ast::parse::Parser::new().parse(&clean_query)?;
-            let tracker = QueryFlagsTracker::default();
-            let _tracker = visit(&ast, tracker).unwrap_or_default();
-
             let mut builder = regex::bytes::RegexBuilder::new(&clean_query);
-            builder.case_insensitive(is_case_insensitive);
-            let re = builder.build()?;
-            Some(re)
+            builder.case_insensitive(case_insensitive);
+            builder.build()?
         };
-
         Ok(Self {
             query: query.to_string(),
             is_hex,
-            regex,
+            regex: Some(re),
         })
     }
 }
@@ -232,12 +318,6 @@ impl fff_grep::Sink for GrepSink {
         _searcher: &fff_grep::Searcher,
         mat: &fff_grep::SinkMatch<'_>,
     ) -> Result<bool, Self::Error> {
-        debug_log(&format!(
-            "GrepSink::matched called. chunk_start_file_offset: {}, absolute_byte_offset: {}, currentMatchesLen: {}",
-            self.chunk_start_file_offset,
-            mat.absolute_byte_offset(),
-            self.matches.len()
-        ));
         if self.cancel_token.load(std::sync::atomic::Ordering::Relaxed) {
             return Ok(false); // Halt fff_grep Searcher instantly
         }
@@ -251,16 +331,6 @@ impl fff_grep::Sink for GrepSink {
             let end_abs = line_start_file_offset + m.end() as u64;
             let start_buf = start_abs.saturating_sub(self.buffer_start_offset);
             let end_buf = end_abs.saturating_sub(self.buffer_start_offset);
-            debug_log(&format!(
-                "m.start(): {}, m.end(): {}, start_abs: {}, end_abs: {}, start_buf: {}, end_buf: {}, buffer_size: {}",
-                m.start(),
-                m.end(),
-                start_abs,
-                end_abs,
-                start_buf,
-                end_buf,
-                self.buffer_size
-            ));
             let preview =
                 extract_preview(&self.buffer_data[0..self.buffer_size], start_buf, end_buf);
 
@@ -382,6 +452,51 @@ impl GrepSearchEngine {
         })
     }
 
+    /// Streams bidirectional SIMD search directly over a [`crate::backing::BackingReadHandle`]
+    /// on a background worker thread with panic isolation and zero byte copies.
+    pub fn search_backing_async(
+        file_path: PathBuf,
+        query_str: String,
+        cursor_offset: u64,
+        match_limit: usize,
+        tx: std::sync::mpsc::Sender<crate::Result<GrepSearchResult>>,
+        cancel_token: Arc<AtomicBool>,
+        handle: crate::backing::BackingReadHandle,
+        search_chunk_size: usize,
+    ) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let target_count = (match_limit / 2) + 1;
+                let (fwd, bwd) = crate::search_stream::stream_search_bidirectional(
+                    &handle,
+                    &file_path,
+                    &query_str,
+                    cursor_offset,
+                    target_count,
+                    search_chunk_size,
+                    &cancel_token,
+                )?;
+                let mut assembled = Self::assemble_search_result(
+                    query_str,
+                    fwd.matches,
+                    bwd.matches,
+                    cursor_offset,
+                    match_limit,
+                    target_count,
+                )?;
+                if !fwd.done {
+                    assembled.has_more_forward = true;
+                }
+                if !bwd.done {
+                    assembled.has_more_backward = true;
+                }
+                Ok(assembled)
+            }));
+            let final_res = res.unwrap_or_else(|err| Err(format_panic_err(err)));
+            let _ = tx.send(final_res);
+        })
+    }
+
     fn assemble_search_result(
         query_str: String,
         mut forward_matches: Vec<GrepMatch>,
@@ -395,17 +510,20 @@ impl GrepSearchEngine {
             backward_matches = backward_matches.split_off(keep_start);
         }
 
+        let fwd_cap = match_limit.div_ceil(2);
+        let bwd_cap = match_limit / 2;
+
         let mut has_more_backward = false;
-        if backward_matches.len() > match_limit / 2 {
+        if backward_matches.len() > bwd_cap {
             has_more_backward = true;
-            let drain_len = backward_matches.len() - (match_limit / 2);
+            let drain_len = backward_matches.len() - bwd_cap;
             backward_matches.drain(0..drain_len);
         }
 
         let mut has_more_forward = false;
-        if forward_matches.len() > match_limit / 2 {
+        if forward_matches.len() > fwd_cap {
             has_more_forward = true;
-            forward_matches.truncate(match_limit / 2);
+            forward_matches.truncate(fwd_cap);
         }
 
         let mut combined = Vec::new();
@@ -544,9 +662,10 @@ fn search_backward_chunks(
     Ok(backward_sink)
 }
 
-fn extract_preview(bytes: &[u8], start: u64, end: u64) -> String {
+pub(crate) fn extract_preview(bytes: &[u8], start: u64, end: u64) -> String {
     let start_idx = (start as usize).min(bytes.len());
-    let end_idx = (end as usize).min(bytes.len()).max(start_idx);
+    let max_end = start_idx.saturating_add(crate::config::MAX_SEARCH_PREVIEW_MATCH_BYTES);
+    let end_idx = (end as usize).min(bytes.len()).min(max_end).max(start_idx);
 
     let mut line_start = start_idx;
     let limit_back = start_idx.saturating_sub(crate::config::SEARCH_PREVIEW_PADDING);
@@ -561,7 +680,7 @@ fn extract_preview(bytes: &[u8], start: u64, end: u64) -> String {
     }
 
     let mut line_end = end_idx;
-    let limit_forward = std::cmp::min(bytes.len(), end_idx + crate::config::SEARCH_PREVIEW_PADDING);
+    let limit_forward = std::cmp::min(bytes.len(), end_idx.saturating_add(crate::config::SEARCH_PREVIEW_PADDING));
     while line_end < limit_forward {
         if bytes[line_end] == b'\n' || bytes[line_end] == b'\r' {
             break;
@@ -571,15 +690,17 @@ fn extract_preview(bytes: &[u8], start: u64, end: u64) -> String {
 
     let slice = &bytes[line_start..line_end];
     let s = String::from_utf8_lossy(slice);
-
-    s.chars()
-        .map(|c| if c.is_ascii_control() { ' ' } else { c })
-        .collect()
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        out.push(if c.is_ascii_control() { ' ' } else { c });
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use regex_syntax::ast::visit;
 
     #[test]
     fn test_grep_search_result_fields() {
@@ -738,19 +859,6 @@ mod tests {
     }
 }
 
-#[cfg(debug_assertions)]
-pub fn debug_log(msg: &str) {
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open("search_debug.log")
-    {
-        use std::io::Write;
-        let _ = writeln!(file, "[Thread {:?}] {}", std::thread::current().id(), msg);
-    }
-}
-
-#[cfg(not(debug_assertions))]
 #[inline(always)]
 pub fn debug_log(_msg: &str) {}
 use crate::config::fuzzy_score_consts;

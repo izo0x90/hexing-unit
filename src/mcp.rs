@@ -1,24 +1,35 @@
 use std::io::{BufRead, Write};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::backing::BackingMode;
 use crate::config::{
-    DEFAULT_MCP_COLS, DEFAULT_MCP_ROWS, DEFAULT_MCP_SEARCH_CHUNK_SIZE,
-    DEFAULT_MCP_SEARCH_MAX_MATCHES, JSONRPC_ERR_INVALID_PARAMS, JSONRPC_ERR_METHOD_NOT_FOUND,
-    JSONRPC_ERR_PARSE, MAX_MCP_SEARCH_MATCHES, MCP_PROTOCOL_VERSION_DEFAULT,
+    DEFAULT_MCP_COLS, DEFAULT_MCP_PROGRESS_INTERVAL_MS, DEFAULT_MCP_ROWS,
+    JSONRPC_ERR_INVALID_PARAMS, JSONRPC_ERR_METHOD_NOT_FOUND, JSONRPC_ERR_PARSE,
+    MAX_MCP_BUFFERED_PROGRESS, MAX_MCP_CHANNEL_CAPACITY, MCP_PROTOCOL_VERSION_DEFAULT,
     MCP_PROTOCOL_VERSION_STRUCTURED, MCP_TOON_INSTRUCTIONS, TRANSFORMER_ID_HEX_SYMBOL,
     TRANSFORMER_ID_PLAIN_TEXT,
 };
-use crate::engine::{EngineStatus, FileEngine};
+use crate::engine::FileEngine;
 use crate::mcp_schemas::{
-    core_host_tool_schemas, format_empty_file_info_json, format_open_file_info_json,
-    format_open_file_json, format_slot_metadata_json, is_core_tool_name, parse_optional_pin_id,
+    append_indented_toon_section, core_host_tool_schemas, format_empty_file_info_json,
+    format_mcp_tool_result, format_mcp_value_result, format_open_file_info_json,
+    format_open_file_json, format_slot_metadata_json, format_stream_search_output,
+    is_core_tool_name, parse_optional_bool, parse_optional_pin_id, parse_optional_str,
+    parse_optional_u64, parse_optional_viewport_dims, parse_plugin_tool_schemas,
+    parse_search_tool_args, ParsedSearchToolArgs,
+};
+use crate::mcp_transport::{
+    is_valid_rpc_token, spawn_stdio_reader, CancelScopeGuard, StdinFrame,
 };
 use crate::plugin::{NativePlugin, PluginManager};
+use crate::search_stream::StreamSearchResult;
 use crate::slots::SlotId;
 
 pub use crate::mcp_schemas::parse_optional_slot_id;
+pub use crate::mcp_transport::ActiveCancelTracker;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum McpError {
@@ -121,34 +132,6 @@ pub fn sanitize_plugin_id(id: &str) -> String {
         .collect()
 }
 
-fn parse_plugin_tool_schemas(raw_schema: &str) -> Vec<serde_json::Value> {
-    let trimmed = raw_schema.trim();
-    if trimmed.is_empty() || trimmed == "{}" {
-        return Vec::new();
-    }
-    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-        return Vec::new();
-    };
-    let entries = match parsed {
-        serde_json::Value::Array(arr) => arr,
-        serde_json::Value::Object(mut map) => match map.remove("tools") {
-            Some(serde_json::Value::Array(arr)) => arr,
-            _ => Vec::new(),
-        },
-        _ => Vec::new(),
-    };
-    entries
-        .into_iter()
-        .filter(|entry| {
-            entry
-                .get("name")
-                .and_then(|v| v.as_str())
-                .map(|n| !n.is_empty())
-                .unwrap_or(false)
-        })
-        .collect()
-}
-
 /// MCP frontend adapter wrapping a loaded C-ABI `NativePlugin`.
 pub struct PluginMcpView {
     pub plugin: Arc<NativePlugin>,
@@ -245,169 +228,6 @@ impl McpViewComponent for PluginMcpView {
     }
 }
 
-fn format_mcp_value_result(
-    data: serde_json::Value,
-    toon_buf: &mut String,
-    include_structured: bool,
-) -> serde_json::Value {
-    toon_buf.clear();
-    crate::toon::ToonWriter::new(toon_buf).write_json_value(&data);
-    let text = toon_buf.trim_end_matches('\n').to_string();
-    crate::toon::shrink_toon_scratch_if_oversized(toon_buf);
-    format_mcp_tool_result(text, Some(data), include_structured)
-}
-
-fn append_indented_toon_section(result: &mut serde_json::Value, key: &str, body: &str) {
-    let Some(text) = result
-        .get_mut("content")
-        .and_then(|c| c.get_mut(0))
-        .and_then(|item| item.get_mut("text"))
-        .and_then(|t| t.as_str().map(String::from))
-    else {
-        return;
-    };
-    let mut combined = String::with_capacity(text.len() + body.len() + key.len() + 32);
-    combined.push_str(&text);
-    combined.push('\n');
-    combined.push_str(key);
-    combined.push_str(":\n");
-    for line in body.lines() {
-        combined.push_str("  ");
-        combined.push_str(line);
-        combined.push('\n');
-    }
-    let trimmed = combined.trim_end_matches('\n').to_string();
-    if let Some(slot) = result
-        .get_mut("content")
-        .and_then(|c| c.get_mut(0))
-        .and_then(|item| item.get_mut("text"))
-    {
-        *slot = serde_json::Value::String(trimmed);
-    }
-}
-
-fn format_mcp_tool_result(
-    text: String,
-    structured: Option<serde_json::Value>,
-    include_structured: bool,
-) -> serde_json::Value {
-    let mut result = serde_json::json!({
-        "content": [{ "type": "text", "text": text }]
-    });
-    if include_structured {
-        if let Some(data) = structured {
-            if let Some(obj) = result.as_object_mut() {
-                obj.insert("structuredContent".to_string(), data);
-            }
-        }
-    }
-    result
-}
-
-fn normalize_hex_query(raw: &str) -> Result<String, McpError> {
-    let preprocessed = raw.replace(r"\x", " ").replace(r"\X", " ");
-    let mut digits = String::new();
-    for token in preprocessed.split(|c: char| c.is_whitespace() || c == ':' || c == ',') {
-        if token.is_empty() {
-            continue;
-        }
-        let cleaned = token
-            .strip_prefix("0x")
-            .or_else(|| token.strip_prefix("0X"))
-            .unwrap_or(token);
-        if !cleaned.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Err(McpError::InvalidArgs(format!(
-                "Invalid hex token '{}' in hex search query",
-                token
-            )));
-        }
-        digits.push_str(cleaned);
-    }
-    if digits.is_empty() || !digits.len().is_multiple_of(2) {
-        return Err(McpError::InvalidArgs(
-            "Hex search query must contain a non-empty even number of hex digits".to_string(),
-        ));
-    }
-    let bytes = digits.as_bytes();
-    let mut pairs = Vec::with_capacity(bytes.len() / 2);
-    for chunk in bytes.chunks(2) {
-        if let Ok(pair) = std::str::from_utf8(chunk) {
-            pairs.push(pair.to_ascii_lowercase());
-        }
-    }
-    Ok(pairs.join(" "))
-}
-
-fn is_hex_pair_sequence(query: &str) -> bool {
-    let trimmed = query.trim();
-    !trimmed.is_empty()
-        && trimmed
-            .split_whitespace()
-            .all(|part| part.len() == 2 && part.chars().all(|c| c.is_ascii_hexdigit()))
-}
-
-fn prepare_search_query(query: &str, mode: &str) -> Result<String, McpError> {
-    if query.is_empty() {
-        return Err(McpError::InvalidArgs("Search query must not be empty".to_string()));
-    }
-    let effective = match mode {
-        "hex" => normalize_hex_query(query)?,
-        "text" => {
-            if is_hex_pair_sequence(query) {
-                format!("(?:){}", query)
-            } else {
-                query.to_string()
-            }
-        }
-        _ => {
-            return Err(McpError::InvalidArgs(format!(
-                "Invalid search mode '{}': expected 'text' or 'hex'",
-                mode
-            )));
-        }
-    };
-    crate::search::ParsedSearchQuery::parse(&effective)
-        .map_err(|e| McpError::InvalidArgs(format!("Invalid search pattern: {}", e)))?;
-    Ok(effective)
-}
-
-fn format_search_matches_output(
-    slot_id: SlotId,
-    query: &str,
-    mode: &str,
-    start_offset: u64,
-    truncated: bool,
-    matches: &[crate::search::GrepMatch],
-) -> serde_json::Value {
-    let mut matches_json = Vec::with_capacity(matches.len());
-    for m in matches {
-        let len = m.end.saturating_sub(m.start);
-        matches_json.push(serde_json::json!({
-            "offset": m.start,
-            "length": len,
-            "end": m.end,
-        }));
-    }
-    serde_json::json!({
-        "slot_id": slot_id.to_string(),
-        "query": query,
-        "mode": mode,
-        "start_offset": start_offset,
-        "match_count": matches.len(),
-        "truncated": truncated,
-        "matches": matches_json,
-    })
-}
-
-fn format_engine_status(status: &EngineStatus) -> String {
-    match status {
-        EngineStatus::Ready => "Ready".to_string(),
-        EngineStatus::Loading { target_offset } => format!("Loading (offset {})", target_offset),
-        EngineStatus::Searching { query } => format!("Searching ({})", query),
-        EngineStatus::ErrorBanner(err) => format!("Error: {}", err),
-    }
-}
-
 /// Symmetrical counterpart to the human render_view that processes an agent stream request.
 /// Returns the pre-formatted BAML-TOON style representation of the active view as a borrowed
 /// `&str` with zero allocation.
@@ -437,6 +257,7 @@ pub struct McpServer {
     emit_structured_content: bool,
     toon_buf: String,
     pending_notifications: Vec<serde_json::Value>,
+    cancel_tracker: Arc<ActiveCancelTracker>,
 }
 
 impl McpServer {
@@ -452,7 +273,12 @@ impl McpServer {
             emit_structured_content: false,
             toon_buf: String::new(),
             pending_notifications: Vec::new(),
+            cancel_tracker: Arc::new(ActiveCancelTracker::default()),
         }
+    }
+
+    pub fn cancel_tracker(&self) -> Arc<ActiveCancelTracker> {
+        Arc::clone(&self.cancel_tracker)
     }
 
     pub fn set_emit_structured_content(&mut self, enabled: bool) {
@@ -503,28 +329,53 @@ impl McpServer {
     }
 
     pub fn process_raw_line(&mut self, line: &str) -> Vec<serde_json::Value> {
+        self.process_raw_line_live(line, None)
+    }
+
+    fn parse_error_response(message: String) -> serde_json::Value {
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": serde_json::Value::Null,
+            "error": {
+                "code": JSONRPC_ERR_PARSE,
+                "message": message
+            }
+        })
+    }
+
+    fn process_raw_line_live(
+        &mut self,
+        line: &str,
+        live_emit: Option<&mut dyn FnMut(serde_json::Value)>,
+    ) -> Vec<serde_json::Value> {
         if line.trim().is_empty() {
             return Vec::new();
         }
         match serde_json::from_str::<serde_json::Value>(line) {
-            Ok(req) => self.process_request(req),
-            Err(err) => vec![serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": serde_json::Value::Null,
-                "error": {
-                    "code": JSONRPC_ERR_PARSE,
-                    "message": format!("Parse error: {}", err)
-                }
-            })],
+            Ok(req) => self.process_request_live(req, live_emit),
+            Err(err) => vec![Self::parse_error_response(format!("Parse error: {}", err))],
         }
     }
 
     pub fn process_request(&mut self, req: serde_json::Value) -> Vec<serde_json::Value> {
-        let Some(id) = req.get("id").cloned() else {
-            return Vec::new();
-        };
+        self.process_request_live(req, None)
+    }
+
+    fn process_request_live(
+        &mut self,
+        req: serde_json::Value,
+        live_emit: Option<&mut dyn FnMut(serde_json::Value)>,
+    ) -> Vec<serde_json::Value> {
         let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
         let params = req.get("params").cloned().unwrap_or_else(|| serde_json::json!({}));
+        let Some(id) = req.get("id").cloned() else {
+            if method == "notifications/cancelled" {
+                if let Some(req_id) = params.get("requestId") {
+                    self.cancel_tracker.cancel(req_id);
+                }
+            }
+            return Vec::new();
+        };
 
         let primary = match method {
             "initialize" => self.handle_initialize(id, &params),
@@ -534,7 +385,7 @@ impl McpServer {
                 "id": id,
                 "result": { "tools": self.tool_schemas() }
             }),
-            "tools/call" => self.handle_jsonrpc_tool_call(id, &params),
+            "tools/call" => self.handle_jsonrpc_tool_call(id, &params, live_emit),
             _ => serde_json::json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -545,8 +396,20 @@ impl McpServer {
             }),
         };
 
-        let mut out = vec![primary];
-        out.append(&mut self.pending_notifications);
+        let mut out = Vec::with_capacity(self.pending_notifications.len() + 1);
+        let mut post_notifications = Vec::new();
+        for notif in self.pending_notifications.drain(..) {
+            if notif.get("method").and_then(|v| v.as_str()) == Some("notifications/progress") {
+                out.push(notif);
+            } else {
+                post_notifications.push(notif);
+            }
+        }
+        if self.pending_notifications.capacity() > MAX_MCP_BUFFERED_PROGRESS {
+            self.pending_notifications.shrink_to_fit();
+        }
+        out.push(primary);
+        out.extend(post_notifications);
         out
     }
 
@@ -581,6 +444,7 @@ impl McpServer {
         &mut self,
         id: serde_json::Value,
         params: &serde_json::Value,
+        live_emit: Option<&mut dyn FnMut(serde_json::Value)>,
     ) -> serde_json::Value {
         let Some(tool_name) = params.get("name").and_then(|v| v.as_str()) else {
             return serde_json::json!({
@@ -596,8 +460,23 @@ impl McpServer {
             .get("arguments")
             .cloned()
             .unwrap_or_else(|| serde_json::json!({}));
+        let progress_token = params
+            .get("_meta")
+            .and_then(|m| m.get("progressToken"))
+            .filter(|v| is_valid_rpc_token(v))
+            .cloned();
+        let cancel_token = self.cancel_tracker.begin(id.clone());
+        let _guard = CancelScopeGuard {
+            tracker: Arc::clone(&self.cancel_tracker),
+        };
 
-        match self.handle_tool_call(tool_name, arguments) {
+        match self.handle_tool_call_with_context(
+            tool_name,
+            arguments,
+            Some(cancel_token),
+            progress_token,
+            live_emit,
+        ) {
             Ok(mut res) => {
                 if !self.supports_structured_content() {
                     if let Some(obj) = res.as_object_mut() {
@@ -624,18 +503,53 @@ impl McpServer {
         }
     }
 
-    pub fn run_stdio<R: BufRead, W: Write>(
+    fn dispatch_stdio_line<W: Write>(&mut self, line: &str, writer: &mut W) -> std::io::Result<()> {
+        let mut write_err: Option<std::io::Error> = None;
+        let emit_tracker = Arc::clone(&self.cancel_tracker);
+        let responses = self.process_raw_line_live(
+            line,
+            Some(&mut |notif| {
+                if write_err.is_none() {
+                    if let Err(err) = writeln!(writer, "{}", notif).and_then(|_| writer.flush()) {
+                        write_err = Some(err);
+                        emit_tracker.cancel_active();
+                    }
+                }
+            }),
+        );
+        if let Some(err) = write_err {
+            return Err(err);
+        }
+        for message in responses {
+            writeln!(writer, "{}", message)?;
+        }
+        writer.flush()
+    }
+
+    pub fn run_stdio<R: BufRead + Send + 'static, W: Write>(
         &mut self,
         reader: R,
         mut writer: W,
     ) -> std::io::Result<()> {
-        for line in reader.lines() {
-            let line = line?;
-            for message in self.process_raw_line(&line) {
-                writeln!(writer, "{}", message)?;
+        let tracker = Arc::clone(&self.cancel_tracker);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<StdinFrame>(MAX_MCP_CHANNEL_CAPACITY);
+        let reader_handle = spawn_stdio_reader(reader, tracker, tx);
+
+        while let Ok(frame) = rx.recv() {
+            let step = match frame {
+                StdinFrame::IoError(err) => Err(err),
+                StdinFrame::ParseError(msg) => {
+                    let resp = Self::parse_error_response(msg);
+                    writeln!(writer, "{}", resp).and_then(|_| writer.flush())
+                }
+                StdinFrame::Line(line) => self.dispatch_stdio_line(&line, &mut writer),
+            };
+            if let Err(err) = step {
+                drop(rx);
+                return Err(err);
             }
-            writer.flush()?;
         }
+        let _ = reader_handle.join();
         Ok(())
     }
 
@@ -670,7 +584,7 @@ impl McpServer {
             .engine
             .render_slot_agent_view(Some(resolved_id), eff_cols, eff_rows)
             .map_err(|e| McpError::ExecutionFailed(e.to_string()))?;
-        let status_str = format_engine_status(self.engine.status());
+        let status_str = self.engine.status().to_string();
         let slot_label = resolved_id.to_string();
 
         self.toon_buf.clear();
@@ -691,8 +605,7 @@ impl McpServer {
 
     fn tool_read_viewport(&mut self, args: serde_json::Value) -> Result<serde_json::Value, McpError> {
         let slot_id = parse_optional_slot_id(&args)?;
-        let cols = args.get("cols").and_then(|v| v.as_u64()).map(|v| v as usize);
-        let rows = args.get("rows").and_then(|v| v.as_u64()).map(|v| v as usize);
+        let (cols, rows) = parse_optional_viewport_dims(&args)?;
         let formatted = self.render_formatted_slot_viewport(slot_id, cols, rows)?;
         Ok(format_mcp_tool_result(formatted, None, false))
     }
@@ -764,16 +677,16 @@ impl McpServer {
             .and_then(|v| v.as_str())
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| McpError::InvalidArgs("Missing or empty path parameter".to_string()))?;
-        let offset = args.get("offset").and_then(|v| v.as_u64());
-        let backing_override = match args.get("backing").and_then(|v| v.as_str()) {
+        let offset = parse_optional_u64(&args, "offset")?;
+        let backing_override = match parse_optional_str(&args, "backing")? {
             Some(raw) => Some(
                 BackingMode::parse(raw)
                     .ok_or_else(|| McpError::InvalidArgs(format!("Invalid backing mode '{}'", raw)))?,
             ),
             None => None,
         };
-        let preload_override = args.get("preload").and_then(|v| v.as_bool());
-        let focus = args.get("focus").and_then(|v| v.as_bool()).unwrap_or(true);
+        let preload_override = parse_optional_bool(&args, "preload")?;
+        let focus = parse_optional_bool(&args, "focus")?.unwrap_or(true);
 
         let opened = self
             .engine
@@ -800,7 +713,7 @@ impl McpServer {
             }
             Err(_) => (path_str.to_string(), self.engine.transformer.id().to_string()),
         };
-        let status_str = format_engine_status(self.engine.status());
+        let status_str = self.engine.status().to_string();
         let data = format_open_file_json(&opened, &opened_path, &view_id, &status_str);
         let include_structured = self.supports_structured_content();
         Ok(format_mcp_value_result(data, &mut self.toon_buf, include_structured))
@@ -809,7 +722,7 @@ impl McpServer {
     fn tool_file_info(&mut self, args: serde_json::Value) -> Result<serde_json::Value, McpError> {
         let slot_id = parse_optional_slot_id(&args)?;
         self.engine.sync_focus_slot_metadata();
-        let status_str = format_engine_status(self.engine.status());
+        let status_str = self.engine.status().to_string();
         let workspace_root = self.engine.workspace_root.display().to_string();
         let include_structured = self.supports_structured_content();
 
@@ -843,34 +756,73 @@ impl McpServer {
         Ok(format_mcp_value_result(data, &mut self.toon_buf, include_structured))
     }
 
-    fn store_slot_search_matches(&mut self, resolved_id: SlotId, matches: &[crate::search::GrepMatch]) {
-        let active_idx = if matches.is_empty() { None } else { Some(0) };
-        if Some(resolved_id) == self.engine.slots.focus_id() {
-            self.engine.grep_state.matches = matches.to_vec();
-            self.engine.grep_state.active_match_index = active_idx;
-            self.engine.is_dirty = true;
-        } else if let Ok(slot) = self.engine.slots.resolve_target_mut(Some(resolved_id)) {
-            slot.grep_state.matches = matches.to_vec();
-            slot.grep_state.active_match_index = active_idx;
-        }
+    fn run_slot_search_with_progress(
+        &mut self,
+        resolved_id: SlotId,
+        parsed: &ParsedSearchToolArgs,
+        start_offset: u64,
+        token: &Arc<AtomicBool>,
+        ptok: &serde_json::Value,
+        mut live_emit: Option<&mut dyn FnMut(serde_json::Value)>,
+    ) -> Result<(StreamSearchResult, Vec<serde_json::Value>), McpError> {
+        let mut buffered_progress: Vec<serde_json::Value> = Vec::new();
+        let min_interval = Duration::from_millis(DEFAULT_MCP_PROGRESS_INTERVAL_MS);
+        let mut last_emit: Option<Instant> = None;
+        let mut last_progress: u64 = 0;
+
+        let mut progress_cb = |progress: u64, total: u64| {
+            let now = Instant::now();
+            let is_first = last_emit.is_none();
+            let is_final = progress >= total && progress > last_progress;
+            let interval_ok = last_emit.is_some_and(|t| now.duration_since(t) >= min_interval);
+            if !(is_first || is_final || interval_ok) {
+                return;
+            }
+            last_emit = Some(now);
+            last_progress = progress;
+            let notif = serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/progress",
+                "params": { "progressToken": ptok, "progress": progress, "total": total }
+            });
+            if let Some(emit) = live_emit.as_deref_mut() {
+                emit(notif);
+            } else if buffered_progress.len() < MAX_MCP_BUFFERED_PROGRESS {
+                buffered_progress.push(notif);
+            } else if is_final {
+                if let Some(last) = buffered_progress.last_mut() {
+                    *last = notif;
+                }
+            }
+        };
+        let result = self
+            .engine
+            .stream_search_slot(
+                Some(resolved_id),
+                &parsed.query,
+                parsed.query_mode,
+                start_offset,
+                parsed.direction,
+                parsed.budget,
+                token,
+                Some(&mut progress_cb),
+            )
+            .map_err(|e| McpError::ExecutionFailed(e.to_string()))?;
+        Ok((result, buffered_progress))
     }
 
-    fn tool_search(&mut self, args: serde_json::Value) -> Result<serde_json::Value, McpError> {
-        let query = args
-            .get("query")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| McpError::InvalidArgs("Missing query parameter".to_string()))?;
-        let mode = args
-            .get("mode")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| McpError::InvalidArgs("Missing mode parameter".to_string()))?;
-        let effective_query = prepare_search_query(query, mode)?;
-        let slot_id = parse_optional_slot_id(&args)?;
-
+    fn tool_search(
+        &mut self,
+        args: serde_json::Value,
+        cancel_token: Option<Arc<AtomicBool>>,
+        progress_token: Option<serde_json::Value>,
+        live_emit: Option<&mut dyn FnMut(serde_json::Value)>,
+    ) -> Result<serde_json::Value, McpError> {
+        let parsed = parse_search_tool_args(&args)?;
         let slot = self
             .engine
             .slots
-            .resolve_target(slot_id)
+            .resolve_target(parsed.slot_id)
             .map_err(|e| McpError::ExecutionFailed(e.to_string()))?;
         let resolved_id = slot.id;
         let default_offset = if Some(resolved_id) == self.engine.slots.focus_id() {
@@ -878,44 +830,36 @@ impl McpServer {
         } else {
             slot.cursor_offset
         };
-        let start_offset = args
-            .get("start_offset")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(default_offset);
-        let max_matches = args
-            .get("max_matches")
-            .and_then(|v| v.as_u64())
-            .map(|v| (v as usize).clamp(1, MAX_MCP_SEARCH_MATCHES))
-            .unwrap_or(DEFAULT_MCP_SEARCH_MAX_MATCHES);
+        let start_offset = parsed.start_offset.unwrap_or(default_offset);
+        let token = cancel_token.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
 
-        let result = self
-            .engine
-            .search_slot_sync(
-                Some(resolved_id),
-                effective_query,
+        let result = if let Some(ref ptok) = progress_token {
+            let (res, buffered) = self.run_slot_search_with_progress(
+                resolved_id,
+                &parsed,
                 start_offset,
-                max_matches.saturating_mul(2),
-                DEFAULT_MCP_SEARCH_CHUNK_SIZE,
-            )
-            .map_err(|e| McpError::ExecutionFailed(e.to_string()))?;
+                &token,
+                ptok,
+                live_emit,
+            )?;
+            self.pending_notifications.extend(buffered);
+            res
+        } else {
+            self.engine
+                .stream_search_slot(
+                    Some(resolved_id),
+                    &parsed.query,
+                    parsed.query_mode,
+                    start_offset,
+                    parsed.direction,
+                    parsed.budget,
+                    &token,
+                    None,
+                )
+                .map_err(|e| McpError::ExecutionFailed(e.to_string()))?
+        };
 
-        let mut filtered: Vec<_> = result
-            .matches
-            .into_iter()
-            .filter(|m| m.start >= start_offset)
-            .collect();
-        let truncated = result.has_more_forward || filtered.len() > max_matches;
-        filtered.truncate(max_matches);
-        self.store_slot_search_matches(resolved_id, &filtered);
-
-        let data = format_search_matches_output(
-            resolved_id,
-            query,
-            mode,
-            start_offset,
-            truncated,
-            &filtered,
-        );
+        let data = format_stream_search_output(resolved_id, &parsed.query, &parsed.mode, &result);
         let include_structured = self.supports_structured_content();
         Ok(format_mcp_value_result(data, &mut self.toon_buf, include_structured))
     }
@@ -929,20 +873,10 @@ impl McpServer {
             .and_then(|v| v.as_u64())
             .ok_or_else(|| McpError::InvalidArgs("Missing or invalid offset parameter".to_string()))?;
         let slot_id = parse_optional_slot_id(&args)?;
-        let cols = args
-            .get("cols")
-            .and_then(|v| v.as_u64())
-            .map(|v| v as usize)
-            .unwrap_or(DEFAULT_MCP_COLS);
-        let rows = args
-            .get("rows")
-            .and_then(|v| v.as_u64())
-            .map(|v| v as usize)
-            .unwrap_or(DEFAULT_MCP_ROWS);
-        let include_viewport = args
-            .get("include_viewport")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        let (cols_opt, rows_opt) = parse_optional_viewport_dims(&args)?;
+        let cols = cols_opt.unwrap_or(DEFAULT_MCP_COLS);
+        let rows = rows_opt.unwrap_or(DEFAULT_MCP_ROWS);
+        let include_viewport = parse_optional_bool(&args, "include_viewport")?.unwrap_or(false);
 
         let resolved_id = self
             .engine
@@ -1022,8 +956,10 @@ impl McpServer {
             .and_then(|v| v.as_u64())
             .and_then(|v| usize::try_from(v).ok())
             .filter(|&v| v > 0)
-            .ok_or_else(|| McpError::InvalidArgs("Missing or invalid len parameter (must be >= 1)".to_string()))?;
-        let label = args.get("label").and_then(|v| v.as_str()).map(String::from);
+            .ok_or_else(|| {
+                McpError::InvalidArgs("Missing or invalid len parameter (must be >= 1)".to_string())
+            })?;
+        let label = parse_optional_str(&args, "label")?.map(String::from);
 
         let resolved_id = self
             .engine
@@ -1080,6 +1016,17 @@ impl McpServer {
         tool_name: &str,
         args: serde_json::Value,
     ) -> Result<serde_json::Value, McpError> {
+        self.handle_tool_call_with_context(tool_name, args, None, None, None)
+    }
+
+    fn handle_tool_call_with_context(
+        &mut self,
+        tool_name: &str,
+        args: serde_json::Value,
+        cancel_token: Option<Arc<AtomicBool>>,
+        progress_token: Option<serde_json::Value>,
+        live_emit: Option<&mut dyn FnMut(serde_json::Value)>,
+    ) -> Result<serde_json::Value, McpError> {
         match tool_name {
             "read_viewport" => self.tool_read_viewport(args),
             "list_available_views" => self.tool_list_available_views(),
@@ -1087,12 +1034,25 @@ impl McpServer {
             "navigate_offset" => self.tool_navigate_offset(args),
             "open_file" => self.tool_open_file(args),
             "file_info" => self.tool_file_info(args),
-            "search" => self.tool_search(args),
+            "search" => self.tool_search(args, cancel_token, progress_token, live_emit),
             "list_slots" => self.tool_list_slots(),
             "close_slot" => self.tool_close_slot(args),
             "pin_region" => self.tool_pin_region(args),
             "unpin_region" => self.tool_unpin_region(args),
-            _ => self.active_view.invoke_tool(&self.engine, tool_name, args),
+            _ => {
+                let is_plugin_tool = self
+                    .active_view
+                    .tool_schemas()
+                    .iter()
+                    .any(|s| s.get("name").and_then(|v| v.as_str()) == Some(tool_name));
+                if is_plugin_tool {
+                    let slot_id = parse_optional_slot_id(&args)?;
+                    self.engine
+                        .prepare_slot_for_plugin_read(slot_id, DEFAULT_MCP_COLS, DEFAULT_MCP_ROWS)
+                        .map_err(|e| McpError::ExecutionFailed(e.to_string()))?;
+                }
+                self.active_view.invoke_tool(&self.engine, tool_name, args)
+            }
         }
     }
 }

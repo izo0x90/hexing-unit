@@ -1,6 +1,5 @@
 use clap::Parser;
-use std::path::{Path, PathBuf};
-use sysinfo::System;
+use std::path::{Component, Path, PathBuf};
 
 use hexing_unit::backing::{BackingConfig, BackingMode};
 use hexing_unit::engine::FileEngine;
@@ -20,7 +19,7 @@ struct Args {
     #[arg(value_name = "FILE")]
     file_path: Option<PathBuf>,
 
-    /// Set a custom buffer capacity (e.g., "512MB", "10KB", or raw bytes "104857600")
+    /// Set a custom buffer/memory budget fallback (e.g., "512MB", "10KB", or raw bytes "104857600")
     #[arg(short, long, value_name = "SIZE")]
     buffer_size: Option<String>,
 
@@ -80,47 +79,90 @@ struct Args {
     #[arg(long, value_name = "LIMIT")]
     match_limit: Option<usize>,
 
-    /// Chunk size for search threads (e.g., "100MB", "10KB", or raw bytes)
+    /// Chunk size for search threads (e.g., "4MB", "10KB", or raw bytes)
     #[arg(long, value_name = "SIZE")]
     search_chunk_size: Option<String>,
 }
 
-/// Robust, cross-platform query for free system memory.
+/// Robust, cross-platform query for free system memory (delegates to `os_io`).
 fn get_free_system_memory() -> Option<u64> {
-    let mut sys = System::new();
-    sys.refresh_memory();
-    Some(sys.available_memory())
+    hexing_unit::os_io::available_memory_bytes()
+}
+
+fn parse_positive_cli_size(flag: &str, raw: &str) -> std::io::Result<u64> {
+    let parsed = hexing_unit::buffered_file::size::parse_size(raw).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Invalid size '{}' for {}", raw, flag),
+        )
+    })?;
+    if parsed == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Size for {} must be > 0", flag),
+        ));
+    }
+    Ok(parsed)
 }
 
 /// Builds a [`BackingConfig`] from CLI dials combined with live available system memory.
-fn resolve_backing_config(args: &Args) -> BackingConfig {
+fn resolve_backing_config(args: &Args) -> std::io::Result<BackingConfig> {
     let mode = if args.snapshot {
         BackingMode::Snapshot
+    } else if let Some(raw) = args.backing.as_deref() {
+        BackingMode::parse(raw).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "Invalid --backing mode '{}': expected auto, snapshot, mmap, or pread",
+                    raw
+                ),
+            )
+        })?
     } else {
-        args.backing
-            .as_deref()
-            .and_then(BackingMode::parse)
-            .unwrap_or(BackingMode::Auto)
+        BackingMode::Auto
     };
-    let max_memory_bytes = args
-        .max_memory
-        .as_deref()
-        .and_then(hexing_unit::buffered_file::size::parse_size);
+
+    let max_memory_bytes = if let Some(raw) = args.max_memory.as_deref() {
+        Some(parse_positive_cli_size("--max-memory", raw)?)
+    } else if let Some(raw) = args.buffer_size.as_deref() {
+        Some(parse_positive_cli_size("--buffer-size", raw)?)
+    } else {
+        None
+    };
+
     let available_memory_bytes =
         get_free_system_memory().unwrap_or(DEFAULT_MAX_MEMORY_FALLBACK);
 
-    BackingConfig {
+    Ok(BackingConfig {
         mode,
         max_memory_bytes,
         no_mmap: args.no_mmap,
         preload: args.preload,
         heap_snapshot_threshold: DEFAULT_HEAP_SNAPSHOT_THRESHOLD,
         available_memory_bytes,
+    })
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
     }
+    out
 }
 
 /// Resolves the effective workspace root: uses explicit `--workspace` if provided, else `cwd`,
-/// auto-anchoring to an explicit CLI file's parent directory if that file lies outside `cwd`.
+/// auto-anchoring to an explicit CLI file's parent directory only when the lexical path itself
+/// lies outside `cwd` (never widening `workspace_root` for a symlink inside `cwd`).
 fn resolve_workspace_root(explicit_workspace: Option<&Path>, file_path: Option<&Path>) -> PathBuf {
     if let Some(dir) = explicit_workspace {
         return dir.to_path_buf();
@@ -129,8 +171,17 @@ fn resolve_workspace_root(explicit_workspace: Option<&Path>, file_path: Option<&
     let Some(target) = file_path else {
         return cwd;
     };
+    let lexical_cwd = normalize_lexical(&cwd);
+    let lexical_target = if target.is_absolute() {
+        normalize_lexical(target)
+    } else {
+        normalize_lexical(&cwd.join(target))
+    };
+    if lexical_target.starts_with(&lexical_cwd) {
+        return cwd;
+    }
     let canonical_cwd = std::fs::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
-    let canonical_target = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+    let canonical_target = std::fs::canonicalize(target).unwrap_or(lexical_target);
     if canonical_target.starts_with(&canonical_cwd) {
         return cwd;
     }
@@ -166,9 +217,9 @@ fn run_mcp_server(
     let mut mcp_server = hexing_unit::mcp::McpServer::new(engine, plugin_manager);
     mcp_server.set_emit_structured_content(emit_structured_content);
 
-    let stdin = std::io::stdin();
+    let reader = std::io::BufReader::new(std::io::stdin());
     let stdout = std::io::stdout();
-    mcp_server.run_stdio(stdin.lock(), stdout.lock())
+    mcp_server.run_stdio(reader, stdout.lock())
 }
 
 fn run_tui(
@@ -264,7 +315,7 @@ fn resolve_buffer_capacity(custom_size: Option<&str>, file_len: u64) -> usize {
 fn main() -> std::io::Result<()> {
     let args = Args::parse();
     let config = build_config_from_args(&args);
-    let backing_config = resolve_backing_config(&args);
+    let backing_config = resolve_backing_config(&args)?;
     let workspace_root =
         resolve_workspace_root(args.workspace.as_deref(), args.file_path.as_deref());
 
@@ -369,7 +420,7 @@ mod tests {
     #[test]
     fn test_resolve_backing_config_cli_dials() {
         let default_args = Args::try_parse_from(["hexing_unit"]).unwrap();
-        let default_cfg = resolve_backing_config(&default_args);
+        let default_cfg = resolve_backing_config(&default_args).unwrap();
         assert_eq!(default_cfg.mode, BackingMode::Auto);
         assert!(default_cfg.max_memory_bytes.is_none());
         assert!(!default_cfg.no_mmap);
@@ -385,7 +436,7 @@ mod tests {
             "--preload",
         ])
         .unwrap();
-        let dialed_cfg = resolve_backing_config(&dialed_args);
+        let dialed_cfg = resolve_backing_config(&dialed_args).unwrap();
         assert_eq!(dialed_cfg.mode, BackingMode::Mmap);
         assert_eq!(
             dialed_cfg.max_memory_bytes,
@@ -394,9 +445,24 @@ mod tests {
         assert!(dialed_cfg.no_mmap);
         assert!(dialed_cfg.preload);
 
+        // --buffer-size acts as fallback RAM budget when --max-memory is unset
+        let buf_args = Args::try_parse_from(["hexing_unit", "--buffer-size", "64MB"]).unwrap();
+        let buf_cfg = resolve_backing_config(&buf_args).unwrap();
+        assert_eq!(
+            buf_cfg.max_memory_bytes,
+            Some(64 * hexing_unit::config::BYTES_PER_MB)
+        );
+
         let snap_args =
             Args::try_parse_from(["hexing_unit", "--backing", "pread", "--snapshot"]).unwrap();
-        let snap_cfg = resolve_backing_config(&snap_args);
+        let snap_cfg = resolve_backing_config(&snap_args).unwrap();
         assert_eq!(snap_cfg.mode, BackingMode::Snapshot);
+
+        // Invalid --backing and zero/invalid --max-memory are rejected cleanly
+        let bad_backing = Args::try_parse_from(["hexing_unit", "--backing", "bogus"]).unwrap();
+        assert!(resolve_backing_config(&bad_backing).is_err());
+
+        let zero_mem = Args::try_parse_from(["hexing_unit", "--max-memory", "0"]).unwrap();
+        assert!(resolve_backing_config(&zero_mem).is_err());
     }
 }

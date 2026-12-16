@@ -373,4 +373,62 @@ fn test_steady_state_zero_allocations_dynamic() {
         "Steady-state TUI rendering executed {} heap allocation(s) during hot-path loop!",
         alloc_count
     );
+
+    // 3. Verify 1 MiB PagedPread read-ahead window caches reads & slides with 0 heap allocations
+    verify_paged_pread_window_cache_and_zero_alloc_slide();
+}
+
+fn verify_paged_pread_window_cache_and_zero_alloc_slide() {
+    use hexing_unit::backing::{BackingConfig, BackingMode, FileBacking};
+    use hexing_unit::buffered_file::BufferedFileView;
+    use std::io::Write;
+
+    let path = std::env::temp_dir().join("hexing_zero_alloc_pread_window.bin");
+    let mut payload = vec![b'A'; 256 * 1024];
+    payload[0..8].copy_from_slice(b"INITIAL!");
+    std::fs::write(&path, &payload).unwrap();
+
+    let backing = FileBacking::open(
+        &path,
+        &BackingConfig {
+            mode: BackingMode::PagedPread,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut view = BufferedFileView::from_backing(backing, 64, 0).unwrap();
+    assert_eq!(&view.active_bytes()[..8], b"INITIAL!");
+
+    // Mutate file on disk without invalidating window -> cached window must serve old bytes (0 preads)
+    {
+        let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.write_all(b"MUTATED!").unwrap();
+    }
+    view.set_viewport_start(16).unwrap();
+    view.set_viewport_start(0).unwrap();
+    assert_eq!(&view.active_bytes()[..8], b"INITIAL!");
+
+    // Steady-state slides inside the cached window must perform ZERO heap allocations
+    {
+        let _guard = AllocationGuard::new();
+        for _ in 0..200 {
+            let _ = view.slide_view_by_bytes(16, true).unwrap();
+        }
+        for _ in 0..200 {
+            let _ = view.slide_view_by_bytes(-16, true).unwrap();
+        }
+        let allocs = ALLOC_COUNT.load(Ordering::SeqCst);
+        assert_eq!(
+            allocs, 0,
+            "PagedPread in-window slide_view_by_bytes must execute with 0 heap allocations, got {}",
+            allocs
+        );
+    }
+
+    // After invalidate_read_window(), reload must observe the mutated disk bytes
+    view.invalidate_read_window();
+    view.set_viewport_start(0).unwrap();
+    assert_eq!(&view.active_bytes()[..8], b"MUTATED!");
+
+    let _ = std::fs::remove_file(&path);
 }

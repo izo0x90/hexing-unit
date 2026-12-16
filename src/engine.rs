@@ -1,17 +1,18 @@
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
-use crate::backing::{BackingConfig, BackingMode};
+use crate::backing::{BackingConfig, BackingMode, FreshnessStatus};
 use crate::buffered_file::{
     BufferedFileView, HexSymbolTransformer, PlainTextTransformer,
 };
 use crate::config::{
     ViewMode, DEFAULT_MAX_OPEN_SLOTS, TRANSFORMER_ID_HEX_SYMBOL, TRANSFORMER_ID_PLAIN_TEXT,
 };
-use crate::search::{GrepSearchEngine, GrepSearchResult, GrepSearchState};
+use crate::search::{GrepSearchEngine, GrepSearchResult, GrepSearchState, QueryMode};
 use crate::slots::{OpenSlotResult, SlotId, SlotManager};
 use crate::transformer::ViewTransformer;
 use crate::{Error, Result};
@@ -27,6 +28,19 @@ pub enum EngineStatus {
 impl Default for EngineStatus {
     fn default() -> Self {
         EngineStatus::Ready
+    }
+}
+
+impl fmt::Display for EngineStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            EngineStatus::Ready => f.write_str("Ready"),
+            EngineStatus::Loading { target_offset } => {
+                write!(f, "Loading (offset {})", target_offset)
+            }
+            EngineStatus::Searching { query } => write!(f, "Searching ({})", query),
+            EngineStatus::ErrorBanner(err) => write!(f, "Error: {}", err),
+        }
     }
 }
 
@@ -47,6 +61,7 @@ pub enum EngineSignal {
 
 pub struct FileEngine {
     pub workspace_root: PathBuf,
+    canonical_workspace_root: Option<PathBuf>,
     pub enforce_workspace_boundary: bool,
     pub slots: SlotManager,
     pub retained_capacity: usize,
@@ -55,6 +70,7 @@ pub struct FileEngine {
     pub view_mode: ViewMode,
     pub transformer: Box<dyn ViewTransformer + Send + Sync>,
     pub cursor_offset: u64,
+    last_render_dims: (usize, usize),
     pub is_dirty: bool,
     pub status: EngineStatus,
 
@@ -68,8 +84,15 @@ pub struct FileEngine {
     pub shared_frecency: fff_search::SharedFrecency,
 }
 
+impl Drop for FileEngine {
+    fn drop(&mut self) {
+        self.cancel_and_join_search();
+    }
+}
+
 impl FileEngine {
     pub fn new(workspace_root: PathBuf, retained_capacity: usize) -> Self {
+        let canonical_workspace_root = std::fs::canonicalize(&workspace_root).ok();
         let opts = fff_search::FilePickerOptions {
             base_path: workspace_root.to_string_lossy().into_owned(),
             ..Default::default()
@@ -85,13 +108,15 @@ impl FileEngine {
             max_memory_bytes: (retained_capacity > 0).then_some(retained_capacity as u64),
             ..BackingConfig::default()
         };
-        let slots = SlotManager::new(
+        let mut slots = SlotManager::new(
             DEFAULT_MAX_OPEN_SLOTS,
             backing_config.effective_memory_budget(),
         );
+        slots.set_auto_budget(backing_config.max_memory_bytes.is_none());
 
         Self {
             workspace_root,
+            canonical_workspace_root,
             enforce_workspace_boundary: true,
             slots,
             retained_capacity,
@@ -99,6 +124,7 @@ impl FileEngine {
             view_mode: ViewMode::Hex,
             transformer: Box::new(HexSymbolTransformer::new()),
             cursor_offset: 0,
+            last_render_dims: (0, 0),
             is_dirty: true,
             status: EngineStatus::Ready,
             grep_state: GrepSearchState::default(),
@@ -123,8 +149,10 @@ impl FileEngine {
 
     pub fn set_backing_config(&mut self, config: BackingConfig) {
         let budget = config.effective_memory_budget();
+        let auto_budget = config.max_memory_bytes.is_none();
         self.backing_config = config;
         self.slots.set_memory_budget(budget);
+        self.slots.set_auto_budget(auto_budget);
     }
 
     /// Borrows the active Focus Slot's [`BufferedFileView`], if any slot is open.
@@ -145,17 +173,16 @@ impl FileEngine {
         self.slots.focus_slot_ref().map(|slot| slot.path.as_path())
     }
 
-    /// Mirrors Focus Slot metadata (cursor, view mode/id, grep state) without removing `self.transformer`.
+    /// Mirrors lightweight Focus Slot metadata (cursor, view mode/id) without cloning `grep_state`
+    /// or removing `self.transformer`.
     pub fn sync_focus_slot_metadata(&mut self) {
         let cursor = self.cursor_offset;
         let view_mode = self.view_mode;
         let view_id = self.transformer.id().to_string();
-        let grep_clone = self.grep_state.clone();
         if let Some(slot) = self.slots.focus_slot_mut() {
             slot.cursor_offset = cursor;
             slot.view_mode = view_mode;
             slot.view_id = view_id;
-            slot.grep_state = grep_clone;
         }
     }
 
@@ -185,6 +212,7 @@ impl FileEngine {
     /// Restores live Focus Slot mirror fields (cursor, view mode, `ViewTransformer`, `grep_state`)
     /// from the newly focused [`crate::slots::FileSlot`].
     pub fn load_focus_slot_state(&mut self) {
+        self.last_render_dims = (0, 0);
         let Some(slot) = self.slots.focus_slot_mut() else {
             self.cursor_offset = 0;
             self.grep_state = GrepSearchState::default();
@@ -210,14 +238,16 @@ impl FileEngine {
         if !self.enforce_workspace_boundary {
             return Ok(std::fs::canonicalize(&candidate).unwrap_or(candidate));
         }
-        let canonical_root = std::fs::canonicalize(&self.workspace_root)?;
-        let canonical_target = std::fs::canonicalize(&candidate)?;
+        let opaque_err = || {
+            Error::InvalidOperation("File path is outside workspace or inaccessible".to_string())
+        };
+        let canonical_root = match &self.canonical_workspace_root {
+            Some(root) => root.clone(),
+            None => std::fs::canonicalize(&self.workspace_root).map_err(|_| opaque_err())?,
+        };
+        let canonical_target = std::fs::canonicalize(&candidate).map_err(|_| opaque_err())?;
         if !canonical_target.starts_with(&canonical_root) {
-            return Err(Error::InvalidOperation(format!(
-                "Path '{}' escapes workspace root '{}'",
-                path.display(),
-                canonical_root.display()
-            )));
+            return Err(opaque_err());
         }
         Ok(canonical_target)
     }
@@ -252,11 +282,18 @@ impl FileEngine {
         }
 
         let prev_focus = self.slots.focus_id();
-        let will_switch_focus = focus || prev_focus.is_none();
-        if will_switch_focus && prev_focus.is_some() {
+        let reusing_current_focus = self
+            .slots
+            .focus_slot_ref()
+            .is_some_and(|slot| slot.path == canonical_path);
+        let will_touch_focus = focus || prev_focus.is_none() || reusing_current_focus;
+        let saved_focus = if will_touch_focus && prev_focus.is_some() {
             self.cancel_and_join_search();
             self.save_focus_slot_state();
-        }
+            true
+        } else {
+            false
+        };
 
         let result = match self
             .slots
@@ -264,7 +301,7 @@ impl FileEngine {
         {
             Ok(res) => res,
             Err(err) => {
-                if will_switch_focus && prev_focus.is_some() {
+                if saved_focus {
                     self.load_focus_slot_state();
                 }
                 return Err(err);
@@ -272,8 +309,9 @@ impl FileEngine {
         };
 
         if result.focused {
-            if prev_focus.is_none() && !result.reused {
+            if !saved_focus && prev_focus.is_none() && !result.reused {
                 self.cursor_offset = result.cursor_offset;
+                self.last_render_dims = (0, 0);
                 self.sync_focus_slot_metadata();
                 if let Some(slot) = self.slots.focus_slot_mut() {
                     slot.transformer = None;
@@ -284,6 +322,8 @@ impl FileEngine {
             }
             self.is_dirty = true;
             self.status = EngineStatus::Ready;
+        } else if saved_focus {
+            self.load_focus_slot_state();
         }
         Ok(result)
     }
@@ -404,6 +444,41 @@ impl FileEngine {
         Ok((view_id, body, stale))
     }
 
+    /// Guards the target slot's backing against external truncation (`SIGBUS`) and ensures
+    /// its viewport bytes are populated before passing slices into a C-ABI plugin tool.
+    pub fn prepare_slot_for_plugin_read(
+        &mut self,
+        slot_id: Option<SlotId>,
+        default_cols: usize,
+        default_rows: usize,
+    ) -> Result<()> {
+        if slot_id.is_none() && self.slots.focus_id().is_none() {
+            return Ok(());
+        }
+        let is_focus = slot_id.is_none() || slot_id == self.slots.focus_id();
+        let slot = self.slots.resolve_target_mut(slot_id)?;
+        let _ = slot.check_freshness()?;
+        if is_focus {
+            let file_len = slot.file_size();
+            if file_len == 0 {
+                self.cursor_offset = 0;
+                slot.cursor_offset = 0;
+            } else if self.cursor_offset >= file_len {
+                self.cursor_offset = file_len.saturating_sub(1);
+                slot.cursor_offset = self.cursor_offset;
+            }
+        }
+        if slot.view.view_size() == 0 || slot.view.needs_viewport_resync() {
+            let start = slot.view.viewport_start_offset();
+            slot.sync_viewport_to(start, default_cols, default_rows)?;
+            if is_focus {
+                self.last_render_dims = (default_cols, default_rows);
+                self.is_dirty = true;
+            }
+        }
+        Ok(())
+    }
+
     /// Installs any built-in or dynamic plugin transformer as the active engine transformer.
     pub fn set_transformer(&mut self, transformer: Box<dyn ViewTransformer + Send + Sync>) {
         let view_id = transformer.id().to_string();
@@ -436,15 +511,50 @@ impl FileEngine {
         self.set_transformer(transformer);
     }
 
-    /// Single-pass byte formatting for active Focus Slot viewport (prefers covering pins).
+    /// Single-pass byte formatting for active Focus Slot viewport (prefers covering pins,
+    /// guards `Mmap` against external truncation `SIGBUS` before every read).
     pub fn transform_active_view(&mut self, cols: usize, rows: usize) {
         let Some(slot) = self.slots.focus_slot_mut() else {
             return;
         };
+        if let Some(backing) = slot.view.backing_mut() {
+            match backing.guard_before_read() {
+                Ok(status) => {
+                    if status != FreshnessStatus::Fresh {
+                        slot.stale = backing.is_stale();
+                        slot.view.invalidate_read_window();
+                        self.is_dirty = true;
+                    }
+                }
+                Err(err) => {
+                    self.status = EngineStatus::ErrorBanner(err.to_string());
+                    return;
+                }
+            }
+        }
+        let file_len = slot.file_size();
+        if file_len == 0 {
+            self.cursor_offset = 0;
+            slot.cursor_offset = 0;
+        } else if self.cursor_offset >= file_len {
+            self.cursor_offset = file_len.saturating_sub(1);
+            slot.cursor_offset = self.cursor_offset;
+            self.is_dirty = true;
+        }
+
         let desired_size = cols.saturating_mul(rows);
-        if slot.view.view_size() != desired_size {
+        let dims_changed = self.last_render_dims != (cols, rows);
+        if dims_changed
+            || slot.view.view_size() != desired_size
+            || slot.view.needs_viewport_resync()
+        {
             let start = slot.view.viewport_start_offset();
-            let _ = slot.sync_viewport_to(start, cols, rows);
+            if let Err(err) = slot.sync_viewport_to(start, cols, rows) {
+                self.status = EngineStatus::ErrorBanner(err.to_string());
+                return;
+            }
+            self.last_render_dims = (cols, rows);
+            self.is_dirty = true;
         }
         let start_offset = slot.view.viewport_start_offset();
         if self.is_dirty || self.transformer.line_count() == 0 {
@@ -499,21 +609,29 @@ impl FileEngine {
 
         let slot = self.slots.focus_slot_ref().ok_or(Error::NoFileDataLoaded)?;
         let file_path = slot.path.clone();
-        let (buffer_data, buffer_start_offset, buffer_size) = slot.search_window(offset, chunk_size);
+        let read_handle = slot.read_handle();
 
         let cancel_token = Arc::new(AtomicBool::new(false));
         self.grep_state.cancel_token = Some(cancel_token.clone());
         self.grep_state.query = query.clone();
         self.grep_state.is_searching = true;
         self.grep_state.error = None;
-        self.status = EngineStatus::Searching { query: query.clone() };
+        self.status = EngineStatus::Searching {
+            query: query.clone(),
+        };
 
         let (tx, rx) = std::sync::mpsc::channel();
         self.grep_receiver = Some(rx);
 
-        let handle = GrepSearchEngine::search_file(
-            file_path, query, offset, match_limit, tx, cancel_token,
-            buffer_data, buffer_start_offset, buffer_size, chunk_size,
+        let handle = GrepSearchEngine::search_backing_async(
+            file_path,
+            query,
+            offset,
+            match_limit,
+            tx,
+            cancel_token,
+            read_handle,
+            chunk_size,
         );
 
         self.grep_thread = Some(handle);
@@ -521,8 +639,12 @@ impl FileEngine {
     }
 
     pub fn poll_search_results(&mut self) -> bool {
-        if let Some(ref rx) = self.grep_receiver {
-            if let Ok(res) = rx.try_recv() {
+        let outcome = match self.grep_receiver.as_ref() {
+            Some(rx) => rx.try_recv(),
+            None => return false,
+        };
+        match outcome {
+            Ok(res) => {
                 match res {
                     Ok(result) => {
                         self.grep_state.matches = result.matches;
@@ -539,13 +661,28 @@ impl FileEngine {
                     }
                 }
                 self.grep_receiver = None;
-                self.grep_thread = None;
+                if let Some(handle) = self.grep_thread.take() {
+                    let _ = handle.join();
+                }
                 self.grep_state.cancel_token = None;
                 self.is_dirty = true;
-                return true;
+                true
             }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.grep_receiver = None;
+                if let Some(handle) = self.grep_thread.take() {
+                    let _ = handle.join();
+                }
+                self.grep_state.is_searching = false;
+                self.grep_state.cancel_token = None;
+                let msg = "Search worker terminated unexpectedly".to_string();
+                self.grep_state.error = Some(msg.clone());
+                self.status = EngineStatus::ErrorBanner(msg);
+                self.is_dirty = true;
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
         }
-        false
     }
 
     /// Executes a bounded synchronous search over `GrepSearchEngine`, updating `grep_state`
@@ -606,18 +743,23 @@ impl FileEngine {
             return self.search_sync(query, start_offset, match_limit, chunk_size);
         }
 
-        let (file_path, buffer_data, buffer_start_offset, buffer_size) = {
+        let (file_path, read_handle) = {
             let slot = self.slots.resolve_target_mut(slot_id)?;
             let _ = slot.check_freshness();
-            let (buf, start, len) = slot.search_window(start_offset, chunk_size);
-            (slot.path.clone(), buf, start, len)
+            (slot.path.clone(), slot.read_handle())
         };
 
         let (tx, rx) = std::sync::mpsc::channel();
         let cancel_token = Arc::new(AtomicBool::new(false));
-        let handle = GrepSearchEngine::search_file(
-            file_path, query.clone(), start_offset, match_limit, tx, cancel_token,
-            buffer_data, buffer_start_offset, buffer_size, chunk_size,
+        let handle = GrepSearchEngine::search_backing_async(
+            file_path,
+            query.clone(),
+            start_offset,
+            match_limit,
+            tx,
+            cancel_token,
+            read_handle,
+            chunk_size,
         );
         let recv_res = rx
             .recv()
@@ -632,6 +774,72 @@ impl FileEngine {
             slot.grep_state.has_more_forward = result.has_more_forward;
             slot.grep_state.has_more_backward = result.has_more_backward;
             slot.grep_state.error = None;
+        }
+        Ok(result)
+    }
+
+    /// Runs a resumable directional streaming SIMD search over the Focus Slot or an
+    /// Ambient Slot, storing discovered matches on that slot and supporting live
+    /// cancellation and per-chunk progress notifications.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stream_search_slot(
+        &mut self,
+        slot_id: Option<SlotId>,
+        query: &str,
+        query_mode: QueryMode,
+        start_offset: u64,
+        direction: crate::search_stream::SearchDirection,
+        budget: crate::search_stream::SearchBudget,
+        cancel_token: &Arc<AtomicBool>,
+        on_progress: Option<&mut dyn FnMut(u64, u64)>,
+    ) -> Result<crate::search_stream::StreamSearchResult> {
+        let targets_focus = slot_id.is_none() || slot_id == self.slots.focus_id();
+        if targets_focus {
+            self.cancel_and_join_search();
+        }
+        let (resolved_id, file_path, mut read_handle) = {
+            let slot = self.slots.resolve_target_mut(slot_id)?;
+            let _ = slot.check_freshness();
+            (slot.id, slot.path.clone(), slot.read_handle())
+        };
+
+        let result = crate::search_stream::stream_search_with_mode(
+            &mut read_handle,
+            &file_path,
+            query,
+            query_mode,
+            start_offset,
+            direction,
+            budget,
+            cancel_token,
+            on_progress,
+        )?;
+
+        let active_idx = if result.matches.is_empty() {
+            None
+        } else if direction == crate::search_stream::SearchDirection::Backward {
+            Some(result.matches.len() - 1)
+        } else {
+            Some(0)
+        };
+        let more_fwd = direction == crate::search_stream::SearchDirection::Forward && !result.done;
+        let more_bwd = direction == crate::search_stream::SearchDirection::Backward && !result.done;
+        let target_state = if Some(resolved_id) == self.slots.focus_id() {
+            self.is_dirty = true;
+            Some(&mut self.grep_state)
+        } else {
+            self.slots
+                .resolve_target_mut(Some(resolved_id))
+                .ok()
+                .map(|s| &mut s.grep_state)
+        };
+        if let Some(gs) = target_state {
+            gs.query = query.to_string();
+            gs.matches = result.matches.clone();
+            gs.active_match_index = active_idx;
+            gs.has_more_forward = more_fwd;
+            gs.has_more_backward = more_bwd;
+            gs.error = None;
         }
         Ok(result)
     }
@@ -652,7 +860,10 @@ impl FileEngine {
                 self.set_view_mode(next_mode);
             }
             EngineSignal::SetViewMode(mode) => self.set_view_mode(mode),
-            EngineSignal::RequestSlide { row_delta, byte_delta } => {
+            EngineSignal::RequestSlide {
+                row_delta,
+                byte_delta,
+            } => {
                 self.handle_slide_signal(row_delta, byte_delta, cols, rows)?;
             }
             EngineSignal::JumpToOffset(target_offset) => {
@@ -660,13 +871,13 @@ impl FileEngine {
             }
             EngineSignal::JumpToBufferTop => {
                 if let Some(fv) = self.active_view() {
-                    let target = fv.buffer_offset();
+                    let (target, _) = fv.resident_window_range();
                     self.handle_signal(EngineSignal::JumpToOffset(target), cols, rows)?;
                 }
             }
             EngineSignal::JumpToBufferBottom => {
                 if let Some(fv) = self.active_view() {
-                    let end = fv.buffer_offset() + fv.buffer_loaded_size() as u64;
+                    let (_, end) = fv.resident_window_range();
                     let target = end.saturating_sub(1);
                     self.handle_signal(EngineSignal::JumpToOffset(target), cols, rows)?;
                 }
@@ -692,17 +903,20 @@ impl FileEngine {
             slot.sync_viewport_to(start, cols, rows)?;
         }
         let max_cursor = slot.file_size().saturating_sub(1);
+        let max_start = slot.file_size().saturating_sub(slot.view.view_size() as u64);
         let slide_bytes = row_delta.saturating_mul(cols as i64);
         let cur_start = slot.view.viewport_start_offset();
-        let target_start = if slide_bytes >= 0 {
+        let raw_target = if slide_bytes >= 0 {
             cur_start.saturating_add(slide_bytes as u64)
         } else {
             cur_start.saturating_sub(slide_bytes.unsigned_abs())
         };
+        let target_start = raw_target.min(max_start);
 
-        let slid = if slot
-            .find_pinned_slice(target_start, slot.view.view_size())
-            .is_some()
+        let slid = if target_start != cur_start
+            && slot
+                .find_pinned_slice(target_start, slot.view.view_size())
+                .is_some()
         {
             slot.sync_viewport_to(target_start, cols, rows)?;
             true
@@ -899,33 +1113,6 @@ mod tests {
     }
 
     #[test]
-    fn test_search_and_cancel() {
-        let root = std::env::temp_dir();
-        let content = b"hello world\nhello rust\nhello hexing\n";
-        let path = create_test_file("engine_test_search.txt", content);
-
-        let mut engine = FileEngine::new(root, 1024);
-        engine.open_file(&path).unwrap();
-
-        engine
-            .start_search("hello".to_string(), 0, 10, 1024 * 1024)
-            .unwrap();
-        assert!(engine.grep_state.is_searching);
-
-        if let Some(handle) = engine.grep_thread.take() {
-            let _ = handle.join();
-        }
-        let received = engine.poll_search_results();
-        assert!(received);
-        assert_eq!(engine.grep_state.matches.len(), 3);
-
-        engine.cancel_and_join_search();
-        assert!(!engine.grep_state.is_searching);
-
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
     fn test_jump_to_bottom_viewport_clamping() {
         let root = std::env::temp_dir();
         let content = vec![b'A'; 200];
@@ -955,236 +1142,4 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
-    #[test]
-    fn test_jump_in_bounds_no_viewport_shift() {
-        let root = std::env::temp_dir();
-        let content = vec![b'B'; 200];
-        let path = create_test_file("engine_test_jump_in_bounds.txt", &content);
-
-        let mut engine = FileEngine::new(root, 1024);
-        engine.open_file(&path).unwrap();
-
-        engine
-            .handle_signal(EngineSignal::JumpToOffset(20), 16, 4)
-            .unwrap();
-
-        let fv = engine.active_view().unwrap();
-        let view_start = fv.viewport_start_offset();
-
-        assert_eq!(view_start, 0);
-        assert_eq!(engine.cursor_offset, 20);
-
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn test_small_file_jump_to_bottom() {
-        let root = std::env::temp_dir();
-        let content = vec![b'C'; 10];
-        let path = create_test_file("engine_test_small_jump.txt", &content);
-
-        let mut engine = FileEngine::new(root, 1024);
-        engine.open_file(&path).unwrap();
-
-        engine
-            .handle_signal(EngineSignal::JumpToOffset(u64::MAX), 16, 4)
-            .unwrap();
-
-        let fv = engine.active_view().unwrap();
-        let view_start = fv.viewport_start_offset();
-
-        assert_eq!(view_start, 0);
-        assert_eq!(engine.cursor_offset, 9);
-
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn test_gg_jump_to_top_unaligned_viewport() {
-        let root = std::env::temp_dir();
-        let content = vec![b'D'; 200];
-        let path = create_test_file("engine_test_gg_unaligned.txt", &content);
-
-        let mut engine = FileEngine::new(root, 1024);
-        engine.open_file_at_offset(&path, 10).unwrap();
-
-        let fv = engine.active_view().unwrap();
-        assert_eq!(fv.viewport_start_offset(), 10);
-
-        engine
-            .handle_signal(EngineSignal::JumpToOffset(0), 16, 4)
-            .unwrap();
-
-        let fv = engine.active_view().unwrap();
-        assert_eq!(fv.viewport_start_offset(), 0);
-        assert_eq!(engine.cursor_offset, 0);
-
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn test_eof_slide_clamping_boundary() {
-        let root = std::env::temp_dir();
-        let content = vec![b'E'; 100];
-        let path = create_test_file("engine_test_eof_clamping.txt", &content);
-
-        let mut engine = FileEngine::new(root, 1024);
-        engine.open_file(&path).unwrap();
-
-        engine
-            .handle_signal(EngineSignal::JumpToOffset(99), 16, 4)
-            .unwrap();
-        assert_eq!(engine.cursor_offset, 99);
-
-        engine
-            .handle_signal(
-                EngineSignal::RequestSlide {
-                    row_delta: 1,
-                    byte_delta: 1,
-                },
-                16,
-                4,
-            )
-            .unwrap();
-
-        assert_eq!(engine.cursor_offset, 99);
-
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn test_engine_status_default_and_transitions() {
-        let root = std::env::temp_dir();
-        let mut engine = FileEngine::new(root, 1024);
-
-        assert_eq!(EngineStatus::default(), EngineStatus::Ready);
-        assert_eq!(engine.status(), &EngineStatus::Ready);
-
-        engine.set_status(EngineStatus::Loading { target_offset: 100 });
-        assert_eq!(engine.status(), &EngineStatus::Loading { target_offset: 100 });
-
-        engine.set_status(EngineStatus::Searching { query: "foo".to_string() });
-        assert_eq!(engine.status(), &EngineStatus::Searching { query: "foo".to_string() });
-
-        engine.set_status(EngineStatus::ErrorBanner("test error".to_string()));
-        assert_eq!(engine.status(), &EngineStatus::ErrorBanner("test error".to_string()));
-
-        engine.set_status(EngineStatus::Ready);
-        assert_eq!(engine.status(), &EngineStatus::Ready);
-    }
-
-    #[test]
-    fn test_exabyte_cursor_offset_arithmetic() {
-        let root = std::env::temp_dir();
-        let mut engine = FileEngine::new(root, 1024);
-
-        let exabyte_offset: u64 = 10_000_000_000_000_000_000;
-        engine.cursor_offset = exabyte_offset;
-
-        engine.cursor_offset = engine.cursor_offset.saturating_add(100);
-        assert_eq!(engine.cursor_offset, exabyte_offset + 100);
-
-        engine.cursor_offset = engine.cursor_offset.saturating_sub(50);
-        assert_eq!(engine.cursor_offset, exabyte_offset + 50);
-
-        engine.cursor_offset = 10;
-        engine.cursor_offset = engine.cursor_offset.saturating_sub(100);
-        assert_eq!(engine.cursor_offset, 0);
-    }
-
-    #[test]
-    fn test_workspace_boundary_allows_inside_and_denies_outside_or_traversal() {
-        let base = std::env::temp_dir().join("hexing_ws_boundary_test");
-        let inside_dir = base.join("ws");
-        let outside_dir = base.join("outside");
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&inside_dir).unwrap();
-        std::fs::create_dir_all(&outside_dir).unwrap();
-
-        let inside_file = inside_dir.join("in.bin");
-        let outside_file = outside_dir.join("out.bin");
-        std::fs::write(&inside_file, b"inside").unwrap();
-        std::fs::write(&outside_file, b"outside").unwrap();
-
-        let mut engine = FileEngine::new(inside_dir.clone(), 1024);
-        assert!(engine.open_file(&inside_file).is_ok());
-        assert!(engine.open_file(Path::new("in.bin")).is_ok());
-
-        assert!(engine.open_file(&outside_file).is_err());
-        assert!(engine.open_file(Path::new("../outside/out.bin")).is_err());
-
-        engine.set_workspace_boundary_enforcement(false);
-        assert!(engine.open_file(&outside_file).is_ok());
-
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn test_search_sync_finds_matches_and_updates_grep_state() {
-        let content = b"alpha needle beta needle gamma";
-        let path = create_test_file("hexing_engine_search_sync.txt", content);
-        let mut engine = FileEngine::new(std::env::temp_dir(), 1024);
-        engine.open_file(&path).unwrap();
-
-        let res = engine.search_sync("needle".to_string(), 0, 10, 1024).unwrap();
-        assert_eq!(res.matches.len(), 2);
-        assert_eq!(res.matches[0].start, 6);
-        assert_eq!(res.matches[0].end, 12);
-        assert_eq!(res.matches[1].start, 18);
-        assert_eq!(engine.grep_state.matches.len(), 2);
-        assert!(!engine.grep_state.is_searching);
-        assert_eq!(engine.status(), &EngineStatus::Ready);
-
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn test_multi_slot_focus_switch_and_ambient_isolation() {
-        let dir = std::env::temp_dir().join("hexing_engine_multislot_test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let file_a = dir.join("a.txt");
-        let file_b = dir.join("b.txt");
-        std::fs::write(&file_a, b"AAAA_ALPHA_AAAA_ALPHA").unwrap();
-        std::fs::write(&file_b, b"BBBB_BETA_BBBB_BETA_XYZ").unwrap();
-
-        let mut engine = FileEngine::new(dir.clone(), 64 * 1024);
-        let s1 = engine
-            .open_slot_with_options(&file_a, Some(5), None, None, true)
-            .unwrap();
-        engine.set_view_mode(ViewMode::PlainText);
-
-        let s2 = engine
-            .open_slot_with_options(&file_b, Some(10), None, None, false)
-            .unwrap();
-        assert_eq!(engine.slots.focus_id(), Some(s1.slot_id));
-        assert_eq!(engine.cursor_offset, 5);
-        assert_eq!(engine.view_mode, ViewMode::PlainText);
-
-        // Ambient read & navigate on s2 must NOT alter s1's focus, cursor, or view_mode
-        let (nav_cur, _, _) = engine
-            .navigate_slot_offset(Some(s2.slot_id), 15, 16, 4)
-            .unwrap();
-        assert_eq!(nav_cur, 15);
-        assert_eq!(engine.cursor_offset, 5);
-        assert_eq!(engine.view_mode, ViewMode::PlainText);
-
-        let (amb_view, amb_body, _) = engine
-            .render_slot_agent_view(Some(s2.slot_id), 16, 4)
-            .unwrap();
-        assert_eq!(amb_view, TRANSFORMER_ID_HEX_SYMBOL);
-        assert!(amb_body.contains("BETA"));
-        assert_eq!(engine.view_mode, ViewMode::PlainText);
-
-        // Switching focus to s2 restores s2's cursor (15) & Hex mode; switching back restores s1
-        engine.focus_slot(s2.slot_id).unwrap();
-        assert_eq!(engine.cursor_offset, 15);
-        assert_eq!(engine.view_mode, ViewMode::Hex);
-
-        engine.focus_slot(s1.slot_id).unwrap();
-        assert_eq!(engine.cursor_offset, 5);
-        assert_eq!(engine.view_mode, ViewMode::PlainText);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

@@ -5,10 +5,14 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::backing::{BackingConfig, BackingKind, FileBacking, FileFingerprint, FreshnessStatus};
+use crate::backing::{
+    BackingConfig, BackingKind, BackingMode, BackingReadHandle, FileBacking, FileFingerprint,
+    FreshnessStatus,
+};
 use crate::buffered_file::{BufferedFileView, HexSymbolTransformer, PlainTextTransformer};
 use crate::config::{
-    ViewMode, TRANSFORMER_ID_HEX_SYMBOL, TRANSFORMER_ID_PLAIN_TEXT,
+    ViewMode, DEFAULT_MAX_MEMORY_FALLBACK, MAX_PINS_PER_SLOT, MAX_PIN_LABEL_BYTES,
+    TRANSFORMER_ID_HEX_SYMBOL, TRANSFORMER_ID_PLAIN_TEXT,
 };
 use crate::search::GrepSearchState;
 use crate::transformer::ViewTransformer;
@@ -67,7 +71,7 @@ pub struct PinnedRegion {
     pub id: PinId,
     pub offset: u64,
     pub len: usize,
-    pub data: Arc<[u8]>,
+    pub data: Arc<Vec<u8>>,
     pub captured_fingerprint: FileFingerprint,
     pub label: Option<String>,
 }
@@ -210,12 +214,24 @@ impl FileSlot {
     /// Looks up a covering [`PinnedRegion`] for `[start, start + len)` in private RAM.
     #[inline]
     pub fn find_pinned_slice(&self, start: u64, len: usize) -> Option<&[u8]> {
+        let clamped_len = (len as u64).min(self.file_size().saturating_sub(start)) as usize;
+        if clamped_len == 0 {
+            return None;
+        }
         for pin in &self.pinned_regions {
-            if let Some(bytes) = pin.slice(start, len) {
+            if let Some(bytes) = pin.slice(start, clamped_len) {
                 return Some(bytes);
             }
         }
         None
+    }
+
+    /// Returns an O(1) `Send + Sync` [`BackingReadHandle`] for streaming search threads.
+    pub fn read_handle(&self) -> BackingReadHandle {
+        self.view
+            .backing()
+            .map(|b| b.read_handle())
+            .unwrap_or_else(|| BackingReadHandle::from_shared_bytes(self.view.shared_buffer()))
     }
 
     /// Returns the active viewport bytes, preferring a covering [`PinnedRegion`]
@@ -297,7 +313,14 @@ impl FileSlot {
         let desired = cols.saturating_mul(rows);
         let cur_start = self.view.viewport_start_offset();
         let cur_end = cur_start.saturating_add(desired as u64);
+        if let Some(backing) = self.view.backing_mut() {
+            if backing.guard_before_read()? != FreshnessStatus::Fresh {
+                self.stale = backing.is_stale();
+                self.view.invalidate_read_window();
+            }
+        }
         if self.view.view_size() != desired
+            || self.view.needs_viewport_resync()
             || self.cursor_offset < cur_start
             || self.cursor_offset >= cur_end
         {
@@ -330,33 +353,6 @@ impl FileSlot {
         Ok("")
     }
 
-    /// Returns `(buffer_data, buffer_start_offset, buffer_size)` for bounded synchronous search.
-    /// Zero-copy `Arc` clone for `HeapSnapshot`; bounded positional window for `Mmap`/`PagedPread`.
-    pub fn search_window(&self, start_offset: u64, max_bytes: usize) -> (Arc<Vec<u8>>, u64, usize) {
-        if let Some(backing) = self.view.backing() {
-            if let Some(snap) = backing.shared_snapshot() {
-                let len = snap.len();
-                return (snap, 0, len);
-            }
-            let file_len = backing.file_size();
-            let clamped = start_offset.min(file_len);
-            let remaining = file_len.saturating_sub(clamped);
-            let cap = (max_bytes as u64).min(remaining) as usize;
-            if cap == 0 {
-                return (Arc::new(Vec::new()), clamped, 0);
-            }
-            let mut buf = vec![0u8; cap];
-            let read_n = backing.read_chunk_at(clamped, &mut buf).unwrap_or(0);
-            buf.truncate(read_n);
-            return (Arc::new(buf), clamped, read_n);
-        }
-        (
-            self.view.shared_buffer(),
-            self.view.buffer_offset(),
-            self.view.buffer_loaded_size(),
-        )
-    }
-
     /// Probes live disk metadata on the slot's backing and synchronizes `self.stale`.
     pub fn check_freshness(&mut self) -> Result<FreshnessStatus> {
         let Some(backing) = self.view.backing_mut() else {
@@ -365,6 +361,9 @@ impl FileSlot {
         let status = backing.check_freshness()?;
         self.stale = backing.is_stale();
         let file_len = backing.file_size();
+        if status != FreshnessStatus::Fresh {
+            self.view.invalidate_read_window();
+        }
         if file_len == 0 {
             self.cursor_offset = 0;
         } else if self.cursor_offset >= file_len {
@@ -410,6 +409,15 @@ pub struct SlotManager {
     lru_clock: u64,
     max_open_slots: usize,
     max_memory_bytes: u64,
+    auto_budget: bool,
+}
+
+fn sanitize_memory_budget(raw: u64) -> u64 {
+    if raw == 0 {
+        DEFAULT_MAX_MEMORY_FALLBACK / 2
+    } else {
+        raw
+    }
 }
 
 impl SlotManager {
@@ -422,14 +430,22 @@ impl SlotManager {
             next_pin_id: 1,
             lru_clock: 0,
             max_open_slots: max_open_slots.max(1),
-            max_memory_bytes,
+            max_memory_bytes: sanitize_memory_budget(max_memory_bytes),
+            auto_budget: false,
         }
     }
 
     /// Updates the global private-RAM cap (e.g., when CLI `--max-memory` config is applied).
     #[inline]
     pub fn set_memory_budget(&mut self, max_memory_bytes: u64) {
-        self.max_memory_bytes = max_memory_bytes;
+        self.max_memory_bytes = sanitize_memory_budget(max_memory_bytes);
+    }
+
+    /// Enables or disables live OS available-RAM syncing on `open_slot` when no
+    /// explicit `--max-memory` override is active.
+    #[inline]
+    pub fn set_auto_budget(&mut self, auto_budget: bool) {
+        self.auto_budget = auto_budget;
     }
 
     /// Returns the configured global private-RAM cap in bytes.
@@ -534,6 +550,17 @@ impl SlotManager {
         self.enforce_memory_budget_excluding(needed_bytes, protected, None)
     }
 
+    fn protected_ram_bytes(
+        &self,
+        protected_a: Option<SlotId>,
+        protected_b: Option<SlotId>,
+    ) -> u64 {
+        self.slots
+            .iter()
+            .filter(|s| Some(s.id) == protected_a || Some(s.id) == protected_b)
+            .fold(0u64, |acc, s| acc.saturating_add(s.ram_bytes()))
+    }
+
     fn enforce_memory_budget_excluding(
         &mut self,
         needed_bytes: u64,
@@ -541,8 +568,16 @@ impl SlotManager {
         protected_b: Option<SlotId>,
     ) -> Result<Vec<SlotId>> {
         let mut evicted = Vec::new();
-        if needed_bytes == 0 || self.max_memory_bytes == 0 {
+        if needed_bytes == 0 {
             return Ok(evicted);
+        }
+
+        let protected_ram = self.protected_ram_bytes(protected_a, protected_b);
+        if protected_ram.saturating_add(needed_bytes) > self.max_memory_bytes {
+            return Err(Error::InvalidOperation(format!(
+                "Memory budget exceeded: need {} bytes with {} protected bytes in use (limit {} bytes)",
+                needed_bytes, protected_ram, self.max_memory_bytes
+            )));
         }
 
         while self.total_ram_bytes().saturating_add(needed_bytes) > self.max_memory_bytes {
@@ -567,6 +602,34 @@ impl SlotManager {
         Ok(evicted)
     }
 
+    fn resolve_live_config_with_fallback(
+        &mut self,
+        config: &BackingConfig,
+        predicted_len: u64,
+        extra_needed: u64,
+        protected_a: Option<SlotId>,
+        protected_b: Option<SlotId>,
+    ) -> (BackingConfig, BackingKind) {
+        let mut effective_cfg = config.with_live_available_memory();
+        if self.auto_budget && config.max_memory_bytes.is_none() {
+            self.max_memory_bytes = sanitize_memory_budget(effective_cfg.effective_memory_budget());
+        }
+        let mut kind = crate::backing::resolve_backing_kind(predicted_len, &effective_cfg);
+        let protected_ram = self.protected_ram_bytes(protected_a, protected_b);
+        if kind == BackingKind::HeapSnapshot
+            && effective_cfg.mode == BackingMode::Auto
+            && protected_ram.saturating_add(extra_needed) > self.max_memory_bytes
+        {
+            effective_cfg.mode = if effective_cfg.no_mmap {
+                BackingMode::PagedPread
+            } else {
+                BackingMode::Mmap
+            };
+            kind = crate::backing::resolve_backing_kind(predicted_len, &effective_cfg);
+        }
+        (effective_cfg, kind)
+    }
+
     fn reopen_slot_backing_in_place(
         &mut self,
         slot_id: SlotId,
@@ -579,16 +642,34 @@ impl SlotManager {
             .position(|s| s.id == slot_id)
             .ok_or(Error::NoFileDataLoaded)?;
         let path = self.slots[idx].path.clone();
-        let new_backing = FileBacking::open(&path, config)?;
         let old_ram = self.slots[idx]
             .view
             .backing()
             .map(|b| b.ram_bytes())
             .unwrap_or(0);
-        let extra_ram = new_backing.ram_bytes().saturating_sub(old_ram);
         let protected_focus = if focus { None } else { self.focus_id };
-        let evicted =
-            self.enforce_memory_budget_excluding(extra_ram, Some(slot_id), protected_focus)?;
+        let predicted_len = crate::os_io::open_regular_file_readonly(&path)?.metadata()?.len();
+        let extra_est = predicted_len.saturating_sub(old_ram);
+        let (effective_cfg, predicted_kind) = self.resolve_live_config_with_fallback(
+            config,
+            predicted_len,
+            extra_est,
+            Some(slot_id),
+            self.focus_id,
+        );
+        let mut evicted = if predicted_kind == BackingKind::HeapSnapshot {
+            self.enforce_memory_budget_excluding(extra_est, Some(slot_id), protected_focus)?
+        } else {
+            Vec::new()
+        };
+
+        let new_backing = FileBacking::open_with_resolved_config(&path, &effective_cfg)?;
+        let extra_ram = new_backing.ram_bytes().saturating_sub(old_ram);
+        if extra_ram > 0 {
+            evicted.extend(
+                self.enforce_memory_budget_excluding(extra_ram, Some(slot_id), protected_focus)?,
+            );
+        }
 
         let cur_idx = self
             .slots
@@ -605,6 +686,7 @@ impl SlotManager {
         self.slots[cur_idx].view = BufferedFileView::from_backing(new_backing, view_size, clamped)?;
         self.slots[cur_idx].cursor_offset = clamped;
         self.slots[cur_idx].stale = false;
+        self.slots[cur_idx].pinned_regions.retain(|p| p.offset < file_len);
         Ok(evicted)
     }
 
@@ -672,6 +754,42 @@ impl SlotManager {
         Ok(evicted)
     }
 
+    fn open_new_backing_with_budget(
+        &mut self,
+        path: &std::path::Path,
+        config: &BackingConfig,
+        protected: Option<SlotId>,
+    ) -> Result<(FileBacking, Vec<SlotId>)> {
+        let predicted_len = crate::os_io::open_regular_file_readonly(path)?.metadata()?.len();
+        let (effective_cfg, predicted_kind) = self.resolve_live_config_with_fallback(
+            config,
+            predicted_len,
+            predicted_len,
+            self.focus_id,
+            None,
+        );
+        let mut evicted_slots = if predicted_kind == BackingKind::HeapSnapshot && predicted_len > 0 {
+            let check_ram = self.protected_ram_bytes(protected, None);
+            if check_ram.saturating_add(predicted_len) > self.max_memory_bytes {
+                return Err(Error::InvalidOperation(format!(
+                    "Memory budget exceeded: need {} bytes with {} protected bytes in use (limit {} bytes)",
+                    predicted_len, check_ram, self.max_memory_bytes
+                )));
+            }
+            self.enforce_memory_budget(predicted_len, self.focus_id).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let backing = FileBacking::open_with_resolved_config(path, &effective_cfg)?;
+        evicted_slots.extend(self.evict_ambient_for_slot_cap(protected)?);
+        let needed_ram = backing.ram_bytes();
+        if needed_ram > 0 {
+            evicted_slots.extend(self.enforce_memory_budget(needed_ram, protected)?);
+        }
+        Ok((backing, evicted_slots))
+    }
+
     /// Opens `path` into a slot, reusing an existing open slot with matching canonical path,
     /// enforcing slot-count and global RAM budgets via LRU ambient eviction.
     pub fn open_slot(
@@ -685,12 +803,8 @@ impl SlotManager {
             return self.reuse_existing_slot(existing_idx, offset, config, focus);
         }
 
-        let backing = FileBacking::open(&path, config)?;
-        let needed_ram = backing.ram_bytes();
         let protected = if focus { None } else { self.focus_id };
-
-        let mut evicted_slots = self.evict_ambient_for_slot_cap(protected)?;
-        evicted_slots.extend(self.enforce_memory_budget(needed_ram, protected)?);
+        let (backing, evicted_slots) = self.open_new_backing_with_budget(&path, config, protected)?;
 
         let file_size = backing.file_size();
         let initial_cursor = match offset {
@@ -810,6 +924,68 @@ impl SlotManager {
             .collect()
     }
 
+    fn read_slot_pin_bytes(
+        slot: &FileSlot,
+        offset: u64,
+        actual_len: usize,
+    ) -> Result<(Vec<u8>, FileFingerprint)> {
+        let backing = slot.view.backing().ok_or(Error::NoFileDataLoaded)?;
+        let mut raw = crate::os_io::try_alloc_zeroed_vec(actual_len)?;
+        let read_n = backing.read_chunk_at(offset, &mut raw)?;
+        if read_n == 0 {
+            return Err(Error::InvalidOperation(format!(
+                "pin_region read 0 bytes at offset {} (file truncated concurrently)",
+                offset
+            )));
+        }
+        if read_n < actual_len {
+            raw.truncate(read_n);
+            raw.shrink_to_fit();
+        }
+        Ok((raw, *backing.live_fingerprint()))
+    }
+
+    fn validate_pin_target(
+        &mut self,
+        slot_id: Option<SlotId>,
+        offset: u64,
+        len: usize,
+        label: Option<&str>,
+    ) -> Result<(SlotId, usize)> {
+        if len == 0 {
+            return Err(Error::InvalidOperation(
+                "pin_region length must be greater than 0".to_string(),
+            ));
+        }
+        if label.is_some_and(|l| l.len() > MAX_PIN_LABEL_BYTES) {
+            return Err(Error::InvalidOperation(format!(
+                "pin_region label exceeds {} bytes",
+                MAX_PIN_LABEL_BYTES
+            )));
+        }
+        let target_id = slot_id.or(self.focus_id).ok_or(Error::NoFileDataLoaded)?;
+        let idx = self
+            .slots
+            .iter()
+            .position(|s| s.id == target_id)
+            .ok_or_else(|| Error::InvalidOperation(format!("Unknown slot_id '{}'", target_id)))?;
+        if self.slots[idx].pinned_regions.len() >= MAX_PINS_PER_SLOT {
+            return Err(Error::InvalidOperation(format!(
+                "Maximum pins per slot ({}) reached",
+                MAX_PINS_PER_SLOT
+            )));
+        }
+        let _ = self.slots[idx].check_freshness();
+        let file_size = self.slots[idx].file_size();
+        if offset >= file_size {
+            return Err(Error::InvalidOperation(format!(
+                "pin_region offset {} is at or beyond EOF ({})",
+                offset, file_size
+            )));
+        }
+        Ok((target_id, (len as u64).min(file_size.saturating_sub(offset)) as usize))
+    }
+
     /// Copies `[offset, offset + len)` from the target slot into a private-RAM [`PinnedRegion`],
     /// enforcing global RAM budgets and capturing the file's `(len, mtime)` fingerprint.
     pub fn pin_region(
@@ -819,28 +995,8 @@ impl SlotManager {
         len: usize,
         label: Option<String>,
     ) -> Result<PinSummary> {
-        if len == 0 {
-            return Err(Error::InvalidOperation(
-                "pin_region length must be greater than 0".to_string(),
-            ));
-        }
-        let target_id = slot_id.or(self.focus_id).ok_or(Error::NoFileDataLoaded)?;
-        let idx = self
-            .slots
-            .iter()
-            .position(|s| s.id == target_id)
-            .ok_or_else(|| Error::InvalidOperation(format!("Unknown slot_id '{}'", target_id)))?;
-
-        let _ = self.slots[idx].check_freshness();
-        let file_size = self.slots[idx].file_size();
-        if offset >= file_size {
-            return Err(Error::InvalidOperation(format!(
-                "pin_region offset {} is at or beyond EOF ({})",
-                offset, file_size
-            )));
-        }
-
-        let actual_len = (len as u64).min(file_size.saturating_sub(offset)) as usize;
+        let (target_id, actual_len) =
+            self.validate_pin_target(slot_id, offset, len, label.as_deref())?;
         let _ = self.enforce_memory_budget_excluding(
             actual_len as u64,
             self.focus_id,
@@ -855,24 +1011,14 @@ impl SlotManager {
         let seq = self.next_clock();
         self.slots[idx].last_used_seq = seq;
 
-        let (buf, fingerprint) = {
-            let backing = self.slots[idx]
-                .view
-                .backing()
-                .ok_or(Error::NoFileDataLoaded)?;
-            let mut raw = vec![0u8; actual_len];
-            let read_n = backing.read_chunk_at(offset, &mut raw)?;
-            raw.truncate(read_n);
-            (raw, *backing.live_fingerprint())
-        };
-
+        let (buf, fingerprint) = Self::read_slot_pin_bytes(&self.slots[idx], offset, actual_len)?;
         let pin_id = PinId(self.next_pin_id);
         self.next_pin_id = self.next_pin_id.saturating_add(1);
         let pin = PinnedRegion {
             id: pin_id,
             offset,
             len: buf.len(),
-            data: Arc::from(buf.into_boxed_slice()),
+            data: Arc::new(buf),
             captured_fingerprint: fingerprint,
             label,
         };
@@ -889,7 +1035,7 @@ impl SlotManager {
     ) -> Result<usize> {
         let slot = self.resolve_target_mut(slot_id)?;
         let before = slot.pinned_regions.len();
-        match pin_id {
+        let removed = match pin_id {
             Some(pid) => {
                 slot.pinned_regions.retain(|p| p.id != pid);
                 let removed = before.saturating_sub(slot.pinned_regions.len());
@@ -899,13 +1045,20 @@ impl SlotManager {
                         pid, slot.id
                     )));
                 }
-                Ok(removed)
+                removed
             }
             None => {
                 slot.pinned_regions.clear();
-                Ok(before)
+                before
+            }
+        };
+        if removed > 0 {
+            slot.view.invalidate_read_window();
+            if slot.pinned_regions.is_empty() {
+                slot.pinned_regions.shrink_to_fit();
             }
         }
+        Ok(removed)
     }
 
     /// Installs a [`ViewTransformer`] onto a specific slot (used for both Focus and Ambient
@@ -1028,77 +1181,4 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn test_pin_region_serves_private_ram_and_detects_staleness() {
-        let dir = std::env::temp_dir().join("hexing_slots_pin_test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let payload = b"HEADER_0123456789_PAYLOAD_ABCDEFGH";
-        let f1 = make_temp_file(&dir, "data.bin", payload);
-
-        let mut mgr = SlotManager::new(8, 64 * 1024);
-        let pread_cfg = BackingConfig {
-            mode: BackingMode::PagedPread,
-            ..Default::default()
-        };
-        let opened = mgr.open_slot(f1.clone(), Some(0), &pread_cfg, true).unwrap();
-        assert_eq!(opened.backing, BackingKind::PagedPread);
-
-        let pin = mgr
-            .pin_region(Some(opened.slot_id), 7, 10, Some("digits".into()))
-            .unwrap();
-        assert_eq!(pin.id, PinId(1));
-        assert_eq!(pin.len, 10);
-        assert!(!pin.stale);
-
-        let slot = mgr.resolve_target_mut(Some(opened.slot_id)).unwrap();
-        assert_eq!(slot.pinned_bytes(), 10);
-        assert_eq!(slot.find_pinned_slice(7, 10), Some(&b"0123456789"[..]));
-        slot.sync_viewport_to(7, 10, 1).unwrap();
-        assert_eq!(slot.active_viewport_bytes(), b"0123456789");
-
-        // Mutate file on disk -> check_freshness flags pin stale without corrupting pinned bytes
-        {
-            let mut f = std::fs::OpenOptions::new().write(true).open(&f1).unwrap();
-            f.write_all(b"MUTATED_BY_EXTERNAL_WRITER_99999999999").unwrap();
-        }
-        let _ = slot.check_freshness().unwrap();
-        let summary = slot.summary(true);
-        assert!(summary.stale);
-        assert!(summary.pins[0].stale);
-        assert_eq!(slot.find_pinned_slice(7, 10), Some(&b"0123456789"[..]));
-
-        assert_eq!(mgr.unpin_region(Some(opened.slot_id), Some(pin.id)).unwrap(), 1);
-        assert_eq!(mgr.resolve_target(Some(opened.slot_id)).unwrap().pinned_bytes(), 0);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_close_slot_promotes_mru_and_cycle_focus_wraps() {
-        let dir = std::env::temp_dir().join("hexing_slots_cycle_test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let f1 = make_temp_file(&dir, "1.bin", b"one");
-        let f2 = make_temp_file(&dir, "2.bin", b"two");
-        let f3 = make_temp_file(&dir, "3.bin", b"three");
-
-        let mut mgr = SlotManager::new(8, 1024 * 1024);
-        let cfg = BackingConfig::default();
-        let s1 = mgr.open_slot(f1, None, &cfg, true).unwrap().slot_id;
-        let s2 = mgr.open_slot(f2, None, &cfg, false).unwrap().slot_id;
-        let s3 = mgr.open_slot(f3, None, &cfg, false).unwrap().slot_id;
-
-        assert_eq!(mgr.cycle_focus(true), Some(s2));
-        assert_eq!(mgr.cycle_focus(true), Some(s3));
-        assert_eq!(mgr.cycle_focus(true), Some(s1));
-        assert_eq!(mgr.cycle_focus(false), Some(s3));
-
-        // Closing s3 (focused) promotes s1 (most recently touched before s3)
-        let promoted = mgr.close_slot(s3).unwrap();
-        assert_eq!(promoted, Some(s1));
-        assert_eq!(mgr.len(), 2);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

@@ -84,8 +84,8 @@ pub const BYTES_PER_MB: u64 = BYTES_PER_KB * BYTES_PER_KB;
 pub const BYTES_PER_GB: u64 = BYTES_PER_MB * BYTES_PER_KB;
 pub const BYTES_PER_TB: u64 = BYTES_PER_GB * BYTES_PER_KB;
 
-pub const DEFAULT_FREE_MEM_PERCENTAGE: f64 = 0.50;
-pub const FALLBACK_FREE_MEM_LIMIT: u64 = 256 * BYTES_PER_MB;
+pub const DEFAULT_FREE_MEM_PERCENTAGE: f64 = DEFAULT_MMAP_RAM_FRACTION;
+pub const FALLBACK_FREE_MEM_LIMIT: u64 = DEFAULT_MAX_MEMORY_FALLBACK;
 pub const MIN_SENSIBLE_BUFFER_SIZE: u64 = BYTES_PER_MB;
 pub const DEFAULT_LINE_LEN: usize = 140;
 pub const FALLBACK_TERMINAL_WIDTH: u16 = 80;
@@ -93,20 +93,34 @@ pub const FALLBACK_TERMINAL_HEIGHT: u16 = 24;
 pub const DEFAULT_THEME_PATH: &str = "./assets/shades_of_purple.vim";
 pub const DEFAULT_MCP_COLS: usize = 64;
 pub const DEFAULT_MCP_ROWS: usize = 64;
+pub const MAX_MCP_COLS: usize = 1024;
+pub const MAX_MCP_ROWS: usize = 1024;
+pub const MAX_MCP_VIEWPORT_BYTES: usize = 256 * BYTES_PER_KB as usize;
+pub const MAX_MCP_LINE_BYTES: usize = 4 * BYTES_PER_MB as usize;
+pub const MAX_MCP_CHANNEL_CAPACITY: usize = 64;
+pub const MAX_MCP_REQUEST_ID_STR_LEN: usize = 256;
+pub const DEFAULT_MCP_PROGRESS_INTERVAL_MS: u64 = 100;
+pub const MAX_MCP_BUFFERED_PROGRESS: usize = 64;
+pub const MAX_PIN_LABEL_BYTES: usize = 1024;
+pub const MAX_PINS_PER_SLOT: usize = 1024;
+pub const MAX_SEARCH_PREVIEW_MATCH_BYTES: usize = 128;
+pub const SEARCH_CANCEL_CHECK_MASK: usize = 0x0FFF;
 pub const DEFAULT_MCP_SEARCH_MAX_MATCHES: usize = 20;
 pub const MAX_MCP_SEARCH_MATCHES: usize = 50;
-pub const DEFAULT_MCP_SEARCH_CHUNK_SIZE: usize = 16 * BYTES_PER_MB as usize;
+pub const DEFAULT_MCP_SEARCH_MAX_SCAN_BYTES: u64 = 256 * BYTES_PER_MB;
+pub const DEFAULT_MCP_SEARCH_TIMEOUT_MS: u64 = 5000;
+pub const DEFAULT_MCP_MAX_PENDING_CANCELS: usize = 64;
 pub const JSONRPC_ERR_PARSE: i64 = -32700;
 pub const JSONRPC_ERR_METHOD_NOT_FOUND: i64 = -32601;
 pub const JSONRPC_ERR_INVALID_PARAMS: i64 = -32602;
 pub const JSONRPC_ERR_INTERNAL: i64 = -32603;
 pub const MCP_PROTOCOL_VERSION_DEFAULT: &str = "2024-11-05";
 pub const MCP_PROTOCOL_VERSION_STRUCTURED: &str = "2025-06-18";
-pub const DEFAULT_ENGINE_BUFFER_CAPACITY: usize = 64 * BYTES_PER_KB as usize;
 pub const DEFAULT_HEAP_SNAPSHOT_THRESHOLD: u64 = 256 * BYTES_PER_MB;
 pub const DEFAULT_FALLBACK_PAGE_SIZE: usize = 4096;
-pub const DEFAULT_PREAD_CHUNK_SIZE: usize = 4 * BYTES_PER_MB as usize;
-pub const DEFAULT_VIEWPORT_SCRATCH_CAPACITY: usize = 64 * BYTES_PER_KB as usize;
+pub const DEFAULT_STREAM_CHUNK_BYTES: usize = 4 * BYTES_PER_MB as usize;
+pub const DEFAULT_SEARCH_OVERLAP_BYTES: usize = 4 * BYTES_PER_KB as usize;
+pub const DEFAULT_PREAD_WINDOW_BYTES: usize = BYTES_PER_MB as usize;
 pub const DEFAULT_MMAP_RAM_FRACTION: f64 = 0.50;
 pub const DEFAULT_MAX_MEMORY_FALLBACK: u64 = 256 * BYTES_PER_MB;
 pub const DEFAULT_RDADVISE_MAX_CHUNK: usize = 512 * BYTES_PER_MB as usize;
@@ -285,9 +299,9 @@ impl Default for PickerConfig {
             ],
             use_gitignore: true,
             match_limit: 1000,
-            preview_buffer_capacity: 4096,
+            preview_buffer_capacity: DEFAULT_FALLBACK_PAGE_SIZE,
             preview_context_offset: 64,
-            search_chunk_size: 100 * 1024 * 1024,
+            search_chunk_size: DEFAULT_STREAM_CHUNK_BYTES,
         }
     }
 }
@@ -1013,37 +1027,16 @@ mod tests {
 
     #[test]
     fn test_pane_metadata_purity_and_clone() {
-        let pm = PaneMetadata {
-            id: Cow::Owned("dynamic_pane".to_string()),
-            header: Cow::Owned("Dynamic Pane".to_string()),
-            suggested_width: PaneWidth::Fixed(10),
-            kind: PaneKind::Header,
-            worst_case_chars_per_row: sample_wc,
-        };
-        // Determinism across identical inputs.
-        assert_eq!(
-            (pm.worst_case_chars_per_row)(16),
-            (pm.worst_case_chars_per_row)(16)
-        );
-        // Clone semantics: owned dynamic metadata clones cleanly without leaks.
+        let pm = PaneMetadata { id: Cow::Owned("dynamic_pane".to_string()), header: Cow::Owned("Dynamic Pane".to_string()), suggested_width: PaneWidth::Fixed(10), kind: PaneKind::Header, worst_case_chars_per_row: sample_wc };
+        assert_eq!((pm.worst_case_chars_per_row)(16), (pm.worst_case_chars_per_row)(16));
         let cloned = pm.clone();
-        assert_eq!(cloned.id, "dynamic_pane");
-        assert_eq!(cloned.header, "Dynamic Pane");
-        assert_eq!((cloned.worst_case_chars_per_row)(8), 24);
-        assert_eq!((pm.worst_case_chars_per_row)(8), 24);
+        assert_eq!((cloned.id.as_ref(), cloned.header.as_ref(), (cloned.worst_case_chars_per_row)(8), (pm.worst_case_chars_per_row)(8)), ("dynamic_pane", "Dynamic Pane", 24, 24));
     }
 
     #[test]
     fn test_grep_search_state_default() {
-        let state = GrepSearchState::default();
-        assert_eq!(state.query, "");
-        assert!(state.matches.is_empty());
-        assert_eq!(state.active_match_index, None);
-        assert!(!state.is_searching);
-        assert_eq!(state.error, None);
-        assert!(!state.has_more_forward);
-        assert!(!state.has_more_backward);
-        assert!(state.cancel_token.is_none());
+        let s = GrepSearchState::default();
+        assert!(s.query.is_empty() && s.matches.is_empty() && s.active_match_index.is_none() && !s.is_searching && s.error.is_none() && !s.has_more_forward && !s.has_more_backward && s.cancel_token.is_none());
     }
 
     #[test]
