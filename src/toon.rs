@@ -8,11 +8,22 @@ use std::fmt::Write;
 
 use crate::buffered_file::GrepMatch;
 use crate::config::{
-    PaneMetadata, TOON_HEX_STACK_BUF_LEN, TOON_MAX_VIEWPORT_PANES, TOON_MIN_HEX_DIGITS,
-    TOON_SCRATCH_MAX_RETAIN_BYTES, TOON_SCRATCH_SHRINK_TARGET_BYTES,
+    PaneMetadata, HEX_NIBBLE_MASK, HEX_NIBBLE_SHIFT, TOON_HEX_STACK_BUF_LEN,
+    TOON_MAX_VIEWPORT_PANES, TOON_MIN_HEX_DIGITS, TOON_SCRATCH_MAX_RETAIN_BYTES,
+    TOON_SCRATCH_SHRINK_TARGET_BYTES,
 };
 
 const HEX_LOWER_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+/// Encodes a byte slice as compact lowercase hexadecimal for TOON v4.4 tabular rows.
+pub fn encode_hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+    for &b in bytes {
+        out.push(HEX_LOWER_DIGITS[(b >> HEX_NIBBLE_SHIFT) as usize] as char);
+        out.push(HEX_LOWER_DIGITS[(b & HEX_NIBBLE_MASK) as usize] as char);
+    }
+    out
+}
 
 /// Zero-allocation TOON v4.4 writer borrowing a caller-owned `&mut String`.
 pub struct ToonWriter<'a> {

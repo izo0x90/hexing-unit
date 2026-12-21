@@ -579,20 +579,36 @@ impl<'ast, 'a> Visit<'ast> for ASTGovernanceVisitor<'a> {
             }
         }
 
-        if self.rel_path_str.contains("plugin.rs") {
-            if use_str.contains("ratatui")
+        let file_name = self.file_path.file_name().and_then(|n| n.to_str());
+        let is_core_headless = matches!(
+            file_name,
+            Some(
+                "plugin.rs"
+                    | "backing.rs"
+                    | "slots.rs"
+                    | "slot_derived.rs"
+                    | "search_stream.rs"
+                    | "search_stream_pread.rs"
+                    | "cross_slot.rs"
+                    | "diff_stream.rs"
+                    | "engine.rs"
+                    | "engine_cross_slot.rs"
+            )
+        );
+        if is_core_headless
+            && (use_str.contains("ratatui")
                 || use_str.contains("crate :: ui")
-                || use_str.contains("crate :: mcp")
-            {
-                self.violations.push(Violation {
-                    file_path: self.file_path.to_path_buf(),
-                    rule_id: "RULE_4_LEAKY_ABSTRACTIONS",
-                    description: format!(
-                        "Forbidden frontend import in plugin.rs (must stay decoupled from TUI/MCP): {}",
-                        use_str
-                    ),
-                });
-            }
+                || use_str.contains("crate :: picker")
+                || use_str.contains("crate :: mcp"))
+        {
+            self.violations.push(Violation {
+                file_path: self.file_path.to_path_buf(),
+                rule_id: "RULE_4_LEAKY_ABSTRACTIONS",
+                description: format!(
+                    "Forbidden frontend import in core headless module {}: {}",
+                    self.rel_path_str, use_str
+                ),
+            });
         }
 
         visit::visit_item_use(self, i);

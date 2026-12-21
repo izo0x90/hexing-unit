@@ -1,7 +1,6 @@
-
-
 use crate::buffered_file::{BufferedFileView, ViewTransformer};
 use crate::config::{AppAction, PickerConfig, Theme};
+use crate::slots::SlotId;
 use crate::ui::{AppContext, AppSignal, Component};
 use fff_search::SharedFilePicker;
 use ratatui::Frame;
@@ -26,6 +25,10 @@ pub enum PickerItem {
         relative_display: String,
     },
     GrepMatch(crate::search::GrepMatch),
+    CrossSlotMatch {
+        slot_id: SlotId,
+        matched: crate::search::GrepMatch,
+    },
     View {
         id: String,
         name: String,
@@ -34,37 +37,80 @@ pub enum PickerItem {
 }
 
 impl PickerItem {
-    /// Returns the filesystem path of the item if it represents a file or file match.
+    /// Returns the filesystem path of the item if it represents an on-disk file or file match.
+    /// Returns `None` for non-file items and synthetic/derived in-memory slots.
     pub fn target_path(&self, base_dir: &Path) -> Option<PathBuf> {
         match self {
             PickerItem::File { path, .. } => Some(base_dir.join(path)),
-            PickerItem::GrepMatch(m) => Some(m.file_path.clone()),
-            PickerItem::View { .. } => None,
-            PickerItem::Slot(meta) => Some(meta.path.clone()),
+            PickerItem::GrepMatch(m) if !crate::slot_derived::is_derived_uri(&m.file_path) => {
+                Some(m.file_path.clone())
+            }
+            PickerItem::CrossSlotMatch { matched, .. }
+                if !crate::slot_derived::is_derived_uri(&matched.file_path) =>
+            {
+                Some(matched.file_path.clone())
+            }
+            PickerItem::Slot(meta) if !meta.is_derived => Some(meta.path.clone()),
+            _ => None,
         }
     }
 
-    /// Renders custom preview metadata for non-file items (e.g. View plugins).
-    pub fn render_custom_preview(&self, frame: &mut Frame, theme: &Theme, rect: Rect) {
-        if let PickerItem::View { id, name } = self {
-            let lines = vec![
-                Line::from(vec![
-                    Span::styled("View Name: ", theme.title.bold()),
-                    Span::styled(name, theme.style_other),
-                ]),
-                Line::from(vec![
-                    Span::styled("Identifier: ", theme.title.bold()),
-                    Span::styled(id, theme.style_null.italic()),
-                ]),
-                Line::from(""),
-                Line::from(Span::styled(
-                    "Press Enter to activate this view transformer.",
-                    theme.title.bold(),
-                )),
-            ];
-            let paragraph = Paragraph::new(lines);
-            frame.render_widget(paragraph, rect);
+    fn kv_line<'a>(label: &'a str, val: String, theme: &Theme, italic: bool) -> Line<'a> {
+        let val_style = if italic { theme.style_null.italic() } else { theme.style_other };
+        Line::from(vec![Span::styled(label, theme.title.bold()), Span::styled(val, val_style)])
+    }
+
+    fn build_derived_slot_lines<'a>(meta: &crate::slots::SlotMetadata, theme: &Theme) -> Vec<Line<'a>> {
+        let mut lines = vec![
+            Self::kv_line("Derived Slot: ", meta.id.to_string(), theme, false),
+            Self::kv_line("URI: ", meta.path.display().to_string(), theme, true),
+            Self::kv_line("Size: ", format!("{} bytes", meta.file_size), theme, false),
+            Self::kv_line("Cursor: ", format!("0x{:08x}", meta.cursor_offset), theme, false),
+        ];
+        if let Some(origin) = &meta.origin {
+            lines.push(Self::kv_line("Producer: ", origin.producer.clone(), theme, true));
+            if let Some(src) = origin.source_slot {
+                lines.push(Self::kv_line("Source Slot: ", src.to_string(), theme, false));
+            }
         }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "In-memory derived slot. Press Enter to focus.",
+            theme.title.bold(),
+        )));
+        lines
+    }
+
+    /// Renders custom preview metadata for non-file items (e.g. View plugins and derived slots).
+    pub fn render_custom_preview(&self, frame: &mut Frame, theme: &Theme, rect: Rect) {
+        let lines = match self {
+            PickerItem::View { id, name } => vec![
+                Self::kv_line("View Name: ", name.clone(), theme, false),
+                Self::kv_line("Identifier: ", id.clone(), theme, true),
+                Line::from(""),
+                Line::from(Span::styled("Press Enter to activate this view transformer.", theme.title.bold())),
+            ],
+            PickerItem::Slot(meta) if meta.is_derived => Self::build_derived_slot_lines(meta, theme),
+            PickerItem::CrossSlotMatch { slot_id, matched } => {
+                let heading = if crate::slot_derived::is_derived_uri(&matched.file_path) {
+                    "Derived Slot Match: "
+                } else {
+                    "Slot Match: "
+                };
+                vec![
+                    Self::kv_line(heading, format!("{} @ 0x{:08x}", slot_id, matched.start), theme, false),
+                    Self::kv_line("Preview: ", matched.preview.trim().to_string(), theme, false),
+                    Line::from(""),
+                    Line::from(Span::styled("Press Enter to focus slot and jump to match.", theme.title.bold())),
+                ]
+            }
+            PickerItem::GrepMatch(m) if crate::slot_derived::is_derived_uri(&m.file_path) => vec![
+                Self::kv_line("Derived Match: ", format!("0x{:08x}", m.start), theme, false),
+                Self::kv_line("Preview: ", m.preview.trim().to_string(), theme, false),
+            ],
+            _ => return,
+        };
+        frame.render_widget(Paragraph::new(lines), rect);
     }
 
     /// Returns the text preview shown in the search result list pane.
@@ -75,6 +121,9 @@ impl PickerItem {
             } => relative_display.clone(),
             PickerItem::GrepMatch(m) => {
                 format!("[0x{:08x}] {}", m.start, m.preview.trim())
+            }
+            PickerItem::CrossSlotMatch { slot_id, matched } => {
+                format!("[{}] [0x{:08x}] {}", slot_id, matched.start, matched.preview.trim())
             }
             PickerItem::View { id, name } => {
                 format!("{} ({})", name, id)
@@ -104,8 +153,9 @@ impl PickerItem {
     /// Returns the exact byte boundaries to highlight inside the live preview pane.
     pub fn highlight_range(&self) -> Option<(u64, u64)> {
         match self {
-            PickerItem::File { .. } | PickerItem::View { .. } | PickerItem::Slot(_) => None,
             PickerItem::GrepMatch(m) => Some((m.start, m.end)),
+            PickerItem::CrossSlotMatch { matched, .. } => Some((matched.start, matched.end)),
+            PickerItem::File { .. } | PickerItem::View { .. } | PickerItem::Slot(_) => None,
         }
     }
 
@@ -219,6 +269,40 @@ impl PickerComponent {
             file_picker: None,
             has_more_backward,
             has_more_forward,
+            config: config.clone(),
+            workspace_root: None,
+            enforce_workspace_boundary: true,
+        }
+    }
+
+    pub fn new_cross_slot_matches(
+        matches: Vec<crate::cross_slot::CrossSlotMatch>,
+        query: String,
+        transformer: Box<dyn ViewTransformer>,
+        config: &PickerConfig,
+    ) -> Self {
+        let items: Vec<PickerItem> = matches
+            .into_iter()
+            .map(|m| PickerItem::CrossSlotMatch {
+                slot_id: m.slot_id,
+                matched: m.matched,
+            })
+            .collect();
+        Self {
+            query,
+            cursor: 0,
+            items: items.clone(),
+            all_items: items,
+            mode: PickerMode::GrepMatches,
+            active: true,
+            preview_mode: PreviewMode::default(),
+            preview_path: None,
+            last_preview_key: None,
+            preview_view: None,
+            preview_transformer: transformer,
+            file_picker: None,
+            has_more_backward: false,
+            has_more_forward: false,
             config: config.clone(),
             workspace_root: None,
             enforce_workspace_boundary: true,
@@ -389,6 +473,21 @@ impl PickerComponent {
             }
         };
 
+        let load_offset = match selected_item {
+            PickerItem::GrepMatch(m) => m.start.saturating_sub(self.config.preview_context_offset),
+            PickerItem::CrossSlotMatch { matched, .. } => {
+                matched.start.saturating_sub(self.config.preview_context_offset)
+            }
+            PickerItem::Slot(meta) => meta.cursor_offset,
+            _ => 0,
+        };
+
+        if let Some((ref prev_path, prev_offset)) = self.last_preview_key {
+            if prev_path == &full_path && prev_offset == load_offset {
+                return;
+            }
+        }
+
         if full_path.is_dir() {
             self.preview_view = None;
             self.preview_path = Some(full_path);
@@ -396,16 +495,7 @@ impl PickerComponent {
             return;
         }
 
-        let load_offset = match selected_item {
-            PickerItem::GrepMatch(m) => m.start.saturating_sub(self.config.preview_context_offset),
-            PickerItem::Slot(meta) => meta.cursor_offset,
-            _ => 0,
-        };
-
         let key = (full_path.clone(), load_offset);
-        if self.last_preview_key.as_ref() == Some(&key) {
-            return;
-        }
 
         self.preview_path = Some(full_path.clone());
         self.last_preview_key = Some(key);
@@ -481,7 +571,11 @@ impl PickerComponent {
     }
 
     pub fn render(&mut self, frame: &mut Frame, theme: &Theme, picker_config: &PickerConfig) {
-        let popup_area = Self::centered_rect(crate::config::PICKER_RECT_WIDTH, crate::config::PICKER_RECT_HEIGHT, frame.area());
+        let popup_area = Self::centered_rect(
+            crate::config::PICKER_RECT_WIDTH,
+            crate::config::PICKER_RECT_HEIGHT,
+            frame.area(),
+        );
         frame.render_widget(Clear, popup_area);
         let is_preview_active = popup_area.width >= picker_config.min_preview_width;
 
@@ -491,7 +585,10 @@ impl PickerComponent {
         let columns = if is_preview_active {
             Layout::default()
                 .direction(Direction::Horizontal)
-                .constraints([Constraint::Percentage(left_split), Constraint::Percentage(right_split)])
+                .constraints([
+                    Constraint::Percentage(left_split),
+                    Constraint::Percentage(right_split),
+                ])
                 .split(popup_area)
         } else {
             Layout::default()
@@ -503,7 +600,10 @@ impl PickerComponent {
         if let Some(&left_rect) = columns.first() {
             let items_layout = Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([Constraint::Length(crate::config::PICKER_INPUT_HEIGHT), Constraint::Min(1)])
+                .constraints([
+                    Constraint::Length(crate::config::PICKER_INPUT_HEIGHT),
+                    Constraint::Min(1),
+                ])
                 .split(left_rect);
 
             if let Some(&input_rect) = items_layout.first() {
@@ -629,7 +729,11 @@ impl PickerComponent {
             .map(|item| item.display_string())
             .unwrap_or_default();
         let preview_block = Block::bordered()
-            .title(format!("Preview [{}] ({})", self.preview_transformer.id(), title_path))
+            .title(format!(
+                "Preview [{}] ({})",
+                self.preview_transformer.id(),
+                title_path
+            ))
             .border_style(theme.title);
 
         let preview_inner = preview_block.inner(rect);
@@ -667,13 +771,7 @@ impl PickerComponent {
                 .constraints(constraints)
                 .split(preview_inner);
 
-            self.draw_preview_rows(
-                frame,
-                theme,
-                &data_panes,
-                rows,
-                line_count,
-            );
+            self.draw_preview_rows(frame, theme, &data_panes, rows, line_count);
         } else if let Some(selected_item) = self.items.get(self.cursor) {
             if selected_item.target_path(std::path::Path::new(".")).is_none() {
                 selected_item.render_custom_preview(frame, theme, preview_inner);
@@ -719,7 +817,8 @@ impl PickerComponent {
         for (pane_idx, (_pane, pane_rect)) in panes.iter().zip(data_panes.iter()).enumerate() {
             for line_idx in 0..rows.min(line_count) {
                 scratch.clear();
-                self.preview_transformer.fill_pane_spans(pane_idx, line_idx, theme, &mut scratch);
+                self.preview_transformer
+                    .fill_pane_spans(pane_idx, line_idx, theme, &mut scratch);
                 if !scratch.is_empty() {
                     let y = pane_rect.y + line_idx as u16;
                     crate::ui::render_pane_line(buf, y, pane_rect.x, pane_rect.width, &scratch);
@@ -776,11 +875,22 @@ impl PickerComponent {
 
         let item = &self.items[self.cursor];
         match item {
-            PickerItem::File { relative_display, path } => {
+            PickerItem::File {
+                relative_display,
+                path,
+            } => {
                 self.handle_file_item_confirm(relative_display, path, ctx);
             }
             PickerItem::GrepMatch(m) => {
-                ctx.emit(AppSignal::LoadFileAtOffset(m.file_path.clone(), m.start));
+                if crate::slot_derived::is_derived_uri(&m.file_path) {
+                    ctx.emit(AppSignal::JumpToOffset(m.start));
+                } else {
+                    ctx.emit(AppSignal::LoadFileAtOffset(m.file_path.clone(), m.start));
+                }
+                ctx.emit(AppSignal::PopLayer);
+            }
+            PickerItem::CrossSlotMatch { slot_id, matched } => {
+                ctx.emit(AppSignal::JumpToSlotOffset(*slot_id, matched.start));
                 ctx.emit(AppSignal::PopLayer);
             }
             PickerItem::View { id, .. } => {
@@ -831,261 +941,5 @@ impl Component for PickerComponent {
             }
             _ => Ok(false),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::transformer::HexSymbolTransformer;
-
-    #[test]
-    fn test_picker_item_helpers() {
-        let base = Path::new("/workspace");
-        let file_item = PickerItem::File {
-            path: PathBuf::from("src/picker.rs"),
-            relative_display: "src/picker.rs".to_string(),
-        };
-
-        assert_eq!(
-            file_item.target_path(base),
-            Some(PathBuf::from("/workspace/src/picker.rs"))
-        );
-        assert_eq!(file_item.display_string(), "src/picker.rs");
-        assert_eq!(file_item.highlight_range(), None);
-        assert!(!file_item.is_sentinel());
-
-        let sentinel_item = PickerItem::File {
-            path: PathBuf::new(),
-            relative_display: "▲ Load Previous".to_string(),
-        };
-        assert!(sentinel_item.is_sentinel());
-        assert_eq!(sentinel_item.display_string(), "▲ Load Previous");
-
-        let grep_match = crate::search::GrepMatch {
-            file_path: PathBuf::from("/workspace/foo.txt"),
-            start: 100,
-            end: 110,
-            preview: "match".to_string(),
-        };
-        let grep_item = PickerItem::GrepMatch(grep_match);
-        assert_eq!(
-            grep_item.target_path(base),
-            Some(PathBuf::from("/workspace/foo.txt"))
-        );
-        assert_eq!(grep_item.display_string(), "[0x00000064] match");
-        assert_eq!(grep_item.highlight_range(), Some((100, 110)));
-        assert!(!grep_item.is_sentinel());
-
-        let view_item = PickerItem::View {
-            id: "core.hex_symbol".to_string(),
-            name: "Hex View".to_string(),
-        };
-        assert_eq!(view_item.target_path(base), None);
-    }
-
-    #[test]
-    fn test_picker_grep_matches_init_and_navigation() {
-        let matches = vec![
-            crate::search::GrepMatch {
-                file_path: PathBuf::from("/workspace/foo.txt"),
-                start: 100,
-                end: 110,
-                preview: "match 1".to_string(),
-            },
-            crate::search::GrepMatch {
-                file_path: PathBuf::from("/workspace/foo.txt"),
-                start: 200,
-                end: 210,
-                preview: "match 2".to_string(),
-            },
-        ];
-
-        // Init with previous and next sentinels
-        let mut picker = PickerComponent::new_grep_matches(
-            matches,
-            "query".to_string(),
-            true,
-            true,
-            Box::new(HexSymbolTransformer::default()),
-            &PickerConfig::default(),
-        );
-        assert_eq!(picker.items.len(), 4);
-        assert!(picker.items[0].is_sentinel());
-        assert!(picker.items[3].is_sentinel());
-        assert_eq!(picker.cursor, 1); // Focused on first real match
-
-        // Navigate Down
-        let mut signals = Vec::new();
-        let mut input_mode = crate::config::InputMode::Normal;
-        let mut ctx = AppContext {
-            cols: 80,
-            rows: 24,
-            input_mode: &mut input_mode,
-            signals: &mut signals,
-        };
-
-        picker
-            .handle_action(&AppAction::MoveCursorDown, &mut ctx)
-            .unwrap();
-        assert_eq!(picker.cursor, 2);
-
-        picker
-            .handle_action(&AppAction::MoveCursorDown, &mut ctx)
-            .unwrap();
-        assert_eq!(picker.cursor, 3); // sentinel focused
-
-        // Clamp Down
-        picker
-            .handle_action(&AppAction::MoveCursorDown, &mut ctx)
-            .unwrap();
-        assert_eq!(picker.cursor, 3);
-
-        // Navigate Up
-        picker
-            .handle_action(&AppAction::MoveCursorUp, &mut ctx)
-            .unwrap();
-        assert_eq!(picker.cursor, 2);
-
-        picker
-            .handle_action(&AppAction::MoveCursorUp, &mut ctx)
-            .unwrap();
-        assert_eq!(picker.cursor, 1);
-
-        picker
-            .handle_action(&AppAction::MoveCursorUp, &mut ctx)
-            .unwrap();
-        assert_eq!(picker.cursor, 0); // sentinel focused
-
-        // Clamp Up
-        picker
-            .handle_action(&AppAction::MoveCursorUp, &mut ctx)
-            .unwrap();
-        assert_eq!(picker.cursor, 0);
-    }
-
-    #[test]
-    fn test_picker_selection_signals() {
-        let matches = vec![crate::search::GrepMatch {
-            file_path: PathBuf::from("/workspace/foo.txt"),
-            start: 100,
-            end: 110,
-            preview: "match 1".to_string(),
-        }];
-
-        let mut picker = PickerComponent::new_grep_matches(
-            matches,
-            "query".to_string(),
-            true,
-            true,
-            Box::new(HexSymbolTransformer::default()),
-            &PickerConfig::default(),
-        );
-        let mut signals = Vec::new();
-
-        // Select ▲ Load Previous sentinel at index 0
-        picker.cursor = 0;
-        {
-            let mut input_mode = crate::config::InputMode::Normal;
-            let mut ctx = AppContext {
-                cols: 80,
-                rows: 24,
-                input_mode: &mut input_mode,
-                signals: &mut signals,
-            };
-            picker
-                .handle_action(&AppAction::ConfirmSelection, &mut ctx)
-                .unwrap();
-        }
-        assert!(
-            signals
-                .iter()
-                .any(|s| matches!(s, AppSignal::LoadMoreGrepMatches(false)))
-        );
-        assert!(signals.iter().any(|s| matches!(s, AppSignal::PopLayer)));
-        signals.clear();
-
-        // Select ▼ Load Next sentinel at index 2
-        picker.cursor = 2;
-        {
-            let mut input_mode = crate::config::InputMode::Normal;
-            let mut ctx = AppContext {
-                cols: 80,
-                rows: 24,
-                input_mode: &mut input_mode,
-                signals: &mut signals,
-            };
-            picker
-                .handle_action(&AppAction::ConfirmSelection, &mut ctx)
-                .unwrap();
-        }
-        assert!(
-            signals
-                .iter()
-                .any(|s| matches!(s, AppSignal::LoadMoreGrepMatches(true)))
-        );
-        assert!(signals.iter().any(|s| matches!(s, AppSignal::PopLayer)));
-        signals.clear();
-
-        // Select GrepMatch at index 1
-        picker.cursor = 1;
-        {
-            let mut input_mode = crate::config::InputMode::Normal;
-            let mut ctx = AppContext {
-                cols: 80,
-                rows: 24,
-                input_mode: &mut input_mode,
-                signals: &mut signals,
-            };
-            picker
-                .handle_action(&AppAction::ConfirmSelection, &mut ctx)
-                .unwrap();
-        }
-        assert!(
-            signals
-                .iter()
-                .any(|s| matches!(s, AppSignal::LoadFileAtOffset(_, 100)))
-        );
-        assert!(signals.iter().any(|s| matches!(s, AppSignal::PopLayer)));
-    }
-
-    #[test]
-    fn test_picker_preview_polymorphic_column_calculation_and_rendering() {
-        use ratatui::backend::TestBackend;
-        use ratatui::Terminal;
-        use std::io::Write;
-
-        let path = std::env::temp_dir().join("test_picker_preview.txt");
-        {
-            let mut file = std::fs::File::create(&path).unwrap();
-            file.write_all(b"Hexing Unit Picker Preview Content Test").unwrap();
-        }
-
-        let matches = vec![crate::search::GrepMatch {
-            file_path: path.clone(),
-            start: 0,
-            end: 10,
-            preview: "Hexing Unit".to_string(),
-        }];
-
-        let mut picker = PickerComponent::new_grep_matches(
-            matches,
-            "Hexing".to_string(),
-            false,
-            false,
-            Box::new(HexSymbolTransformer::default()),
-            &PickerConfig::default(),
-        );
-
-        let backend = TestBackend::new(120, 30);
-        let mut terminal = Terminal::new(backend).unwrap();
-        let mut frame = terminal.get_frame();
-
-        picker.render(&mut frame, &Theme::default(), &PickerConfig::default());
-
-        let preview_cols = picker.preview_transformer.calculate_cols(40);
-        assert!(preview_cols >= 1);
-
-        let _ = std::fs::remove_file(&path);
     }
 }

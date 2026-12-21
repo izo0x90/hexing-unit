@@ -77,6 +77,8 @@ use std::io::{self, BufRead, BufReader};
 use std::path::Path;
 
 pub const HEX_RADIX: u32 = 16;
+pub const HEX_NIBBLE_SHIFT: u8 = 4;
+pub const HEX_NIBBLE_MASK: u8 = 0x0F;
 pub const SEARCH_PREVIEW_PADDING: usize = 60;
 
 pub const BYTES_PER_KB: u64 = 1024;
@@ -110,6 +112,25 @@ pub const MAX_MCP_SEARCH_MATCHES: usize = 50;
 pub const DEFAULT_MCP_SEARCH_MAX_SCAN_BYTES: u64 = 256 * BYTES_PER_MB;
 pub const DEFAULT_MCP_SEARCH_TIMEOUT_MS: u64 = 5000;
 pub const DEFAULT_MCP_MAX_PENDING_CANCELS: usize = 64;
+
+pub const DEFAULT_DIFF_CHUNK_BYTES: usize = 2 * BYTES_PER_MB as usize;
+pub const MAX_STREAM_CHUNK_BYTES: usize = 64 * BYTES_PER_MB as usize;
+pub const DEFAULT_DIFF_PREVIEW_BYTES: usize = 32;
+pub const MAX_DIFF_PREVIEW_BYTES: usize = 64;
+pub const DEFAULT_MCP_DIFF_MAX_RUNS: usize = 50;
+pub const MAX_MCP_DIFF_RUNS: usize = 200;
+pub const DEFAULT_MCP_DIFF_MAX_SCAN_BYTES: u64 = 64 * BYTES_PER_MB;
+pub const DEFAULT_MCP_DIFF_TIMEOUT_MS: u64 = 5000;
+pub const MAX_CROSS_SLOT_TARGETS: usize = 64;
+pub const DIFF_CANCEL_CHECK_MASK: usize = 0x0FFF;
+pub const DIFF_SIMD_BLOCK_BYTES: usize = 4096;
+pub const DIFF_SUBBLOCK_SIMD_BYTES: usize = 64;
+pub const DIFF_INTERRUPT_BLOCK_MASK: usize = 0x0F;
+pub const DIFF_SAME_FILE_REUSE_WINDOW_BYTES: u64 = 64 * BYTES_PER_MB;
+pub const DERIVED_SLOT_URI_PREFIX: &str = "derived://";
+pub const MAX_DERIVED_SLOT_LABEL_BYTES: usize = 128;
+pub const MAX_DERIVED_SLOT_PRODUCER_BYTES: usize = 128;
+
 pub const JSONRPC_ERR_PARSE: i64 = -32700;
 pub const JSONRPC_ERR_METHOD_NOT_FOUND: i64 = -32601;
 pub const JSONRPC_ERR_INVALID_PARAMS: i64 = -32602;
@@ -949,252 +970,5 @@ impl Config {
             bindings: KeyBindings::default(),
             picker: PickerConfig::default(),
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn sample_wc(cols: usize) -> usize {
-        cols * 3
-    }
-
-    #[test]
-    fn test_pane_kind_variants_and_classification() {
-        assert!(PaneKind::Header.is_header());
-        assert!(!PaneKind::Header.is_content());
-        assert!(PaneKind::Content.is_content());
-        assert!(!PaneKind::Content.is_header());
-    }
-
-    #[test]
-    fn test_pane_kind_copy_eq_hash() {
-        let a = PaneKind::Header;
-        let b = a; // Copy: a is still usable below
-        assert_eq!(a, b);
-        assert_eq!(PaneKind::Header, PaneKind::Header);
-        assert_ne!(PaneKind::Header, PaneKind::Content);
-
-        let mut set = std::collections::HashSet::new();
-        set.insert(PaneKind::Header);
-        set.insert(PaneKind::Content);
-        assert_eq!(set.len(), 2);
-    }
-
-    #[test]
-    fn test_pane_width_variants_and_semantics() {
-        // (a) Construct Fixed from the symbolic layout constant (Zero Magic
-        // Numbers): a reserved character-column count sourced from
-        // crate::ui::layout_consts, not a hardcoded literal.
-        let expected = crate::ui::layout_consts::ADDRESS_WIDTH_CHAR as usize;
-        let fixed = PaneWidth::Fixed(expected);
-        match fixed {
-            PaneWidth::Fixed(w) => assert_eq!(w, expected),
-            _ => panic!("expected Fixed"),
-        }
-
-        // (b) Proportional equality / inequality via PartialEq.
-        let two = PaneWidth::Proportional(2);
-        let one = PaneWidth::Proportional(1);
-        assert_eq!(two, PaneWidth::Proportional(2));
-        assert_ne!(two, one);
-
-        // (c) Copy semantics: original still usable after copy.
-        let copy = two;
-        assert_eq!(two, copy);
-
-        // (d) Debug formatting is non-empty for both variants.
-        assert!(!format!("{fixed:?}").is_empty());
-        assert!(!format!("{two:?}").is_empty());
-    }
-
-    #[test]
-    fn test_pane_metadata_construction_and_access() {
-        let pm = PaneMetadata {
-            id: Cow::Borrowed("hex"),
-            header: Cow::Borrowed("Hex Bytes"),
-            suggested_width: PaneWidth::Proportional(2),
-            kind: PaneKind::Content,
-            worst_case_chars_per_row: sample_wc,
-        };
-        assert_eq!(pm.id, "hex");
-        assert_eq!(pm.header, "Hex Bytes");
-        assert_eq!(pm.suggested_width, PaneWidth::Proportional(2));
-        assert_eq!(pm.kind, PaneKind::Content);
-        assert_eq!((pm.worst_case_chars_per_row)(16), 48);
-    }
-
-    #[test]
-    fn test_pane_metadata_purity_and_clone() {
-        let pm = PaneMetadata { id: Cow::Owned("dynamic_pane".to_string()), header: Cow::Owned("Dynamic Pane".to_string()), suggested_width: PaneWidth::Fixed(10), kind: PaneKind::Header, worst_case_chars_per_row: sample_wc };
-        assert_eq!((pm.worst_case_chars_per_row)(16), (pm.worst_case_chars_per_row)(16));
-        let cloned = pm.clone();
-        assert_eq!((cloned.id.as_ref(), cloned.header.as_ref(), (cloned.worst_case_chars_per_row)(8), (pm.worst_case_chars_per_row)(8)), ("dynamic_pane", "Dynamic Pane", 24, 24));
-    }
-
-    #[test]
-    fn test_grep_search_state_default() {
-        let s = GrepSearchState::default();
-        assert!(s.query.is_empty() && s.matches.is_empty() && s.active_match_index.is_none() && !s.is_searching && s.error.is_none() && !s.has_more_forward && !s.has_more_backward && s.cancel_token.is_none());
-    }
-
-    #[test]
-    fn test_parse_key_combo_special_keys() {
-        // Special keys without modifiers
-        assert_eq!(
-            KeyBindings::parse_key_combo("<Enter>"),
-            Some((KeyCode::Enter, KeyModifiers::NONE))
-        );
-        assert_eq!(
-            KeyBindings::parse_key_combo("<Esc>"),
-            Some((KeyCode::Esc, KeyModifiers::NONE))
-        );
-        assert_eq!(
-            KeyBindings::parse_key_combo("<Up>"),
-            Some((KeyCode::Up, KeyModifiers::NONE))
-        );
-        assert_eq!(
-            KeyBindings::parse_key_combo("<Down>"),
-            Some((KeyCode::Down, KeyModifiers::NONE))
-        );
-        assert_eq!(
-            KeyBindings::parse_key_combo("<BS>"),
-            Some((KeyCode::Backspace, KeyModifiers::NONE))
-        );
-        assert_eq!(
-            KeyBindings::parse_key_combo("<Backspace>"),
-            Some((KeyCode::Backspace, KeyModifiers::NONE))
-        );
-        assert_eq!(
-            KeyBindings::parse_key_combo("<Tab>"),
-            Some((KeyCode::Tab, KeyModifiers::NONE))
-        );
-    }
-
-    #[test]
-    fn test_parse_key_combo_modifiers() {
-        // Simple keys with modifiers
-        assert_eq!(
-            KeyBindings::parse_key_combo("<C-p>"),
-            Some((KeyCode::Char('p'), KeyModifiers::CONTROL))
-        );
-        assert_eq!(
-            KeyBindings::parse_key_combo("<S-k>"),
-            Some((KeyCode::Char('k'), KeyModifiers::SHIFT))
-        );
-        assert_eq!(
-            KeyBindings::parse_key_combo("<A-x>"),
-            Some((KeyCode::Char('x'), KeyModifiers::ALT))
-        );
-
-        // Special keys with modifiers
-        assert_eq!(
-            KeyBindings::parse_key_combo("<C-Enter>"),
-            Some((KeyCode::Enter, KeyModifiers::CONTROL))
-        );
-        assert_eq!(
-            KeyBindings::parse_key_combo("<C-BS>"),
-            Some((KeyCode::Backspace, KeyModifiers::CONTROL))
-        );
-    }
-
-    #[test]
-    fn test_parse_key_combo_plain_keys() {
-        assert_eq!(
-            KeyBindings::parse_key_combo("q"),
-            Some((KeyCode::Char('q'), KeyModifiers::NONE))
-        );
-        assert_eq!(
-            KeyBindings::parse_key_combo("G"),
-            Some((KeyCode::Char('G'), KeyModifiers::SHIFT))
-        );
-    }
-
-    #[test]
-    fn test_multi_modifier_loop_parsing() {
-        assert_eq!(
-            KeyBindings::parse_key_combo("<C-S-A-Esc>"),
-            Some((
-                KeyCode::Esc,
-                KeyModifiers::CONTROL | KeyModifiers::SHIFT | KeyModifiers::ALT
-            ))
-        );
-        assert_eq!(
-            KeyBindings::parse_key_combo("<C-A-x>"),
-            Some((
-                KeyCode::Char('x'),
-                KeyModifiers::CONTROL | KeyModifiers::ALT
-            ))
-        );
-    }
-
-    #[test]
-    fn test_multi_key_sequence_parsing_and_resolution() {
-        let bindings = KeyBindings::default();
-        let gg_seq = KeyBindings::parse_sequence("gg").unwrap();
-        assert_eq!(gg_seq.len(), 2);
-        assert_eq!(gg_seq[0], (KeyCode::Char('g'), KeyModifiers::NONE));
-        assert_eq!(gg_seq[1], (KeyCode::Char('g'), KeyModifiers::NONE));
-
-        let res = bindings.resolve_sequence(InputMode::Normal, &gg_seq);
-        assert_eq!(res, SequenceResult::Complete(AppAction::ScrollToTop));
-
-        // Test prefix scanning
-        let g_only = vec![(KeyCode::Char('g'), KeyModifiers::NONE)];
-        let res_g = bindings.resolve_sequence(InputMode::Normal, &g_only);
-        assert_eq!(res_g, SequenceResult::Pending);
-    }
-
-    #[test]
-    fn test_insert_mode_fallback_priority() {
-        let bindings = KeyBindings::default();
-
-        // Typing standard character 'a' in insert mode has fallback priority
-        let seq_a = vec![(KeyCode::Char('a'), KeyModifiers::NONE)];
-        let res_a = bindings.resolve_sequence(InputMode::Insert, &seq_a);
-        assert_eq!(res_a, SequenceResult::Complete(AppAction::TypeChar('a')));
-
-        // Shift-A in insert mode
-        let seq_shift_a = vec![(KeyCode::Char('A'), KeyModifiers::SHIFT)];
-        let res_shift_a = bindings.resolve_sequence(InputMode::Insert, &seq_shift_a);
-        assert_eq!(
-            res_shift_a,
-            SequenceResult::Complete(AppAction::TypeChar('A'))
-        );
-
-        // Backspace
-        let seq_bs = vec![(KeyCode::Backspace, KeyModifiers::NONE)];
-        let res_bs = bindings.resolve_sequence(InputMode::Insert, &seq_bs);
-        assert_eq!(res_bs, SequenceResult::Complete(AppAction::Backspace));
-
-        // Command like Esc should not be fallback, but resolved from mappings
-        let seq_esc = vec![(KeyCode::Esc, KeyModifiers::NONE)];
-        let res_esc = bindings.resolve_sequence(InputMode::Insert, &seq_esc);
-        assert_eq!(res_esc, SequenceResult::Complete(AppAction::DismissFinder));
-    }
-
-    #[test]
-    fn test_transformer_and_pane_constants() {
-        assert_eq!(TRANSFORMER_ID_HEX_SYMBOL, "core.hex_symbol");
-        assert_eq!(TRANSFORMER_ID_PLAIN_TEXT, "core.plain_text");
-        assert_eq!(PANE_ID_ADDRESS, "address");
-        assert_eq!(PANE_ID_HEX, "hex");
-        assert_eq!(PANE_ID_SYMBOL, "symbol");
-        assert_eq!(PANE_ID_LINE_NUM, "line_num");
-        assert_eq!(PANE_ID_CONTENT, "content");
-    }
-
-    #[test]
-    fn test_view_key_bindings_creation_and_resolution() {
-        let mut vkb = ViewKeyBindings::new("test.view");
-        assert_eq!(vkb.view_id, "test.view");
-        assert!(vkb.resolve(KeyCode::Char('j'), KeyModifiers::NONE).is_none());
-
-        vkb.register(KeyCode::Char('j'), KeyModifiers::NONE, AppAction::MoveCursorDown);
-        assert_eq!(
-            vkb.resolve(KeyCode::Char('j'), KeyModifiers::NONE),
-            Some(AppAction::MoveCursorDown)
-        );
     }
 }

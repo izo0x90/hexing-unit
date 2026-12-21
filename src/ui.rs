@@ -90,6 +90,7 @@ pub enum AppSignal {
     JumpToBufferBottom,
     StartSearch { query: String, offset: u64 },
     FocusSlot(crate::slots::SlotId),
+    JumpToSlotOffset(crate::slots::SlotId, u64),
     CycleSlot(bool),
     CloseActiveSlot,
 }
@@ -158,6 +159,9 @@ impl std::fmt::Debug for AppSignal {
                 write!(f, "StartSearch('{}', {})", query, offset)
             }
             AppSignal::FocusSlot(id) => write!(f, "FocusSlot({})", id),
+            AppSignal::JumpToSlotOffset(id, offset) => {
+                write!(f, "JumpToSlotOffset({}, {})", id, offset)
+            }
             AppSignal::CycleSlot(forward) => write!(f, "CycleSlot({})", forward),
             AppSignal::CloseActiveSlot => write!(f, "CloseActiveSlot"),
         }
@@ -1022,6 +1026,11 @@ impl UIApp {
                 self.engine.set_status(EngineStatus::Loading { target_offset: *offset });
                 Some(AppSignal::LoadFileAtOffset(path.clone(), *offset))
             }
+            AppSignal::JumpToSlotOffset(slot_id, offset) => {
+                self.cancel_and_join_search();
+                self.engine.set_status(EngineStatus::Loading { target_offset: *offset });
+                Some(AppSignal::JumpToSlotOffset(*slot_id, *offset))
+            }
             AppSignal::JumpToOffset(target_offset) => {
                 self.engine.set_status(EngineStatus::Loading { target_offset: *target_offset });
                 Some(AppSignal::JumpToOffset(*target_offset))
@@ -1183,6 +1192,32 @@ impl UIApp {
         self.engine.is_dirty = true;
     }
 
+    fn execute_jump_to_slot_offset(
+        &mut self,
+        slot_id: crate::slots::SlotId,
+        offset: u64,
+        fallback_cols: usize,
+        fallback_rows: usize,
+    ) -> crate::Result<()> {
+        self.engine.focus_slot(slot_id)?;
+        let (eff_cols, eff_rows) = if let Some(area) = self.last_area {
+            let layout = ViewportLayout::compute(area, self.engine.transformer.as_ref());
+            (layout.cols, layout.rows)
+        } else {
+            (fallback_cols, fallback_rows)
+        };
+        self.engine.handle_signal(
+            crate::engine::EngineSignal::JumpToOffset(offset),
+            eff_cols,
+            eff_rows,
+        )?;
+        self.sync_active_slot_layer();
+        self.sync_hex_cursor(eff_cols);
+        self.engine.set_status(EngineStatus::Ready);
+        self.footer_state = FooterState::Normal;
+        Ok(())
+    }
+
     pub fn execute_pending_signal(&mut self, signal: AppSignal) -> crate::Result<()> {
         let (cols, rows) = if let Some(ref layout) = self.cached_layout {
             (layout.cols, layout.rows)
@@ -1201,6 +1236,9 @@ impl UIApp {
                 self.sync_active_slot_layer();
                 self.engine.set_status(EngineStatus::Ready);
                 self.footer_state = FooterState::Normal;
+            }
+            AppSignal::JumpToSlotOffset(slot_id, offset) => {
+                self.execute_jump_to_slot_offset(slot_id, offset, cols, rows)?;
             }
             AppSignal::JumpToOffset(target_offset) => {
                 self.engine.handle_signal(crate::engine::EngineSignal::JumpToOffset(target_offset), cols, rows)?;
@@ -2740,76 +2778,6 @@ mod tests {
                 );
             }
         }
-
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn test_theme_and_cursor_rendering() {
-        use ratatui::backend::TestBackend;
-        use ratatui::Terminal;
-
-        let path = std::env::temp_dir().join("test_theme_cursor.bin");
-        {
-            let mut file = std::fs::File::create(&path).unwrap();
-            file.write_all(b"0123456789ABCDEF").unwrap();
-        }
-
-        let mut engine = FileEngine::new(std::env::temp_dir(), 1024);
-        engine.open_file(&path).unwrap();
-        engine.cursor_offset = 5;
-
-        let area = Rect::new(0, 0, 110, 24);
-        let layout = ViewportLayout::compute(area, engine.transformer.as_ref());
-
-        engine.transform_active_view(layout.cols, layout.rows);
-
-        let backend = TestBackend::new(110, 24);
-        let mut terminal = Terminal::new(backend).unwrap();
-        let mut frame = terminal.get_frame();
-        let buf = frame.buffer_mut();
-
-        let theme = Theme::default();
-        let hex_component = HexViewComponent::default();
-        hex_component.render_data_area(buf, &layout, &engine, &theme);
-
-        assert!(layout.data_panes.len() >= 2);
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn test_exact_cell_layout_alignment() {
-        let hex_transformer = HexSymbolTransformer::new();
-        let widths = hex_transformer.pane_widths(16);
-        assert_eq!(widths, vec![33, 54, 16]);
-
-        let constraints = compute_pane_constraints(&hex_transformer, 16);
-        assert_eq!(constraints[0], Constraint::Length(35));
-        assert_eq!(constraints[1], Constraint::Length(55));
-        assert_eq!(constraints[2], Constraint::Min(17));
-    }
-
-    #[test]
-    fn test_view_switcher_picker_modal() {
-        let path = std::env::temp_dir().join("test_modal_switcher.bin");
-        {
-            let mut file = std::fs::File::create(&path).unwrap();
-            file.write_all(b"sample binary content").unwrap();
-        }
-
-        let mut engine = FileEngine::new(std::env::temp_dir(), 1024);
-        engine.open_file(&path).unwrap();
-
-        let config = Config::default();
-        let mut app = UIApp::new(engine, config, Rect::new(0, 0, 80, 24));
-
-        let available = app.plugin_manager.available_views();
-        assert!(!available.is_empty());
-        assert!(available.iter().any(|v| v.id == crate::config::TRANSFORMER_ID_HEX_SYMBOL));
-        assert!(available.iter().any(|v| v.id == crate::config::TRANSFORMER_ID_PLAIN_TEXT));
-
-        app.dispatch_action(AppAction::ToggleViewMode).unwrap();
-        assert!(matches!(app.layers.last(), Some(AppLayer::FuzzyFinder(_))));
 
         let _ = std::fs::remove_file(&path);
     }

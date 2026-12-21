@@ -76,6 +76,22 @@ pub fn try_alloc_zeroed_vec(len: usize) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// Fallibly resizes a reusable `Vec<u8>` to `target_len` zero-filled bytes without
+/// panicking on OOM, preserving existing capacity when `buf.len() >= target_len`.
+pub fn try_resize_zeroed_vec(buf: &mut Vec<u8>, target_len: usize) -> io::Result<()> {
+    if buf.len() < target_len {
+        let needed = target_len.saturating_sub(buf.len());
+        buf.try_reserve(needed).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                format!("Failed to grow buffer to {} bytes", target_len),
+            )
+        })?;
+        buf.resize(target_len, 0);
+    }
+    Ok(())
+}
+
 /// Opens `path` read-only without blocking on FIFOs (`O_NONBLOCK` on Unix) and
 /// verifies via `fstat` that the opened descriptor is a regular file (rejecting
 /// directories, named pipes, sockets, and character/block devices).
@@ -302,6 +318,30 @@ pub fn configure_sequential(file: &File, offset: u64, len: u64) {
     }
 }
 
+/// Resets sequential forward streaming access hint back to normal on `[offset, offset + len)`
+/// (`POSIX_FADV_NORMAL` on Linux).
+pub fn configure_normal(file: &File, offset: u64, len: u64) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = file.as_raw_fd();
+        // SAFETY: `fd` is a valid open file descriptor; `POSIX_FADV_NORMAL` is advisory-only.
+        let _ = unsafe {
+            libc::posix_fadvise(
+                fd,
+                offset as libc::off_t,
+                len as libc::off_t,
+                libc::POSIX_FADV_NORMAL,
+            )
+        };
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (file, offset, len);
+    }
+}
+
 /// Thread-safe positional read (Unix `pread` via `FileExt::read_at`) that loops across
 /// partial reads and `EINTR` until `buf` is filled or EOF is reached, without mutating
 /// the shared file seek cursor.
@@ -354,6 +394,11 @@ mod tests {
         let err = try_alloc_zeroed_vec(usize::MAX).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::OutOfMemory);
         assert_eq!(try_alloc_zeroed_vec(16).unwrap().len(), 16);
+        let mut reuse = Vec::new();
+        try_resize_zeroed_vec(&mut reuse, 32).unwrap();
+        assert_eq!(reuse.len(), 32);
+        let err_grow = try_resize_zeroed_vec(&mut reuse, usize::MAX).unwrap_err();
+        assert_eq!(err_grow.kind(), io::ErrorKind::OutOfMemory);
     }
 
     #[test]

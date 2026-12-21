@@ -2,30 +2,26 @@ use std::io::{BufRead, Write};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use crate::backing::BackingMode;
 use crate::config::{
-    DEFAULT_MCP_COLS, DEFAULT_MCP_PROGRESS_INTERVAL_MS, DEFAULT_MCP_ROWS,
-    JSONRPC_ERR_INVALID_PARAMS, JSONRPC_ERR_METHOD_NOT_FOUND, JSONRPC_ERR_PARSE,
-    MAX_MCP_BUFFERED_PROGRESS, MAX_MCP_CHANNEL_CAPACITY, MCP_PROTOCOL_VERSION_DEFAULT,
-    MCP_PROTOCOL_VERSION_STRUCTURED, MCP_TOON_INSTRUCTIONS, TRANSFORMER_ID_HEX_SYMBOL,
-    TRANSFORMER_ID_PLAIN_TEXT,
+    DEFAULT_MCP_COLS, DEFAULT_MCP_ROWS, JSONRPC_ERR_INVALID_PARAMS, JSONRPC_ERR_METHOD_NOT_FOUND,
+    JSONRPC_ERR_PARSE, MAX_MCP_BUFFERED_PROGRESS, MAX_MCP_CHANNEL_CAPACITY,
+    MCP_PROTOCOL_VERSION_DEFAULT, MCP_PROTOCOL_VERSION_STRUCTURED, MCP_TOON_INSTRUCTIONS,
+    TRANSFORMER_ID_HEX_SYMBOL, TRANSFORMER_ID_PLAIN_TEXT,
 };
 use crate::engine::FileEngine;
 use crate::mcp_schemas::{
     append_indented_toon_section, core_host_tool_schemas, format_empty_file_info_json,
     format_mcp_tool_result, format_mcp_value_result, format_open_file_info_json,
-    format_open_file_json, format_slot_metadata_json, format_stream_search_output,
-    is_core_tool_name, parse_optional_bool, parse_optional_pin_id, parse_optional_str,
-    parse_optional_u64, parse_optional_viewport_dims, parse_plugin_tool_schemas,
-    parse_search_tool_args, ParsedSearchToolArgs,
+    format_open_file_json, format_slot_metadata_json, is_core_tool_name, parse_optional_bool,
+    parse_optional_pin_id, parse_optional_str, parse_optional_u64, parse_optional_viewport_dims,
+    parse_plugin_tool_schemas,
 };
 use crate::mcp_transport::{
     is_valid_rpc_token, spawn_stdio_reader, CancelScopeGuard, StdinFrame,
 };
 use crate::plugin::{NativePlugin, PluginManager};
-use crate::search_stream::StreamSearchResult;
 use crate::slots::SlotId;
 
 pub use crate::mcp_schemas::parse_optional_slot_id;
@@ -255,8 +251,8 @@ pub struct McpServer {
     pub active_view: Box<dyn McpViewComponent>,
     pub protocol_version: String,
     emit_structured_content: bool,
-    toon_buf: String,
-    pending_notifications: Vec<serde_json::Value>,
+    pub(crate) toon_buf: String,
+    pub(crate) pending_notifications: Vec<serde_json::Value>,
     cancel_tracker: Arc<ActiveCancelTracker>,
 }
 
@@ -308,7 +304,7 @@ impl McpServer {
         Self::build_component_for_manager(&self.plugin_manager, view_id)
     }
 
-    fn supports_structured_content(&self) -> bool {
+    pub(crate) fn supports_structured_content(&self) -> bool {
         self.emit_structured_content
             && self.protocol_version.as_str() >= MCP_PROTOCOL_VERSION_STRUCTURED
     }
@@ -756,114 +752,6 @@ impl McpServer {
         Ok(format_mcp_value_result(data, &mut self.toon_buf, include_structured))
     }
 
-    fn run_slot_search_with_progress(
-        &mut self,
-        resolved_id: SlotId,
-        parsed: &ParsedSearchToolArgs,
-        start_offset: u64,
-        token: &Arc<AtomicBool>,
-        ptok: &serde_json::Value,
-        mut live_emit: Option<&mut dyn FnMut(serde_json::Value)>,
-    ) -> Result<(StreamSearchResult, Vec<serde_json::Value>), McpError> {
-        let mut buffered_progress: Vec<serde_json::Value> = Vec::new();
-        let min_interval = Duration::from_millis(DEFAULT_MCP_PROGRESS_INTERVAL_MS);
-        let mut last_emit: Option<Instant> = None;
-        let mut last_progress: u64 = 0;
-
-        let mut progress_cb = |progress: u64, total: u64| {
-            let now = Instant::now();
-            let is_first = last_emit.is_none();
-            let is_final = progress >= total && progress > last_progress;
-            let interval_ok = last_emit.is_some_and(|t| now.duration_since(t) >= min_interval);
-            if !(is_first || is_final || interval_ok) {
-                return;
-            }
-            last_emit = Some(now);
-            last_progress = progress;
-            let notif = serde_json::json!({
-                "jsonrpc": "2.0",
-                "method": "notifications/progress",
-                "params": { "progressToken": ptok, "progress": progress, "total": total }
-            });
-            if let Some(emit) = live_emit.as_deref_mut() {
-                emit(notif);
-            } else if buffered_progress.len() < MAX_MCP_BUFFERED_PROGRESS {
-                buffered_progress.push(notif);
-            } else if is_final {
-                if let Some(last) = buffered_progress.last_mut() {
-                    *last = notif;
-                }
-            }
-        };
-        let result = self
-            .engine
-            .stream_search_slot(
-                Some(resolved_id),
-                &parsed.query,
-                parsed.query_mode,
-                start_offset,
-                parsed.direction,
-                parsed.budget,
-                token,
-                Some(&mut progress_cb),
-            )
-            .map_err(|e| McpError::ExecutionFailed(e.to_string()))?;
-        Ok((result, buffered_progress))
-    }
-
-    fn tool_search(
-        &mut self,
-        args: serde_json::Value,
-        cancel_token: Option<Arc<AtomicBool>>,
-        progress_token: Option<serde_json::Value>,
-        live_emit: Option<&mut dyn FnMut(serde_json::Value)>,
-    ) -> Result<serde_json::Value, McpError> {
-        let parsed = parse_search_tool_args(&args)?;
-        let slot = self
-            .engine
-            .slots
-            .resolve_target(parsed.slot_id)
-            .map_err(|e| McpError::ExecutionFailed(e.to_string()))?;
-        let resolved_id = slot.id;
-        let default_offset = if Some(resolved_id) == self.engine.slots.focus_id() {
-            self.engine.cursor_offset
-        } else {
-            slot.cursor_offset
-        };
-        let start_offset = parsed.start_offset.unwrap_or(default_offset);
-        let token = cancel_token.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-
-        let result = if let Some(ref ptok) = progress_token {
-            let (res, buffered) = self.run_slot_search_with_progress(
-                resolved_id,
-                &parsed,
-                start_offset,
-                &token,
-                ptok,
-                live_emit,
-            )?;
-            self.pending_notifications.extend(buffered);
-            res
-        } else {
-            self.engine
-                .stream_search_slot(
-                    Some(resolved_id),
-                    &parsed.query,
-                    parsed.query_mode,
-                    start_offset,
-                    parsed.direction,
-                    parsed.budget,
-                    &token,
-                    None,
-                )
-                .map_err(|e| McpError::ExecutionFailed(e.to_string()))?
-        };
-
-        let data = format_stream_search_output(resolved_id, &parsed.query, &parsed.mode, &result);
-        let include_structured = self.supports_structured_content();
-        Ok(format_mcp_value_result(data, &mut self.toon_buf, include_structured))
-    }
-
     fn tool_navigate_offset(
         &mut self,
         args: serde_json::Value,
@@ -972,6 +860,7 @@ impl McpServer {
             .slots
             .pin_region(Some(resolved_id), offset, len, label)
             .map_err(|e| McpError::ExecutionFailed(e.to_string()))?;
+        self.engine.invalidate_stale_compare_state();
         let data = serde_json::json!({
             "status": "ok",
             "slot_id": resolved_id.to_string(),
@@ -1039,6 +928,9 @@ impl McpServer {
             "close_slot" => self.tool_close_slot(args),
             "pin_region" => self.tool_pin_region(args),
             "unpin_region" => self.tool_unpin_region(args),
+            "compare_slots" => {
+                self.tool_compare_slots(args, cancel_token, progress_token, live_emit)
+            }
             _ => {
                 let is_plugin_tool = self
                     .active_view

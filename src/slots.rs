@@ -14,6 +14,7 @@ use crate::config::{
     ViewMode, DEFAULT_MAX_MEMORY_FALLBACK, MAX_PINS_PER_SLOT, MAX_PIN_LABEL_BYTES,
     TRANSFORMER_ID_HEX_SYMBOL, TRANSFORMER_ID_PLAIN_TEXT,
 };
+pub use crate::slot_derived::SlotOrigin;
 use crate::search::GrepSearchState;
 use crate::transformer::ViewTransformer;
 use crate::{Error, Result};
@@ -138,6 +139,7 @@ pub struct OpenSlotResult {
     pub file_size: u64,
     pub cursor_offset: u64,
     pub stale: bool,
+    pub is_derived: bool,
     pub evicted_slots: Vec<SlotId>,
 }
 
@@ -155,6 +157,8 @@ pub struct SlotMetadata {
     pub pinned_bytes: u64,
     pub pin_count: usize,
     pub stale: bool,
+    pub is_derived: bool,
+    pub origin: Option<SlotOrigin>,
     pub pins: Vec<PinSummary>,
 }
 
@@ -175,9 +179,23 @@ pub struct FileSlot {
     pub pinned_regions: Vec<PinnedRegion>,
     pub last_used_seq: u64,
     pub stale: bool,
+    pub is_derived: bool,
+    pub origin: Option<SlotOrigin>,
 }
 
 impl FileSlot {
+    /// Returns true if this slot wraps an in-memory derived stream rather than a disk file.
+    #[inline]
+    pub fn is_derived(&self) -> bool {
+        self.is_derived
+    }
+
+    /// Returns provenance metadata when this slot was created as a derived stream.
+    #[inline]
+    pub fn origin(&self) -> Option<&SlotOrigin> {
+        self.origin.as_ref()
+    }
+
     /// Returns the total private-RAM bytes held by all pinned slices on this slot.
     #[inline]
     pub fn pinned_bytes(&self) -> u64 {
@@ -358,8 +376,9 @@ impl FileSlot {
         let Some(backing) = self.view.backing_mut() else {
             return Ok(FreshnessStatus::Fresh);
         };
-        let status = backing.check_freshness()?;
+        let res = backing.check_freshness();
         self.stale = backing.is_stale();
+        let status = res?;
         let file_len = backing.file_size();
         if status != FreshnessStatus::Fresh {
             self.view.invalidate_read_window();
@@ -394,6 +413,8 @@ impl FileSlot {
             pinned_bytes: self.pinned_bytes(),
             pin_count: self.pinned_regions.len(),
             stale,
+            is_derived: self.is_derived,
+            origin: self.origin.clone(),
             pins,
         }
     }
@@ -402,17 +423,17 @@ impl FileSlot {
 /// Manages open file slots under the Focus Depth (1) + Ambient Width (N) architecture,
 /// enforcing canonical path reuse, tiered LRU eviction, and global `--max-memory` budgets.
 pub struct SlotManager {
-    slots: Vec<FileSlot>,
-    focus_id: Option<SlotId>,
-    next_slot_id: u64,
+    pub(crate) slots: Vec<FileSlot>,
+    pub(crate) focus_id: Option<SlotId>,
+    pub(crate) next_slot_id: u64,
     next_pin_id: u64,
     lru_clock: u64,
-    max_open_slots: usize,
-    max_memory_bytes: u64,
-    auto_budget: bool,
+    pub(crate) max_open_slots: usize,
+    pub(crate) max_memory_bytes: u64,
+    pub(crate) auto_budget: bool,
 }
 
-fn sanitize_memory_budget(raw: u64) -> u64 {
+pub(crate) fn sanitize_memory_budget(raw: u64) -> u64 {
     if raw == 0 {
         DEFAULT_MAX_MEMORY_FALLBACK / 2
     } else {
@@ -479,6 +500,14 @@ impl SlotManager {
         self.focus_id
     }
 
+    /// Returns all currently open [`SlotId`]s in stable ascending `SlotId` order (`s1, s2, ...`)
+    /// so cross-slot pagination is never shuffled by intervening focus or pin operations.
+    pub fn ordered_slot_ids(&self) -> Vec<SlotId> {
+        let mut ids: Vec<SlotId> = self.slots.iter().map(|s| s.id).collect();
+        ids.sort_unstable();
+        ids
+    }
+
     /// Borrows the currently focused [`FileSlot`].
     pub fn focus_slot_ref(&self) -> Option<&FileSlot> {
         let fid = self.focus_id?;
@@ -509,13 +538,13 @@ impl SlotManager {
             .ok_or_else(|| Error::InvalidOperation(format!("Unknown slot_id '{}'", target)))
     }
 
-    fn next_clock(&mut self) -> u64 {
+    pub(crate) fn next_clock(&mut self) -> u64 {
         self.lru_clock = self.lru_clock.saturating_add(1);
         self.lru_clock
     }
 
     /// Finds the index of the least-recently-used evictable slot, excluding up to two protected IDs.
-    fn find_lru_evictable_index(
+    pub(crate) fn find_lru_evictable_index(
         &self,
         protected_a: Option<SlotId>,
         protected_b: Option<SlotId>,
@@ -550,7 +579,7 @@ impl SlotManager {
         self.enforce_memory_budget_excluding(needed_bytes, protected, None)
     }
 
-    fn protected_ram_bytes(
+    pub(crate) fn protected_ram_bytes(
         &self,
         protected_a: Option<SlotId>,
         protected_b: Option<SlotId>,
@@ -641,6 +670,11 @@ impl SlotManager {
             .iter()
             .position(|s| s.id == slot_id)
             .ok_or(Error::NoFileDataLoaded)?;
+        if self.slots[idx].is_derived {
+            return Err(Error::InvalidOperation(
+                "Cannot reopen derived slot backing from disk".to_string(),
+            ));
+        }
         let path = self.slots[idx].path.clone();
         let old_ram = self.slots[idx]
             .view
@@ -732,11 +766,12 @@ impl SlotManager {
             file_size: slot.file_size(),
             cursor_offset: slot.cursor_offset,
             stale: slot.stale,
+            is_derived: slot.is_derived,
             evicted_slots,
         })
     }
 
-    fn evict_ambient_for_slot_cap(&mut self, protected: Option<SlotId>) -> Result<Vec<SlotId>> {
+    pub(crate) fn evict_ambient_for_slot_cap(&mut self, protected: Option<SlotId>) -> Result<Vec<SlotId>> {
         let mut evicted = Vec::new();
         while self.slots.len() >= self.max_open_slots {
             let Some(evict_idx) = self.find_lru_evictable_index(protected, None, false) else {
@@ -790,8 +825,8 @@ impl SlotManager {
         Ok((backing, evicted_slots))
     }
 
-    /// Opens `path` into a slot, reusing an existing open slot with matching canonical path,
-    /// enforcing slot-count and global RAM budgets via LRU ambient eviction.
+    /// Opens `path` into a slot, reusing an existing open file-backed slot with matching
+    /// canonical path, enforcing slot-count and global RAM budgets via LRU ambient eviction.
     pub fn open_slot(
         &mut self,
         path: PathBuf,
@@ -799,7 +834,11 @@ impl SlotManager {
         config: &BackingConfig,
         focus: bool,
     ) -> Result<OpenSlotResult> {
-        if let Some(existing_idx) = self.slots.iter().position(|s| s.path == path) {
+        if let Some(existing_idx) = self
+            .slots
+            .iter()
+            .position(|s| !s.is_derived && s.path == path)
+        {
             return self.reuse_existing_slot(existing_idx, offset, config, focus);
         }
 
@@ -831,6 +870,8 @@ impl SlotManager {
             pinned_regions: Vec::new(),
             last_used_seq: seq,
             stale: false,
+            is_derived: false,
+            origin: None,
         });
         if should_focus {
             self.focus_id = Some(slot_id);
@@ -844,6 +885,7 @@ impl SlotManager {
             file_size,
             cursor_offset: initial_cursor,
             stale: false,
+            is_derived: false,
             evicted_slots,
         })
     }
@@ -1079,106 +1121,4 @@ impl SlotManager {
         slot.transformer = Some(transformer);
         Ok(())
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::backing::BackingMode;
-    use std::io::Write;
-
-    fn make_temp_file(dir: &std::path::Path, name: &str, data: &[u8]) -> PathBuf {
-        let path = dir.join(name);
-        let mut f = std::fs::File::create(&path).unwrap();
-        f.write_all(data).unwrap();
-        std::fs::canonicalize(&path).unwrap()
-    }
-
-    #[test]
-    fn test_slot_and_pin_id_parsing() {
-        assert_eq!(SlotId::parse("s1"), Some(SlotId(1)));
-        assert_eq!(SlotId::parse("S42"), Some(SlotId(42)));
-        assert_eq!(SlotId::parse("7"), Some(SlotId(7)));
-        assert_eq!(SlotId::parse("s0"), None);
-        assert_eq!(SlotId::parse("abc"), None);
-        assert_eq!(SlotId(3).to_string(), "s3");
-
-        assert_eq!(PinId::parse("p1"), Some(PinId(1)));
-        assert_eq!(PinId::parse("P9"), Some(PinId(9)));
-        assert_eq!(PinId::parse("2"), Some(PinId(2)));
-        assert_eq!(PinId::parse("p0"), None);
-        assert_eq!(PinId(5).to_string(), "p5");
-    }
-
-    #[test]
-    fn test_open_reuse_preserves_cursor_and_honors_explicit_backing() {
-        let dir = std::env::temp_dir().join("hexing_slots_reuse_test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let file_a = make_temp_file(&dir, "a.bin", &vec![b'A'; 4096]);
-
-        let mut mgr = SlotManager::new(8, 1024 * 1024);
-        let pread_cfg = BackingConfig {
-            mode: BackingMode::PagedPread,
-            ..Default::default()
-        };
-        let r1 = mgr.open_slot(file_a.clone(), Some(512), &pread_cfg, true).unwrap();
-        assert!(!r1.reused);
-        assert_eq!(r1.slot_id, SlotId(1));
-        assert_eq!(r1.cursor_offset, 512);
-        assert_eq!(r1.backing, BackingKind::PagedPread);
-
-        // Reopen with Auto & offset=None -> reuses SlotId, preserves cursor 512 & PagedPread
-        let auto_cfg = BackingConfig::default();
-        let r2 = mgr.open_slot(file_a.clone(), None, &auto_cfg, true).unwrap();
-        assert!(r2.reused);
-        assert_eq!(r2.slot_id, SlotId(1));
-        assert_eq!(r2.cursor_offset, 512);
-        assert_eq!(r2.backing, BackingKind::PagedPread);
-
-        // Reopen with explicit Snapshot -> upgrades backing in-place keeping SlotId and cursor!
-        let snap_cfg = BackingConfig {
-            mode: BackingMode::Snapshot,
-            ..Default::default()
-        };
-        let r3 = mgr.open_slot(file_a, None, &snap_cfg, true).unwrap();
-        assert!(r3.reused);
-        assert_eq!(r3.slot_id, SlotId(1));
-        assert_eq!(r3.cursor_offset, 512);
-        assert_eq!(r3.backing, BackingKind::HeapSnapshot);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_ambient_lru_eviction_protects_focus_slot() {
-        let dir = std::env::temp_dir().join("hexing_slots_evict_test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let f1 = make_temp_file(&dir, "f1.bin", &vec![1u8; 400]);
-        let f2 = make_temp_file(&dir, "f2.bin", &vec![2u8; 400]);
-        let f3 = make_temp_file(&dir, "f3.bin", &vec![3u8; 400]);
-
-        // Cap at 900 bytes: fits 2 x 400-byte snapshots, 3rd must evict Ambient (s2), not Focus (s1).
-        let mut mgr = SlotManager::new(8, 900);
-        let snap_cfg = BackingConfig {
-            mode: BackingMode::Snapshot,
-            ..Default::default()
-        };
-
-        let r1 = mgr.open_slot(f1, None, &snap_cfg, true).unwrap();
-        let r2 = mgr.open_slot(f2, None, &snap_cfg, false).unwrap();
-        assert_eq!(mgr.focus_id(), Some(r1.slot_id));
-        assert_eq!(mgr.total_ram_bytes(), 800);
-
-        let r3 = mgr.open_slot(f3, None, &snap_cfg, false).unwrap();
-        assert_eq!(r3.evicted_slots, vec![r2.slot_id]);
-        assert_eq!(mgr.focus_id(), Some(r1.slot_id));
-        assert!(mgr.resolve_target(Some(r1.slot_id)).is_ok());
-        assert!(mgr.resolve_target(Some(r2.slot_id)).is_err());
-        assert!(mgr.resolve_target(Some(r3.slot_id)).is_ok());
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
 }

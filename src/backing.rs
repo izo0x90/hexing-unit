@@ -17,6 +17,39 @@ use crate::config::{
 };
 use crate::{os_io, Error, Result};
 
+/// Half-open byte range `[start, end)` within a backing or slot (`end: None` means EOF).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ByteRange {
+    pub start: u64,
+    pub end: Option<u64>,
+}
+
+impl ByteRange {
+    /// Creates an open-ended range `[start, EOF)`.
+    #[inline]
+    pub const fn from(start: u64) -> Self {
+        Self { start, end: None }
+    }
+
+    /// Creates a bounded half-open range `[start, end)`.
+    #[inline]
+    pub const fn bounded(start: u64, end: u64) -> Self {
+        Self {
+            start,
+            end: Some(end),
+        }
+    }
+
+    /// Clamps this range to `[0, file_len]`, returning `(clamped_start, clamped_end)`
+    /// with `clamped_start <= clamped_end <= file_len`.
+    #[inline]
+    pub fn clamp_to(&self, file_len: u64) -> (u64, u64) {
+        let s = self.start.min(file_len);
+        let e = self.end.map(|v| v.min(file_len)).unwrap_or(file_len);
+        (s, e.max(s))
+    }
+}
+
 /// User-selectable file backing strategy (`Auto` by default).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BackingMode {
@@ -258,54 +291,85 @@ impl BackingReadHandle {
         }
     }
 
+    /// Shared (`&self`) `SIGBUS` guard that probes live `fstat` on `Mmap` handles and
+    /// sets the shared `revoked` flag on truncation or `fstat` error without requiring `&mut self`.
+    #[inline]
+    pub fn guard_before_read_shared(&self) -> Result<FreshnessStatus> {
+        let ReadHandleInner::Mmap {
+            file,
+            mapped_len,
+            revoked,
+            ..
+        } = &self.inner
+        else {
+            return Ok(FreshnessStatus::Fresh);
+        };
+        if revoked.load(Ordering::Acquire) {
+            let current_len = FileFingerprint::from_file(file)
+                .map(|fp| fp.len)
+                .unwrap_or(*mapped_len);
+            return Ok(FreshnessStatus::Truncated { current_len });
+        }
+        match FileFingerprint::from_file(file) {
+            Ok(current) if current.len < *mapped_len => {
+                revoked.store(true, Ordering::Release);
+                Ok(FreshnessStatus::Truncated {
+                    current_len: current.len,
+                })
+            }
+            Ok(_) => Ok(FreshnessStatus::Fresh),
+            Err(err) => {
+                revoked.store(true, Ordering::Release);
+                Err(err.into())
+            }
+        }
+    }
+
     /// Guards an `Mmap` read handle against external file truncation or `fstat` failure
     /// before slice dereference, downgrading the handle in place to `Pread` and setting
     /// the shared revocation flag to prevent `SIGBUS` across all clones.
     #[inline]
     pub fn guard_before_read(&mut self) -> Result<FreshnessStatus> {
-        let decision = match &self.inner {
-            ReadHandleInner::Mmap {
-                file,
-                mapped_len,
-                revoked,
-                ..
-            } => {
-                if revoked.load(Ordering::Acquire) {
-                    let current_len = FileFingerprint::from_file(file)
-                        .map(|fp| fp.len)
-                        .unwrap_or(*mapped_len);
-                    Some((Arc::clone(file), current_len, None))
-                } else {
-                    match FileFingerprint::from_file(file) {
-                        Ok(current) if current.len < *mapped_len => {
-                            revoked.store(true, Ordering::Release);
-                            Some((Arc::clone(file), current.len, None))
-                        }
-                        Ok(_) => None,
-                        Err(err) => {
-                            revoked.store(true, Ordering::Release);
-                            Some((Arc::clone(file), *mapped_len, Some(err)))
-                        }
-                    }
-                }
-            }
-            ReadHandleInner::Heap(_) | ReadHandleInner::Pread { .. } => {
-                return Ok(FreshnessStatus::Fresh);
-            }
+        let status = match self.guard_before_read_shared() {
+            Ok(FreshnessStatus::Fresh) => return Ok(FreshnessStatus::Fresh),
+            Ok(trunc) => Ok(trunc),
+            Err(err) => Err(err),
         };
-
-        if let Some((file, current_len, maybe_err)) = decision {
+        if let ReadHandleInner::Mmap {
+            file, mapped_len, ..
+        } = &self.inner
+        {
+            let new_len = match &status {
+                Ok(FreshnessStatus::Truncated { current_len }) => *current_len,
+                _ => *mapped_len,
+            };
             self.inner = ReadHandleInner::Pread {
-                file,
-                file_len: current_len,
+                file: Arc::clone(file),
+                file_len: new_len,
                 evict_page_cache: true,
             };
-            if let Some(err) = maybe_err {
-                return Err(err.into());
-            }
-            return Ok(FreshnessStatus::Truncated { current_len });
         }
-        Ok(FreshnessStatus::Fresh)
+        status
+    }
+
+    /// Returns `true` when both handles reference the exact same underlying buffer or
+    /// open OS file (`Arc::ptr_eq` fast path plus Unix `(dev, ino)` equality).
+    pub fn same_underlying_file(&self, other: &Self) -> bool {
+        match (&self.inner, &other.inner) {
+            (ReadHandleInner::Heap(a), ReadHandleInner::Heap(b)) => Arc::ptr_eq(a, b),
+            (
+                ReadHandleInner::Mmap { file: a, .. } | ReadHandleInner::Pread { file: a, .. },
+                ReadHandleInner::Mmap { file: b, .. } | ReadHandleInner::Pread { file: b, .. },
+            ) => {
+                if Arc::ptr_eq(a, b) {
+                    return true;
+                }
+                let id_a = FileFingerprint::from_file(a).ok().and_then(|fp| fp.dev_ino);
+                let id_b = FileFingerprint::from_file(b).ok().and_then(|fp| fp.dev_ino);
+                id_a.is_some() && id_a == id_b
+            }
+            _ => false,
+        }
     }
 
     /// Issues a best-effort OS sequential-read hint for `[offset, offset + len)`
@@ -336,13 +400,14 @@ impl BackingReadHandle {
         }
     }
 
-    /// Resets `Mmap` read-ahead advice back to `MADV_NORMAL` after a forward scan.
+    /// Resets `Mmap` / `Pread` read-ahead advice back to normal after a forward scan.
     pub fn advise_normal_range(&self, offset: u64, len: u64) {
         if len == 0 {
             return;
         }
-        if let ReadHandleInner::Mmap { mmap, revoked, .. } = &self.inner {
-            if !revoked.load(Ordering::Acquire) {
+        match &self.inner {
+            ReadHandleInner::Heap(_) => {}
+            ReadHandleInner::Mmap { mmap, revoked, .. } if !revoked.load(Ordering::Acquire) => {
                 if let Ok(start) = usize::try_from(offset) {
                     if start < mmap.len() {
                         let avail = mmap.len().saturating_sub(start);
@@ -354,6 +419,10 @@ impl BackingReadHandle {
                         }
                     }
                 }
+            }
+            ReadHandleInner::Mmap { .. } => {}
+            ReadHandleInner::Pread { file, .. } => {
+                os_io::configure_normal(file, offset, len);
             }
         }
     }
@@ -407,6 +476,13 @@ impl BackingReadHandle {
             ReadHandleInner::Heap(_) => Ok(0),
         }
     }
+
+    /// `SIGBUS`-guarded positional read over `&self`: checks `Mmap` truncation via
+    /// [`Self::guard_before_read_shared`] before reading, falling back to `pread` if revoked.
+    pub fn read_at_guarded(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
+        self.guard_before_read_shared()?;
+        self.read_at(offset, dst)
+    }
 }
 
 /// Deterministic Smart Auto policy implementing Track 2 Proposal 2A.
@@ -459,11 +535,34 @@ pub struct FileBacking {
     fingerprint: FileFingerprint,
     live_fingerprint: FileFingerprint,
     stale: bool,
+    synthetic: bool,
     ram_bytes: u64,
     evict_pread_page_cache: bool,
 }
 
 impl FileBacking {
+    /// Creates an in-memory synthetic backing for derived slots (e.g., decompressed or
+    /// decrypted streams produced by transform plugins) without requiring a file on disk.
+    pub fn from_memory_bytes(virtual_path: PathBuf, data: Arc<Vec<u8>>) -> Self {
+        let len = data.len() as u64;
+        let fingerprint = FileFingerprint {
+            len,
+            mtime_secs: None,
+            mtime_nanos: 0,
+            dev_ino: None,
+        };
+        Self {
+            path: virtual_path,
+            inner: BackingInner::HeapSnapshot { data },
+            fingerprint,
+            live_fingerprint: fingerprint,
+            stale: false,
+            synthetic: true,
+            ram_bytes: len,
+            evict_pread_page_cache: false,
+        }
+    }
+
     /// Opens `path` using the resolved [`BackingKind`], re-probing live available RAM
     /// once when no explicit `--max-memory` override is set.
     pub fn open(path: &Path, config: &BackingConfig) -> Result<Self> {
@@ -522,6 +621,7 @@ impl FileBacking {
             fingerprint,
             live_fingerprint: fingerprint,
             stale: false,
+            synthetic: false,
             ram_bytes,
             evict_pread_page_cache,
         })
@@ -603,6 +703,12 @@ impl FileBacking {
             BackingInner::Mmap { .. } => BackingKind::Mmap,
             BackingInner::PagedPread { .. } => BackingKind::PagedPread,
         }
+    }
+
+    /// Returns true if this backing is an in-memory synthetic derived stream.
+    #[inline]
+    pub fn is_synthetic(&self) -> bool {
+        self.synthetic
     }
 
     /// Returns the file length tracked by this backing.
@@ -706,26 +812,42 @@ impl FileBacking {
         }
     }
 
-    /// Compares live file metadata against the captured [`FileFingerprint`].
-    ///
-    /// - For `Mmap`: any external truncation, modification, or atomic rename replacement
-    ///   marks `stale = true`, revokes the shared flag, drops `Mmap` (downgrading to
-    ///   `PagedPread` with zero leaked VMA), and updates `fingerprint.len`.
-    /// - For `PagedPread`: updates `fingerprint.len` on truncation/growth so `file_size()`
-    ///   matches the live descriptor.
-    /// - For `HeapSnapshot`: records `live_fingerprint` and `stale = true` while keeping
-    ///   `fingerprint.len == data.len()` so `file_size()` and `borrow_slice()` stay consistent.
-    pub fn check_freshness(&mut self) -> Result<FreshnessStatus> {
-        let is_snapshot = matches!(self.inner, BackingInner::HeapSnapshot { .. });
+    fn probe_live_fingerprint(&mut self) -> Result<(FileFingerprint, bool)> {
+        let was_revoked = matches!(
+            &self.inner,
+            BackingInner::Mmap { revoked, .. } if revoked.load(Ordering::Acquire)
+        );
+        if was_revoked {
+            self.stale = true;
+            self.downgrade_mmap_to_pread();
+        }
         let current = match &self.inner {
-            BackingInner::Mmap { file, .. } | BackingInner::PagedPread { file } => {
-                FileFingerprint::from_file(file)?
-            }
+            BackingInner::Mmap { file, .. } => match FileFingerprint::from_file(file) {
+                Ok(fp) => fp,
+                Err(err) => {
+                    self.stale = true;
+                    self.downgrade_mmap_to_pread();
+                    return Err(err.into());
+                }
+            },
+            BackingInner::PagedPread { file } => FileFingerprint::from_file(file)?,
             BackingInner::HeapSnapshot { .. } => {
                 let meta = std::fs::metadata(&self.path)?;
                 FileFingerprint::from_metadata(&meta)
             }
         };
+        Ok((current, was_revoked))
+    }
+
+    /// Compares live file metadata against the captured [`FileFingerprint`].
+    ///
+    /// Synthetic derived backings have no on-disk file and always return [`FreshnessStatus::Fresh`].
+    pub fn check_freshness(&mut self) -> Result<FreshnessStatus> {
+        if self.synthetic {
+            return Ok(FreshnessStatus::Fresh);
+        }
+        let is_snapshot = matches!(self.inner, BackingInner::HeapSnapshot { .. });
+        let (current, was_revoked) = self.probe_live_fingerprint()?;
 
         let path_replaced = if !is_snapshot {
             match std::fs::metadata(&self.path) {
@@ -752,7 +874,7 @@ impl FileBacking {
             });
         }
 
-        if current != self.fingerprint || path_replaced {
+        if current != self.fingerprint || path_replaced || was_revoked {
             self.stale = true;
             if !is_snapshot {
                 self.downgrade_mmap_to_pread();
@@ -962,6 +1084,8 @@ mod tests {
         let mut mmap_handle = mapped.read_handle();
         let sibling_handle = mapped.read_handle();
         assert!(mmap_handle.borrow_direct_slice().is_some());
+        assert!(mmap_handle.same_underlying_file(&sibling_handle));
+        assert!(mmap_handle.same_underlying_file(&pread_handle));
         mmap_handle.advise_sequential_range(0, 4096);
         mmap_handle.advise_normal_range(0, 4096);
 
@@ -974,11 +1098,10 @@ mod tests {
             FreshnessStatus::Truncated { current_len: 64 }
         );
         assert!(mmap_handle.borrow_direct_slice().is_none());
-        // Sibling clone immediately sees the shared revocation flag!
         assert!(sibling_handle.borrow_direct_slice().is_none());
         assert_eq!(mmap_handle.file_size(), 64);
         let mut after = [0u8; 128];
-        assert_eq!(mmap_handle.read_at(0, &mut after).unwrap(), 64);
+        assert_eq!(mmap_handle.read_at_guarded(0, &mut after).unwrap(), 64);
 
         let _ = std::fs::remove_file(&path);
     }

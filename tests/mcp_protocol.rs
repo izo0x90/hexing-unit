@@ -475,9 +475,9 @@ fn test_dynamic_plugin_mcp_view_tools_list_changed_and_live_bytes() {
     // 8 requests + 2 notifications/tools/list_changed = 10 JSON-RPC messages
     assert_eq!(responses.len(), 10);
 
-    // Before switching: 11 core tools, no plugin tool
+    // Before switching: 12 core tools, no plugin tool
     let tools_before = responses[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools_before.len(), 11);
+    assert_eq!(tools_before.len(), 12);
     assert!(!tools_before
         .iter()
         .any(|t| t["name"] == "com_acme_elf__decode_header"));
@@ -497,7 +497,7 @@ fn test_dynamic_plugin_mcp_view_tools_list_changed_and_live_bytes() {
 
     // tools/list after switching (idx 5) includes namespaced plugin tool
     let tools_after = responses[5]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools_after.len(), 12);
+    assert_eq!(tools_after.len(), 13);
     assert!(tools_after
         .iter()
         .any(|t| t["name"] == "com_acme_elf__decode_header"));
@@ -513,7 +513,7 @@ fn test_dynamic_plugin_mcp_view_tools_list_changed_and_live_bytes() {
     // Switching back emits notification (idx 8) and removes plugin tool from tools/list (idx 9)
     assert_eq!(responses[8]["method"], "notifications/tools/list_changed");
     let tools_restored = responses[9]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools_restored.len(), 11);
+    assert_eq!(tools_restored.len(), 12);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1323,5 +1323,383 @@ fn test_mcp_strict_arg_validation_utf8_recovery_and_late_cancel_safety() {
     assert_eq!(lines[0]["error"]["code"], -32700);
     assert_eq!(lines[1]["id"], 88);
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_mcp_track3_schemas_cross_slot_search_range_and_validation() {
+    let dir = std::env::temp_dir().join(format!("hexing_mcp_t3_search_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let f1 = dir.join("one.bin");
+    let f2 = dir.join("two.bin");
+    std::fs::write(&f1, b"AAAA_NEEDLE_BBBB_NEEDLE_CCCC").unwrap();
+    std::fs::write(&f2, b"ZZZZ_NEEDLE_YYYY").unwrap();
+
+    let mut engine = FileEngine::new(dir.clone(), 4096);
+    engine.open_file(&f1).unwrap();
+    engine
+        .open_slot_with_options(&f2, None, None, None, false)
+        .unwrap();
+    let mut server = McpServer::new(engine, PluginManager::new());
+    server.set_emit_structured_content(true);
+    let _ = server.process_request(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "protocolVersion": "2025-06-18" }
+    }));
+
+    // tools/list advertises compare_slots and Track 3 search properties
+    let list_res = server.process_request(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/list"
+    }));
+    let tools = list_res[0]["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|t| t["name"] == "compare_slots"));
+    let search_schema = tools.iter().find(|t| t["name"] == "search").unwrap();
+    let props = search_schema["inputSchema"]["properties"].as_object().unwrap();
+    assert!(props.contains_key("scope"));
+    assert!(props.contains_key("slot_ids"));
+    assert!(props.contains_key("resume_slot_id"));
+    assert!(props.contains_key("end_offset"));
+
+    // 1. Single-slot range-clamped search with omitted start_offset defaults to 0 (not cursor!)
+    server.engine.cursor_offset = 20;
+    let range_res = server.process_request(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "search",
+            "arguments": {
+                "query": "NEEDLE",
+                "mode": "text",
+                "end_offset": 14
+            }
+        }
+    }));
+    let sc = &range_res[0]["result"]["structuredContent"];
+    assert_eq!(sc["match_count"], 1);
+    assert_eq!(sc["matches"][0]["offset"], 5);
+
+    // 2. Multi-slot search with scope="all_slots" and max_matches=1 pagination
+    let p1 = server.process_request(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+            "name": "search",
+            "arguments": {
+                "query": "NEEDLE",
+                "mode": "text",
+                "scope": "all_slots",
+                "max_matches": 1
+            }
+        }
+    }));
+    let sc1 = &p1[0]["result"]["structuredContent"];
+    assert_eq!(sc1["scope"], "all_slots");
+    assert_eq!(sc1["done"], false);
+    assert_eq!(sc1["matches"][0]["slot_id"], "s1");
+    assert_eq!(sc1["matches"][0]["offset"], 5);
+    let text1 = p1[0]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text1.contains("matches[1\t]{slot_id\toffset\tlength\tend}:"));
+
+    let next_slot = sc1["next_slot_id"].as_str().unwrap().to_string();
+    let next_off = sc1["next_offset"].as_u64().unwrap();
+    let p2 = server.process_request(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {
+            "name": "search",
+            "arguments": {
+                "query": "NEEDLE",
+                "mode": "text",
+                "scope": "all_slots",
+                "resume_slot_id": next_slot,
+                "start_offset": next_off,
+                "max_matches": 10
+            }
+        }
+    }));
+    let sc2 = &p2[0]["result"]["structuredContent"];
+    assert_eq!(sc2["done"], true);
+    assert_eq!(sc2["match_count"], 2);
+    assert_eq!(sc2["matches"][0]["slot_id"], "s1");
+    assert_eq!(sc2["matches"][0]["offset"], 17);
+    assert_eq!(sc2["matches"][1]["slot_id"], "s2");
+    assert_eq!(sc2["matches"][1]["offset"], 5);
+
+    // 3. Strict validation rejections
+    let invalid_cases = [
+        serde_json::json!({"query": "x", "mode": "text", "slot_id": "s1", "slot_ids": ["s1"]}),
+        serde_json::json!({"query": "x", "mode": "text", "slot_id": "s1", "scope": "all_slots"}),
+        serde_json::json!({"query": "x", "mode": "text", "scope": "all_slots", "end_offset": 10}),
+        serde_json::json!({"query": "x", "mode": "text", "resume_slot_id": "s1", "start_offset": 0}),
+        serde_json::json!({"query": "x", "mode": "text", "scope": "all_slots", "resume_slot_id": "s1"}),
+        serde_json::json!({"query": "x", "mode": "text", "slot_ids": ["s1"], "resume_slot_id": "s2", "start_offset": 0}),
+        serde_json::json!({"query": "x", "mode": "text", "slot_ids": ["s1", "s1"]}),
+        serde_json::json!({"query": "x", "mode": "text", "start_offset": 20, "end_offset": 10, "direction": "forward"}),
+        serde_json::json!({"query": "x", "mode": "text", "start_offset": 10, "end_offset": 20, "direction": "backward"}),
+    ];
+    for (idx, bad_args) in invalid_cases.iter().enumerate() {
+        let resp = server.process_request(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 100 + idx,
+            "method": "tools/call",
+            "params": { "name": "search", "arguments": bad_args }
+        }));
+        assert!(
+            resp[0].get("error").is_some(),
+            "case {} should return JSON-RPC InvalidParams: {:?}",
+            idx,
+            resp[0]
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_mcp_compare_slots_toon_tabular_pagination_same_slot_and_derived_visibility() {
+    let dir = std::env::temp_dir().join(format!("hexing_mcp_t3_diff_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let f1 = dir.join("a.bin");
+    let mut a = vec![0x10u8; 256];
+    let mut b = a.clone();
+    b[10] = 0xAA;
+    b[11] = 0xBB;
+    b[100] = 0xCC;
+    std::fs::write(&f1, &a).unwrap();
+
+    let mut engine = FileEngine::new(dir.clone(), 4096);
+    engine.open_file(&f1).unwrap();
+    let d = engine
+        .open_derived_slot(
+            "patched.bin",
+            std::sync::Arc::new(b),
+            hexing_unit::slots::SlotOrigin {
+                source_slot: Some(hexing_unit::slots::SlotId(1)),
+                source_range: None,
+                producer: "test.patcher".to_string(),
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(d.slot_id, hexing_unit::slots::SlotId(2));
+
+    let mut server = McpServer::new(engine, PluginManager::new());
+    server.set_emit_structured_content(true);
+    let _ = server.process_request(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "protocolVersion": "2025-06-18" }
+    }));
+
+    // Verify list_slots and file_info surface is_derived
+    let slots_res = server.process_request(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": { "name": "list_slots", "arguments": {} }
+    }));
+    let slots_arr = slots_res[0]["result"]["structuredContent"]["slots"]
+        .as_array()
+        .unwrap();
+    let s2_meta = slots_arr.iter().find(|s| s["slot_id"] == "s2").unwrap();
+    assert_eq!(s2_meta["is_derived"], true);
+
+    // Compare s1 vs derived s2 with max_diffs=1, then resume
+    let c1 = server.process_request(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "compare_slots",
+            "arguments": {
+                "slot_a": "s1",
+                "slot_b": "s2",
+                "max_diffs": 1,
+                "preview_bytes": 16
+            },
+            "_meta": { "progressToken": "diff-tok-1" }
+        }
+    }));
+    // Expect progress notification + response
+    assert!(c1.iter().any(|m| m.get("method").and_then(|v| v.as_str()) == Some("notifications/progress")));
+    let resp1 = c1.iter().find(|m| m.get("id") == Some(&serde_json::json!(3))).unwrap();
+    let toon1 = resp1["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(toon1.contains("diffs[1\t]{offset_a\toffset_b\tlength\thex_a\thex_b}:"));
+    assert!(toon1.contains("aabb"));
+
+    let sc1 = &resp1["result"]["structuredContent"];
+    assert_eq!(sc1["done"], false);
+    assert_eq!(sc1["stop_reason"], "diff_limit");
+    assert_eq!(sc1["diffs"][0]["offset_a"], 10);
+    assert_eq!(sc1["diffs"][0]["length"], 2);
+    assert_eq!(sc1["diffs"][0]["hex_a"], "1010");
+    assert_eq!(sc1["diffs"][0]["hex_b"], "aabb");
+
+    let c2 = server.process_request(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+            "name": "compare_slots",
+            "arguments": {
+                "slot_a": "s1",
+                "slot_b": "s2",
+                "offset_a": sc1["next_offset_a"].as_u64().unwrap(),
+                "offset_b": sc1["next_offset_b"].as_u64().unwrap(),
+                "max_diffs": 10
+            }
+        }
+    }));
+    let sc2 = &c2[0]["result"]["structuredContent"];
+    assert_eq!(sc2["done"], true);
+    assert_eq!(sc2["diff_count"], 1);
+    assert_eq!(sc2["diffs"][0]["offset_a"], 100);
+    assert_eq!(sc2["diffs"][0]["hex_b"], "cc");
+
+    // Same-slot comparison s1 vs s1 -> equal=true
+    let same = server.process_request(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {
+            "name": "compare_slots",
+            "arguments": { "slot_a": "s1", "slot_b": "s1" }
+        }
+    }));
+    assert_eq!(same[0]["result"]["structuredContent"]["equal"], true);
+    assert_eq!(same[0]["result"]["structuredContent"]["diff_count"], 0);
+
+    a[0] = 0;
+    let _ = a;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+#[test]
+fn test_mcp_compare_slots_validation_open_run_split_origin_and_growth_refresh() {
+    let dir = std::env::temp_dir().join("hexing_mcp_track3_regressions");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let fa = dir.join("a.bin");
+    let fb = dir.join("b.bin");
+    let mut a = vec![0x11u8; 100];
+    let mut b = vec![0x11u8; 100];
+    b[20..60].fill(0x22);
+    std::fs::write(&fa, &a).unwrap();
+    std::fs::write(&fb, &b).unwrap();
+
+    let engine = FileEngine::new(dir.clone(), 4096);
+    let mut server = McpServer::new(engine, PluginManager::new());
+    server.set_emit_structured_content(true);
+    let _ = server.process_request(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "protocolVersion": "2025-06-18" }
+    }));
+
+    // Empty file_info reports is_derived: false
+    let empty_info = server.process_request(serde_json::json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": { "name": "file_info", "arguments": {} }
+    }));
+    assert_eq!(empty_info[0]["result"]["structuredContent"]["is_derived"], false);
+
+    // Open s1 (a.bin), s2 (b.bin), and derived s3 with SlotOrigin
+    server.engine.open_slot_with_options(&fa, None, Some(hexing_unit::backing::BackingMode::PagedPread), None, true).unwrap();
+    server.engine.open_slot_with_options(&fb, None, None, None, false).unwrap();
+    let s3 = server
+        .engine
+        .open_derived_slot(
+            "inflated",
+            std::sync::Arc::new(b"DERIVED_PAYLOAD".to_vec()),
+            hexing_unit::slots::SlotOrigin {
+                source_slot: Some(hexing_unit::slots::SlotId(1)),
+                source_range: Some(hexing_unit::backing::ByteRange { start: 0, end: Some(15) }),
+                producer: "plugin.gzip".to_string(),
+            },
+            false,
+        )
+        .unwrap()
+        .slot_id;
+
+    // file_info for derived slot includes origin provenance
+    let d_info = server.process_request(serde_json::json!({
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": { "name": "file_info", "arguments": { "slot_id": s3.to_string() } }
+    }));
+    let d_sc = &d_info[0]["result"]["structuredContent"];
+    assert_eq!(d_sc["is_derived"], true);
+    assert_eq!(d_sc["origin"]["producer"], "plugin.gzip");
+    assert_eq!(d_sc["origin"]["source_slot"], "s1");
+
+    // compare_slots validation rejects missing slot_b, max_diffs=0, preview_bytes>64, unknown slot
+    for (bad_id, bad_args) in [
+        (4, serde_json::json!({ "slot_a": "s1" })),
+        (5, serde_json::json!({ "slot_a": "s1", "slot_b": "s2", "max_diffs": 0 })),
+        (6, serde_json::json!({ "slot_a": "s1", "slot_b": "s2", "preview_bytes": 65 })),
+        (7, serde_json::json!({ "slot_a": "s1", "slot_b": "s999" })),
+    ] {
+        let resp = server.process_request(serde_json::json!({
+            "jsonrpc": "2.0", "id": bad_id, "method": "tools/call",
+            "params": { "name": "compare_slots", "arguments": bad_args }
+        }));
+        let is_err = resp[0].get("error").is_some()
+            || resp[0]["result"]["isError"].as_bool() == Some(true);
+        assert!(is_err, "Expected error for compare_slots case {}", bad_id);
+    }
+
+    // Bounded compare_slots splitting a run mid-way sets open_run_split=true & exact remaining_len
+    let split = server.process_request(serde_json::json!({
+        "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+        "params": {
+            "name": "compare_slots",
+            "arguments": {
+                "slot_a": "s1", "slot_b": "s2",
+                "offset_a": 0, "len_a": 80,
+                "offset_b": 0, "len_b": 80,
+                "max_scan_bytes": 35
+            }
+        }
+    }));
+    let s_sc = &split[0]["result"]["structuredContent"];
+    assert_eq!(s_sc["done"], false);
+    assert_eq!(s_sc["open_run_split"], true);
+    assert_eq!(s_sc["remaining_len_a"], 45);
+    assert_eq!(s_sc["remaining_len_b"], 45);
+
+    // External file growth (100 -> 500 bytes) + backward search omitting start_offset with end_offset=200
+    let mut grown = vec![0x11u8; 500];
+    grown[350..355].copy_from_slice(b"HELLO");
+    std::fs::write(&fa, &grown).unwrap();
+    let bwd = server.process_request(serde_json::json!({
+        "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+        "params": {
+            "name": "search",
+            "arguments": {
+                "slot_id": "s1",
+                "query": "HELLO",
+                "mode": "text",
+                "direction": "backward",
+                "end_offset": 200
+            }
+        }
+    }));
+    let bwd_sc = &bwd[0]["result"]["structuredContent"];
+    assert_eq!(bwd_sc["match_count"], 1);
+    assert_eq!(bwd_sc["matches"][0]["offset"], 350);
+
+    a[0] = 0;
+    let _ = a;
     let _ = std::fs::remove_dir_all(&dir);
 }

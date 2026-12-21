@@ -3,9 +3,9 @@
 //! - **Path 1 (Direct Slice — `HeapSnapshot` & `Mmap`)**: zero-copy chunk slices directly
 //!   over `&[u8]` with upfront `MADV_SEQUENTIAL` (forward only), per-chunk `guard_before_read`
 //!   truncation downgrade (`Mmap -> Pread` mid-scan), and `MADV_NORMAL` reset on exit.
-//! - **Path 2 (Buffered `PagedPread` Stream)**: single fallible `try_alloc_zeroed_vec` buffer
-//!   with page-aligned forward carry overlap, 1-byte lookbehind anchor context, and behind-cursor
-//!   Linux `POSIX_FADV_DONTNEED` page-cache eviction.
+//! - **Path 2 (Buffered `PagedPread` Stream)**: single fallible `try_resize_zeroed_vec` buffer
+//!   (reusable across slots via [`SearchScratch`]) with page-aligned forward carry overlap,
+//!   1-byte lookbehind anchor context, and behind-cursor Linux `POSIX_FADV_DONTNEED` eviction.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -18,10 +18,29 @@ use crate::backing::BackingReadHandle;
 use crate::config::{
     DEFAULT_MCP_SEARCH_MAX_MATCHES, DEFAULT_MCP_SEARCH_MAX_SCAN_BYTES,
     DEFAULT_MCP_SEARCH_TIMEOUT_MS, DEFAULT_SEARCH_OVERLAP_BYTES, DEFAULT_STREAM_CHUNK_BYTES,
-    SEARCH_CANCEL_CHECK_MASK,
+    MAX_STREAM_CHUNK_BYTES, SEARCH_CANCEL_CHECK_MASK,
 };
 use crate::search::{extract_preview, GrepMatch, ParsedSearchQuery, QueryMode};
+use crate::search_stream_pread::scan_pread_stream_path;
 use crate::{os_io, Error, Result};
+
+/// Reusable OOM-safe scratch buffer for Path 2 (`PagedPread`) streaming scans across slots.
+///
+/// Allocated lazily only when a `PagedPread` (or downgraded `Mmap`) slot is actually scanned.
+pub(crate) struct SearchScratch {
+    buf: Vec<u8>,
+}
+
+impl SearchScratch {
+    pub(crate) fn new() -> Self {
+        Self { buf: Vec::new() }
+    }
+
+    pub(crate) fn acquire_slice(&mut self, len: usize) -> Result<&mut [u8]> {
+        os_io::try_resize_zeroed_vec(&mut self.buf, len)?;
+        Ok(&mut self.buf[..len])
+    }
+}
 
 /// Scan direction for resumable streaming search.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -110,7 +129,7 @@ pub struct StreamSearchResult {
 }
 
 #[derive(Default)]
-struct ChunkScanOutcome {
+pub(crate) struct ChunkScanOutcome {
     matches: Vec<GrepMatch>,
     limit_hit: bool,
     cancelled: bool,
@@ -118,23 +137,26 @@ struct ChunkScanOutcome {
     last_match_range: Option<(u64, u64)>,
 }
 
-struct ScanState {
+pub(crate) struct ScanState {
     matches: Vec<GrepMatch>,
-    cursor: u64,
-    scanned_from: u64,
-    scanned_to: u64,
-    bytes_scanned: u64,
-    effective_file_len: u64,
+    pub(crate) cursor: u64,
+    pub(crate) scanned_from: u64,
+    pub(crate) scanned_to: u64,
+    pub(crate) bytes_scanned: u64,
+    pub(crate) effective_file_len: u64,
+    pub(crate) range_min: u64,
+    pub(crate) range_max: u64,
     deadline: Option<Instant>,
 }
 
 impl ScanState {
-    fn new(start: u64, file_len: u64, budget: SearchBudget) -> Self {
-        let deadline = if budget.timeout_ms > 0 {
-            Some(Instant::now() + Duration::from_millis(budget.timeout_ms))
-        } else {
-            None
-        };
+    fn new(
+        start: u64,
+        file_len: u64,
+        range_min: u64,
+        range_max: u64,
+        deadline: Option<Instant>,
+    ) -> Self {
         Self {
             matches: Vec::new(),
             cursor: start,
@@ -142,8 +164,20 @@ impl ScanState {
             scanned_to: start,
             bytes_scanned: 0,
             effective_file_len: file_len,
+            range_min,
+            range_max,
             deadline,
         }
+    }
+
+    #[inline]
+    pub(crate) fn eff_end(&self) -> u64 {
+        self.effective_file_len.min(self.range_max)
+    }
+
+    #[inline]
+    pub(crate) fn eff_min(&self) -> u64 {
+        self.range_min.min(self.effective_file_len)
     }
 
     #[inline]
@@ -152,12 +186,12 @@ impl ScanState {
     }
 
     #[inline]
-    fn timed_out(&self) -> bool {
+    pub(crate) fn timed_out(&self) -> bool {
         self.deadline.is_some_and(|dl| Instant::now() >= dl)
     }
 
     #[inline]
-    fn bytes_remaining_in_budget(&self, budget: SearchBudget) -> u64 {
+    pub(crate) fn bytes_remaining_in_budget(&self, budget: SearchBudget) -> u64 {
         if budget.max_scan_bytes == 0 {
             u64::MAX
         } else {
@@ -166,23 +200,27 @@ impl ScanState {
     }
 }
 
-struct ScanContext<'a, 'cb> {
+pub(crate) struct ScanContext<'a, 'cb> {
     file_path: &'a Path,
     regex: &'a Regex,
-    direction: SearchDirection,
-    budget: SearchBudget,
-    cancel_token: &'a AtomicBool,
+    pub(crate) direction: SearchDirection,
+    pub(crate) budget: SearchBudget,
+    pub(crate) cancel_token: &'a AtomicBool,
     on_progress: Option<&'a mut (dyn FnMut(u64, u64) + 'cb)>,
 }
 
 impl<'a, 'cb> ScanContext<'a, 'cb> {
-    fn emit_progress(&mut self, state: &ScanState, total_bytes: u64) {
+    fn emit_progress(&mut self, state: &ScanState) {
         if let Some(cb) = self.on_progress.as_deref_mut() {
-            cb(state.bytes_scanned, total_bytes);
+            let target_span = match self.direction {
+                SearchDirection::Forward => state.eff_end().saturating_sub(state.scanned_from),
+                SearchDirection::Backward => state.scanned_to.saturating_sub(state.eff_min()),
+            };
+            cb(state.bytes_scanned, target_span.max(state.bytes_scanned));
         }
     }
 
-    fn scan_chunk(
+    pub(crate) fn scan_chunk(
         &self,
         haystack: &[u8],
         haystack_abs_offset: u64,
@@ -209,7 +247,11 @@ impl<'a, 'cb> ScanContext<'a, 'cb> {
             state.deadline,
         );
         if (cancelled || timed_out) && self.direction == SearchDirection::Backward {
-            return ChunkScanOutcome { cancelled, timed_out, ..ChunkScanOutcome::default() };
+            return ChunkScanOutcome {
+                cancelled,
+                timed_out,
+                ..ChunkScanOutcome::default()
+            };
         }
         let last_match_range = raw_pairs.last().map(|&(s, e)| {
             (
@@ -224,7 +266,13 @@ impl<'a, 'cb> ScanContext<'a, 'cb> {
             &raw_pairs,
             self.budget.include_preview,
         );
-        ChunkScanOutcome { matches, limit_hit, cancelled, timed_out, last_match_range }
+        ChunkScanOutcome {
+            matches,
+            limit_hit,
+            cancelled,
+            timed_out,
+            last_match_range,
+        }
     }
 }
 
@@ -246,6 +294,7 @@ fn check_chunk_interrupt(
     (false, false)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_chunk_pairs(
     regex: &Regex,
     haystack: &[u8],
@@ -293,7 +342,11 @@ fn collect_chunk_pairs(
                 bwd_ring.push_back((m_start, m_end));
             }
         }
-        pos = if m_end > m_start { m_end } else { m_end.saturating_add(1) };
+        pos = if m_end > m_start {
+            m_end
+        } else {
+            m_end.saturating_add(1)
+        };
     }
     let pairs = match direction {
         SearchDirection::Forward => fwd_offsets,
@@ -312,7 +365,10 @@ fn materialize_chunk_matches(
     let mut matches = Vec::with_capacity(raw_pairs.len());
     for &(s, e) in raw_pairs {
         let (path, preview) = if include_preview {
-            (file_path.to_path_buf(), extract_preview(haystack, s as u64, e as u64))
+            (
+                file_path.to_path_buf(),
+                extract_preview(haystack, s as u64, e as u64),
+            )
         } else {
             (PathBuf::new(), String::new())
         };
@@ -349,18 +405,25 @@ fn empty_result(
 
 fn finalize_forward(state: ScanState, stop: SearchStopReason) -> StreamSearchResult {
     let file_len = state.effective_file_len;
-    let cursor = state.cursor.min(file_len);
-    let done = stop == SearchStopReason::Eof || cursor >= file_len;
+    let eff_end = state.eff_end();
+    let cursor = state.cursor.min(eff_end);
+    let done = stop == SearchStopReason::Eof || cursor >= eff_end;
     let final_stop = if done && stop != SearchStopReason::Cancelled {
         SearchStopReason::Eof
     } else {
         stop
     };
+    let scanned_to = if final_stop == SearchStopReason::Eof {
+        eff_end
+    } else {
+        cursor
+    };
+    let scanned_from = state.scanned_from.min(scanned_to);
     StreamSearchResult {
         matches: state.matches,
-        start_offset: state.scanned_from.min(file_len),
-        scanned_from: state.scanned_from.min(file_len),
-        scanned_to: if final_stop == SearchStopReason::Eof { file_len } else { cursor },
+        start_offset: scanned_from,
+        scanned_from,
+        scanned_to,
         next_offset: if done { None } else { Some(cursor) },
         stop_reason: final_stop,
         done,
@@ -372,21 +435,36 @@ fn finalize_forward(state: ScanState, stop: SearchStopReason) -> StreamSearchRes
 
 fn finalize_backward(mut state: ScanState, stop: SearchStopReason) -> StreamSearchResult {
     let file_len = state.effective_file_len;
+    let eff_min = state.eff_min();
     state.matches.sort_by_key(|m| m.start);
     let start_clamped = state.scanned_to.min(file_len);
     let (scanned_from, final_stop, done) = if stop == SearchStopReason::MatchLimit {
-        let lowest = state.matches.first().map(|m| m.start).unwrap_or(state.cursor);
-        let done = lowest == 0;
-        (lowest, if done { SearchStopReason::Bof } else { stop }, done)
+        let lowest = state
+            .matches
+            .first()
+            .map(|m| m.start)
+            .unwrap_or(state.cursor)
+            .max(eff_min);
+        let done = lowest <= eff_min;
+        (
+            lowest.min(start_clamped),
+            if done { SearchStopReason::Bof } else { stop },
+            done,
+        )
     } else {
-        let cursor = state.cursor.min(file_len);
-        let done = stop == SearchStopReason::Bof || cursor == 0;
+        let cursor = state.cursor.min(file_len).max(eff_min);
+        let done = stop == SearchStopReason::Bof || cursor <= eff_min;
         let fstop = if done && stop != SearchStopReason::Cancelled {
             SearchStopReason::Bof
         } else {
             stop
         };
-        (if fstop == SearchStopReason::Bof { 0 } else { cursor }, fstop, done)
+        let from = if fstop == SearchStopReason::Bof {
+            eff_min
+        } else {
+            cursor
+        };
+        (from.min(start_clamped), fstop, done)
     };
     StreamSearchResult {
         matches: state.matches,
@@ -415,32 +493,38 @@ fn finalize_state(
 
 fn compute_forward_bounds(
     cursor: u64,
-    file_len: u64,
+    eff_end: u64,
     rem: u64,
     budget: SearchBudget,
 ) -> (u64, u64) {
     let step_cap = (budget.chunk_bytes as u64).min(rem).max(1);
-    let accept_end = cursor.saturating_add(step_cap).min(file_len);
-    let read_end = if accept_end >= file_len {
-        file_len
+    let accept_end = cursor.saturating_add(step_cap).min(eff_end);
+    let read_end = if accept_end >= eff_end {
+        eff_end
     } else {
-        accept_end.saturating_add(budget.overlap_bytes as u64).min(file_len)
+        accept_end
+            .saturating_add(budget.overlap_bytes as u64)
+            .min(eff_end)
     };
     (accept_end, read_end)
 }
 
 fn compute_backward_bounds(
     cursor: u64,
+    eff_min: u64,
     file_len: u64,
     rem: u64,
     budget: SearchBudget,
 ) -> (u64, u64) {
-    let step = (budget.chunk_bytes as u64).min(rem).min(cursor).max(1);
-    let chunk_start = cursor.saturating_sub(step);
+    let avail = cursor.saturating_sub(eff_min);
+    let step = (budget.chunk_bytes as u64).min(rem).min(avail).max(1);
+    let chunk_start = cursor.saturating_sub(step).max(eff_min);
     let read_end = if cursor >= file_len {
         file_len
     } else {
-        cursor.saturating_add(budget.overlap_bytes as u64).min(file_len)
+        cursor
+            .saturating_add(budget.overlap_bytes as u64)
+            .min(file_len)
     };
     (chunk_start, read_end)
 }
@@ -448,6 +532,8 @@ fn compute_backward_bounds(
 fn sanitize_budget(mut budget: SearchBudget) -> SearchBudget {
     if budget.chunk_bytes == 0 {
         budget.chunk_bytes = DEFAULT_STREAM_CHUNK_BYTES;
+    } else if budget.chunk_bytes > MAX_STREAM_CHUNK_BYTES {
+        budget.chunk_bytes = MAX_STREAM_CHUNK_BYTES;
     }
     if budget.overlap_bytes >= budget.chunk_bytes {
         budget.overlap_bytes = budget.chunk_bytes / 2;
@@ -456,6 +542,7 @@ fn sanitize_budget(mut budget: SearchBudget) -> SearchBudget {
 }
 
 /// Streams a directional, budget-bounded SIMD search over any [`BackingReadHandle`].
+#[allow(clippy::too_many_arguments)]
 pub fn stream_search(
     handle: &mut BackingReadHandle,
     file_path: &Path,
@@ -481,6 +568,7 @@ pub fn stream_search(
 
 /// Streams a directional, budget-bounded SIMD search with explicit [`QueryMode`]
 /// (`Auto`, `Text`, or `Hex`).
+#[allow(clippy::too_many_arguments)]
 pub fn stream_search_with_mode(
     local_handle: &mut BackingReadHandle,
     file_path: &Path,
@@ -492,44 +580,134 @@ pub fn stream_search_with_mode(
     cancel_token: &AtomicBool,
     on_progress: Option<&mut dyn FnMut(u64, u64)>,
 ) -> Result<StreamSearchResult> {
+    stream_search_range(
+        local_handle,
+        file_path,
+        query_str,
+        query_mode,
+        start_offset,
+        None,
+        direction,
+        budget,
+        cancel_token,
+        on_progress,
+    )
+}
+
+/// Streams a directional, budget-bounded SIMD search clamped by an optional `range_bound`
+/// (exclusive upper bound for [`SearchDirection::Forward`], inclusive lower bound for
+/// [`SearchDirection::Backward`]).
+#[allow(clippy::too_many_arguments)]
+pub fn stream_search_range(
+    local_handle: &mut BackingReadHandle,
+    file_path: &Path,
+    query_str: &str,
+    query_mode: QueryMode,
+    start_offset: u64,
+    range_bound: Option<u64>,
+    direction: SearchDirection,
+    budget: SearchBudget,
+    cancel_token: &AtomicBool,
+    on_progress: Option<&mut dyn FnMut(u64, u64)>,
+) -> Result<StreamSearchResult> {
     let parsed = ParsedSearchQuery::parse_with_mode(query_str, query_mode)?;
+    let Some(regex) = parsed.regex else {
+        local_handle.guard_before_read()?;
+        let file_len = local_handle.file_size();
+        let clamped_start = start_offset.min(file_len);
+        let end_stop = match direction {
+            SearchDirection::Forward => SearchStopReason::Eof,
+            SearchDirection::Backward => SearchStopReason::Bof,
+        };
+        return Ok(empty_result(direction, clamped_start, file_len, end_stop));
+    };
+    let deadline = if budget.timeout_ms > 0 {
+        Some(Instant::now() + Duration::from_millis(budget.timeout_ms))
+    } else {
+        None
+    };
+    stream_search_compiled_range(
+        local_handle,
+        file_path,
+        &regex,
+        start_offset,
+        range_bound,
+        direction,
+        budget,
+        deadline,
+        cancel_token,
+        None,
+        on_progress,
+    )
+}
+
+/// Internal pre-compiled range-clamped streaming search entry point used by both
+/// single-slot and multi-slot orchestrators (compiling the regex once and sharing
+/// deadline + optional [`SearchScratch`] across slots).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stream_search_compiled_range(
+    local_handle: &mut BackingReadHandle,
+    file_path: &Path,
+    regex: &Regex,
+    start_offset: u64,
+    range_bound: Option<u64>,
+    direction: SearchDirection,
+    budget: SearchBudget,
+    deadline: Option<Instant>,
+    cancel_token: &AtomicBool,
+    scratch: Option<&mut SearchScratch>,
+    on_progress: Option<&mut dyn FnMut(u64, u64)>,
+) -> Result<StreamSearchResult> {
     local_handle.guard_before_read()?;
     let file_len = local_handle.file_size();
     let clamped_start = start_offset.min(file_len);
-    let end_stop = match direction {
-        SearchDirection::Forward => SearchStopReason::Eof,
-        SearchDirection::Backward => SearchStopReason::Bof,
+    let (range_min, range_max, end_stop) = match direction {
+        SearchDirection::Forward => {
+            let max_b = range_bound.map(|b| b.min(file_len)).unwrap_or(file_len);
+            (clamped_start, max_b, SearchStopReason::Eof)
+        }
+        SearchDirection::Backward => {
+            let min_b = range_bound.unwrap_or(0).min(file_len);
+            (min_b, clamped_start, SearchStopReason::Bof)
+        }
     };
 
-    let Some(regex) = parsed.regex else {
-        return Ok(empty_result(direction, clamped_start, file_len, end_stop));
-    };
     if cancel_token.load(Ordering::Relaxed) {
-        return Ok(empty_result(direction, clamped_start, file_len, SearchStopReason::Cancelled));
+        return Ok(empty_result(
+            direction,
+            clamped_start,
+            file_len,
+            SearchStopReason::Cancelled,
+        ));
     }
     if file_len == 0
-        || (direction == SearchDirection::Forward && clamped_start >= file_len)
-        || (direction == SearchDirection::Backward && clamped_start == 0)
+        || (direction == SearchDirection::Forward && clamped_start >= range_max)
+        || (direction == SearchDirection::Backward && clamped_start <= range_min)
     {
         return Ok(empty_result(direction, clamped_start, file_len, end_stop));
     }
 
     let budget = sanitize_budget(budget);
     if budget.max_matches == 0 {
-        return Ok(empty_result(direction, clamped_start, file_len, SearchStopReason::MatchLimit));
+        return Ok(empty_result(
+            direction,
+            clamped_start,
+            file_len,
+            SearchStopReason::MatchLimit,
+        ));
     }
 
-    let mut state = ScanState::new(clamped_start, file_len, budget);
+    let mut state = ScanState::new(clamped_start, file_len, range_min, range_max, deadline);
     let mut ctx = ScanContext {
         file_path,
-        regex: &regex,
+        regex,
         direction,
         budget,
         cancel_token,
         on_progress,
     };
 
-    let stop = execute_search_paths(local_handle, &mut ctx, &mut state, clamped_start, file_len)?;
+    let stop = execute_search_paths(local_handle, &mut ctx, &mut state, clamped_start, scratch)?;
     Ok(finalize_state(direction, state, stop))
 }
 
@@ -538,11 +716,11 @@ fn execute_search_paths(
     ctx: &mut ScanContext<'_, '_>,
     state: &mut ScanState,
     clamped_start: u64,
-    file_len: u64,
+    scratch: Option<&mut SearchScratch>,
 ) -> Result<SearchStopReason> {
     if handle.borrow_direct_slice().is_some() {
         let advised_len = if ctx.direction == SearchDirection::Forward {
-            let len = file_len.saturating_sub(clamped_start);
+            let len = state.eff_end().saturating_sub(clamped_start);
             handle.advise_sequential_range(clamped_start, len);
             len
         } else {
@@ -556,7 +734,7 @@ fn execute_search_paths(
             return Ok(stop);
         }
     }
-    scan_pread_stream_path(handle, ctx, state)
+    scan_pread_stream_path(handle, ctx, state, scratch)
 }
 
 fn scan_direct_slice_path(
@@ -580,7 +758,7 @@ fn scan_direct_slice_path(
         state.effective_file_len = file_len;
 
         let stop = match ctx.direction {
-            SearchDirection::Forward => step_direct_forward(full_slice, file_len, ctx, state),
+            SearchDirection::Forward => step_direct_forward(full_slice, ctx, state),
             SearchDirection::Backward => step_direct_backward(full_slice, file_len, ctx, state),
         };
         if let Some(reason) = stop {
@@ -591,22 +769,22 @@ fn scan_direct_slice_path(
 
 fn step_direct_forward(
     full_slice: &[u8],
-    file_len: u64,
     ctx: &mut ScanContext<'_, '_>,
     state: &mut ScanState,
 ) -> Option<SearchStopReason> {
-    if state.cursor >= file_len {
+    let eff_end = state.eff_end();
+    if state.cursor >= eff_end {
         return Some(SearchStopReason::Eof);
     }
     let rem = state.bytes_remaining_in_budget(ctx.budget);
     if rem == 0 {
         return Some(SearchStopReason::Budget);
     }
-    let (accept_end, read_end) = compute_forward_bounds(state.cursor, file_len, rem, ctx.budget);
+    let (accept_end, read_end) = compute_forward_bounds(state.cursor, eff_end, rem, ctx.budget);
     let ctx_start = state.cursor.saturating_sub(1);
     let haystack = &full_slice[ctx_start as usize..read_end as usize];
     let outcome = ctx.scan_chunk(haystack, ctx_start, state.cursor, accept_end, state);
-    apply_forward_outcome(ctx, state, accept_end, file_len, outcome)
+    apply_forward_outcome(ctx, state, accept_end, eff_end, outcome)
 }
 
 fn step_direct_backward(
@@ -615,18 +793,20 @@ fn step_direct_backward(
     ctx: &mut ScanContext<'_, '_>,
     state: &mut ScanState,
 ) -> Option<SearchStopReason> {
-    if state.cursor == 0 {
+    let eff_min = state.eff_min();
+    if state.cursor <= eff_min {
         return Some(SearchStopReason::Bof);
     }
     let rem = state.bytes_remaining_in_budget(ctx.budget);
     if rem == 0 {
         return Some(SearchStopReason::Budget);
     }
-    let (chunk_start, read_end) = compute_backward_bounds(state.cursor, file_len, rem, ctx.budget);
+    let (chunk_start, read_end) =
+        compute_backward_bounds(state.cursor, eff_min, file_len, rem, ctx.budget);
     let ctx_start = chunk_start.saturating_sub(1);
     let haystack = &full_slice[ctx_start as usize..read_end as usize];
     let outcome = ctx.scan_chunk(haystack, ctx_start, chunk_start, state.cursor, state);
-    apply_backward_outcome(ctx, state, chunk_start, file_len, outcome)
+    apply_backward_outcome(ctx, state, chunk_start, eff_min, outcome)
 }
 
 fn advance_forward_state(state: &mut ScanState, old_cursor: u64, next_cursor: u64) {
@@ -641,20 +821,20 @@ fn resume_offset_after_partial_forward(
     last_match: Option<(u64, u64)>,
     fallback: u64,
     old_cursor: u64,
-    file_len: u64,
+    eff_end: u64,
 ) -> u64 {
     match last_match {
-        Some((s, e)) if s == e => e.saturating_add(1).min(file_len),
-        Some((_, e)) => e.max(old_cursor).min(file_len),
-        None => fallback.min(file_len),
+        Some((s, e)) if s == e => e.saturating_add(1).min(eff_end),
+        Some((_, e)) => e.max(old_cursor).min(eff_end),
+        None => fallback.min(eff_end),
     }
 }
 
-fn apply_forward_outcome(
+pub(crate) fn apply_forward_outcome(
     ctx: &mut ScanContext<'_, '_>,
     state: &mut ScanState,
     accept_end: u64,
-    file_len: u64,
+    eff_end: u64,
     outcome: ChunkScanOutcome,
 ) -> Option<SearchStopReason> {
     let old_cursor = state.cursor;
@@ -665,10 +845,10 @@ fn apply_forward_outcome(
             outcome.last_match_range,
             old_cursor,
             old_cursor,
-            file_len,
+            eff_end,
         );
         advance_forward_state(state, old_cursor, adv);
-        ctx.emit_progress(state, file_len);
+        ctx.emit_progress(state);
         return Some(if outcome.cancelled {
             SearchStopReason::Cancelled
         } else {
@@ -681,21 +861,21 @@ fn apply_forward_outcome(
             outcome.last_match_range,
             accept_end,
             old_cursor,
-            file_len,
+            eff_end,
         );
         advance_forward_state(state, old_cursor, adv);
-        ctx.emit_progress(state, file_len);
+        ctx.emit_progress(state);
         return Some(SearchStopReason::MatchLimit);
     }
 
     let next_cursor = match outcome.last_match_range {
-        Some((_, e)) => accept_end.max(e).min(file_len),
-        None => accept_end.min(file_len),
+        Some((_, e)) => accept_end.max(e).min(eff_end),
+        None => accept_end.min(eff_end),
     };
     advance_forward_state(state, old_cursor, next_cursor);
-    ctx.emit_progress(state, file_len);
+    ctx.emit_progress(state);
 
-    if state.cursor >= file_len {
+    if state.cursor >= eff_end {
         return Some(SearchStopReason::Eof);
     }
     if state.bytes_remaining_in_budget(ctx.budget) == 0 || state.timed_out() {
@@ -704,15 +884,15 @@ fn apply_forward_outcome(
     None
 }
 
-fn apply_backward_outcome(
+pub(crate) fn apply_backward_outcome(
     ctx: &mut ScanContext<'_, '_>,
     state: &mut ScanState,
     chunk_start: u64,
-    file_len: u64,
+    eff_min: u64,
     outcome: ChunkScanOutcome,
 ) -> Option<SearchStopReason> {
     if outcome.cancelled || outcome.timed_out {
-        ctx.emit_progress(state, file_len);
+        ctx.emit_progress(state);
         return Some(if outcome.cancelled {
             SearchStopReason::Cancelled
         } else {
@@ -727,249 +907,18 @@ fn apply_backward_outcome(
         .saturating_add(old_cursor.saturating_sub(chunk_start));
     state.cursor = chunk_start;
     state.scanned_from = state.scanned_from.min(chunk_start);
-    ctx.emit_progress(state, file_len);
+    ctx.emit_progress(state);
 
+    if !outcome.limit_hit && state.cursor <= eff_min {
+        return Some(SearchStopReason::Bof);
+    }
     if outcome.limit_hit || state.matches.len() >= ctx.budget.max_matches {
         return Some(SearchStopReason::MatchLimit);
-    }
-    if state.cursor == 0 {
-        return Some(SearchStopReason::Bof);
     }
     if state.bytes_remaining_in_budget(ctx.budget) == 0 || state.timed_out() {
         return Some(SearchStopReason::Budget);
     }
     None
-}
-
-/// Reusable single-buffer forward carry window for Path 2 (`PagedPread`).
-/// Keeps `pread` reads aligned when `chunk_bytes >= page_size()`.
-struct CarryWindow {
-    buf: Vec<u8>,
-    file_start: u64,
-    valid_len: usize,
-    eff_overlap: usize,
-}
-
-impl CarryWindow {
-    fn new(buf: Vec<u8>, eff_overlap: usize) -> Self {
-        Self { buf, file_start: 0, valid_len: 0, eff_overlap }
-    }
-
-    fn fill_range(
-        &mut self,
-        handle: &BackingReadHandle,
-        want_start: u64,
-        want_end: u64,
-    ) -> Result<(usize, bool)> {
-        let want_len = (want_end.saturating_sub(want_start) as usize).min(self.buf.len());
-        let old_end = self.file_start.saturating_add(self.valid_len as u64);
-
-        let reuse = if self.valid_len > 0 && want_start >= self.file_start && want_start < old_end
-        {
-            let rel = (want_start - self.file_start) as usize;
-            let avail = self.valid_len.saturating_sub(rel).min(want_len);
-            if rel > 0 && avail > 0 {
-                self.buf.copy_within(rel..rel + avail, 0);
-            }
-            avail
-        } else {
-            0
-        };
-
-        let fresh_start = want_start.saturating_add(reuse as u64);
-        let fresh_want = want_len.saturating_sub(reuse);
-        let fresh_read = if fresh_want > 0 {
-            handle.read_at(fresh_start, &mut self.buf[reuse..reuse + fresh_want])?
-        } else {
-            0
-        };
-
-        self.file_start = want_start;
-        self.valid_len = reuse + fresh_read;
-        Ok((self.valid_len, fresh_read < fresh_want))
-    }
-}
-
-fn scan_pread_stream_path(
-    handle: &mut BackingReadHandle,
-    ctx: &mut ScanContext<'_, '_>,
-    state: &mut ScanState,
-) -> Result<SearchStopReason> {
-    let file_len = handle.file_size();
-    state.effective_file_len = file_len;
-
-    if ctx.direction == SearchDirection::Forward {
-        handle.advise_sequential_range(state.cursor, file_len.saturating_sub(state.cursor));
-    }
-
-    let max_step = if ctx.budget.max_scan_bytes > 0 {
-        (ctx.budget.chunk_bytes as u64)
-            .min(ctx.budget.max_scan_bytes)
-            .min(file_len) as usize
-    } else {
-        (ctx.budget.chunk_bytes as u64).min(file_len) as usize
-    };
-    let page = os_io::page_size();
-    let eff_overlap = if max_step >= page && ctx.budget.overlap_bytes > 0 {
-        ctx.budget.overlap_bytes.div_ceil(page).saturating_mul(page)
-    } else {
-        ctx.budget.overlap_bytes
-    };
-    let buf_cap = max_step
-        .saturating_add(eff_overlap)
-        .saturating_add(1)
-        .min((file_len.min(usize::MAX as u64) as usize).max(1))
-        .max(1);
-    let mut carry = CarryWindow::new(os_io::try_alloc_zeroed_vec(buf_cap)?, eff_overlap);
-
-    loop {
-        if ctx.cancel_token.load(Ordering::Relaxed) {
-            return Ok(SearchStopReason::Cancelled);
-        }
-        if state.timed_out() {
-            return Ok(SearchStopReason::Budget);
-        }
-        let stop = match ctx.direction {
-            SearchDirection::Forward => step_pread_forward(handle, &mut carry, ctx, state)?,
-            SearchDirection::Backward => step_pread_backward(handle, &mut carry, ctx, state)?,
-        };
-        if let Some(reason) = stop {
-            return Ok(reason);
-        }
-    }
-}
-
-fn compute_pread_forward_window(
-    old_cursor: u64,
-    file_len: u64,
-    rem: u64,
-    carry: &CarryWindow,
-    budget: SearchBudget,
-) -> (u64, u64, u64) {
-    let ctx_start = old_cursor.saturating_sub(1);
-    let max_body = carry.buf.len().saturating_sub((old_cursor - ctx_start) as usize);
-    let step_cap = (budget.chunk_bytes as u64).min(rem).min(max_body as u64).max(1);
-    let accept_end = old_cursor.saturating_add(step_cap).min(file_len);
-    let max_read_end = ctx_start.saturating_add(carry.buf.len() as u64);
-    let read_end = if accept_end >= file_len {
-        file_len
-    } else {
-        accept_end.saturating_add(carry.eff_overlap as u64).min(file_len).min(max_read_end)
-    };
-    (ctx_start, accept_end, read_end)
-}
-
-fn handle_backward_truncation(
-    handle: &mut BackingReadHandle,
-    state: &mut ScanState,
-) -> Option<SearchStopReason> {
-    let new_len = handle.refresh_file_size().unwrap_or(0);
-    state.effective_file_len = new_len;
-    if new_len < state.cursor {
-        state.cursor = new_len;
-        if state.bytes_scanned == 0 {
-            state.scanned_from = new_len;
-            state.scanned_to = new_len;
-        }
-        if new_len == 0 {
-            return Some(SearchStopReason::Bof);
-        }
-        return None;
-    }
-    Some(SearchStopReason::Bof)
-}
-
-fn step_pread_forward(
-    handle: &BackingReadHandle,
-    carry: &mut CarryWindow,
-    ctx: &mut ScanContext<'_, '_>,
-    state: &mut ScanState,
-) -> Result<Option<SearchStopReason>> {
-    let file_len = state.effective_file_len;
-    if state.cursor >= file_len {
-        return Ok(Some(SearchStopReason::Eof));
-    }
-    let rem = state.bytes_remaining_in_budget(ctx.budget);
-    if rem == 0 {
-        return Ok(Some(SearchStopReason::Budget));
-    }
-
-    let old_cursor = state.cursor;
-    let (ctx_start, accept_end, read_end) =
-        compute_pread_forward_window(old_cursor, file_len, rem, carry, ctx.budget);
-
-    let (valid_len, short_read) = carry.fill_range(handle, ctx_start, read_end)?;
-    let actual_end = ctx_start.saturating_add(valid_len as u64);
-    if valid_len == 0 || actual_end <= old_cursor {
-        state.effective_file_len = actual_end;
-        return Ok(Some(SearchStopReason::Eof));
-    }
-
-    let eff_file_len = if short_read {
-        state.effective_file_len = actual_end;
-        actual_end
-    } else {
-        file_len
-    };
-    let eff_accept = if short_read { actual_end } else { accept_end.min(actual_end) };
-
-    let outcome = ctx.scan_chunk(&carry.buf[..valid_len], ctx_start, old_cursor, eff_accept, state);
-    let stop = apply_forward_outcome(ctx, state, eff_accept, eff_file_len, outcome);
-    if state.cursor > old_cursor {
-        handle.drop_page_cache_range(old_cursor, state.cursor.saturating_sub(old_cursor));
-    }
-    Ok(stop)
-}
-
-fn step_pread_backward(
-    handle: &mut BackingReadHandle,
-    carry: &mut CarryWindow,
-    ctx: &mut ScanContext<'_, '_>,
-    state: &mut ScanState,
-) -> Result<Option<SearchStopReason>> {
-    let file_len = state.effective_file_len;
-    if state.cursor == 0 {
-        return Ok(Some(SearchStopReason::Bof));
-    }
-    let rem = state.bytes_remaining_in_budget(ctx.budget);
-    if rem == 0 {
-        return Ok(Some(SearchStopReason::Budget));
-    }
-
-    let old_cursor = state.cursor;
-    let max_step = carry
-        .buf
-        .len()
-        .saturating_sub(ctx.budget.overlap_bytes)
-        .saturating_sub(1)
-        .max(1) as u64;
-    let step = (ctx.budget.chunk_bytes as u64)
-        .min(rem)
-        .min(old_cursor)
-        .min(max_step)
-        .max(1);
-    let chunk_start = old_cursor.saturating_sub(step);
-    let ctx_start = chunk_start.saturating_sub(1);
-    let read_end = if old_cursor >= file_len {
-        file_len
-    } else {
-        old_cursor
-            .saturating_add(ctx.budget.overlap_bytes as u64)
-            .min(file_len)
-    };
-    let want_len = (read_end.saturating_sub(ctx_start) as usize).min(carry.buf.len());
-    let valid_len = handle.read_at(ctx_start, &mut carry.buf[..want_len])?;
-
-    if valid_len == 0 {
-        return Ok(handle_backward_truncation(handle, state));
-    }
-
-    let eff_accept_max = old_cursor.min(ctx_start.saturating_add(valid_len as u64));
-    let outcome =
-        ctx.scan_chunk(&carry.buf[..valid_len], ctx_start, chunk_start, eff_accept_max, state);
-    let stop = apply_backward_outcome(ctx, state, chunk_start, file_len, outcome);
-    handle.drop_page_cache_range(chunk_start, old_cursor.saturating_sub(chunk_start));
-    Ok(stop)
 }
 
 /// Convenience formatter extracting `(start, end)` match offset pairs for testing/debugging.
