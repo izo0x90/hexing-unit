@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use regex::bytes::Regex;
 
 use crate::backing::{BackingReadHandle, ByteRange};
-use crate::search::{GrepMatch, ParsedSearchQuery, QueryMode};
+use crate::search::{GrepMatch, ParsedSearchQuery, SearchQueryOptions};
 use crate::search_stream::{
     stream_search_compiled_range, SearchBudget, SearchDirection, SearchScratch, SearchStopReason,
     StreamSearchResult,
@@ -333,7 +333,7 @@ fn record_target_result(state: &mut MultiSlotState, slot_id: SlotId, res: Stream
 pub fn stream_search_slots(
     targets: &[CrossSlotTarget],
     query_str: &str,
-    query_mode: QueryMode,
+    query_opts: impl Into<SearchQueryOptions>,
     resume_slot_id: Option<SlotId>,
     start_offset: Option<u64>,
     direction: SearchDirection,
@@ -341,7 +341,7 @@ pub fn stream_search_slots(
     cancel_token: &AtomicBool,
     mut on_progress: Option<&mut dyn FnMut(u64, u64)>,
 ) -> Result<CrossSlotSearchResult> {
-    let parsed = ParsedSearchQuery::parse_with_mode(query_str, query_mode)?;
+    let parsed = ParsedSearchQuery::parse_with_options(query_str, query_opts.into())?;
     if targets.is_empty() {
         return Ok(empty_cross_slot_result(targets, direction));
     }

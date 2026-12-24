@@ -419,6 +419,11 @@ impl ViewTransformer for PluginTransformer {
     }
 }
 
+pub use crate::plugin_tools::{
+    parse_plugin_tool_specs, validate_mcp_tool_schema, validate_plugin_tool_args,
+    PluginLoadWarning, PluginToolArgs, PluginToolSpec,
+};
+
 pub struct PluginManager {
     pub descriptors: Vec<PluginDescriptor>,
     loaded_plugins: std::collections::HashMap<String, Arc<NativePlugin>>,
@@ -431,14 +436,29 @@ impl Default for PluginManager {
 }
 
 impl PluginManager {
+    /// Creates a `PluginManager` with built-in views only.
+    ///
+    /// Never reads environment variables (`HOME`, `XDG_*`) or scans filesystem paths;
+    /// dynamic plugin discovery is injected top-down via [`PluginManager::from_config`].
     pub fn new() -> Self {
         let mut mgr = Self {
             descriptors: Vec::new(),
             loaded_plugins: std::collections::HashMap::new(),
         };
         mgr.register_builtins();
-        mgr.scan_plugins();
         mgr
+    }
+
+    /// Constructs a `PluginManager` from injected [`crate::app_config::PluginConfig`],
+    /// scanning configured `plugin_dirs`, filtering `disabled_plugins`, and returning
+    /// structured [`PluginLoadWarning`] diagnostics without panicking.
+    pub fn from_config(config: &crate::app_config::PluginConfig) -> (Self, Vec<PluginLoadWarning>) {
+        let mut mgr = Self::new();
+        let mut warnings = Vec::new();
+        for dir in &config.plugin_dirs {
+            mgr.scan_plugin_dir_with_warnings(dir, &config.disabled_plugins, &mut warnings);
+        }
+        (mgr, warnings)
     }
 
     pub fn register_builtins(&mut self) {
@@ -469,25 +489,48 @@ impl PluginManager {
         self.descriptors.push(desc);
     }
 
-    pub fn scan_plugins(&mut self) {
-        let mut search_paths = vec![PathBuf::from("./plugins")];
-        if let Ok(home) = std::env::var("HOME") {
-            search_paths.push(PathBuf::from(home).join(".config/hexing_unit/plugins"));
-        }
-
-        for dir in search_paths {
-            self.scan_plugin_dir(&dir);
-        }
+    pub fn scan_plugin_dir(&mut self, dir: &Path) {
+        let mut ignored_warnings = Vec::new();
+        self.scan_plugin_dir_with_warnings(dir, &[], &mut ignored_warnings);
     }
 
-    pub fn scan_plugin_dir(&mut self, dir: &Path) {
-        let Ok(entries) = std::fs::read_dir(dir) else {
+    fn scan_plugin_dir_with_warnings(
+        &mut self,
+        dir: &Path,
+        disabled_plugins: &[String],
+        warnings: &mut Vec<PluginLoadWarning>,
+    ) {
+        if !dir.exists() {
             return;
+        }
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) => {
+                warnings.push(PluginLoadWarning {
+                    path: dir.to_path_buf(),
+                    message: format!("failed to read plugin directory: {}", e),
+                });
+                return;
+            }
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if is_dynamic_library(&path) {
-                if let Ok((desc, vtable, lib)) = load_plugin_manifest(&path) {
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+
+        for path in paths {
+            if !crate::plugin_tools::is_dynamic_library(&path) {
+                continue;
+            }
+            match load_plugin_manifest(&path) {
+                Ok((desc, vtable, lib)) => {
+                    if disabled_plugins
+                        .iter()
+                        .any(|d| d == &desc.id || d == &desc.name)
+                    {
+                        continue;
+                    }
+                    if self.loaded_plugins.contains_key(&desc.id) {
+                        continue;
+                    }
                     let mut inst_ptr: *mut c_void = std::ptr::null_mut();
                     let status = catch_unwind(AssertUnwindSafe(|| unsafe {
                         (vtable.create)(&mut inst_ptr)
@@ -497,10 +540,106 @@ impl PluginManager {
                     if status == FFIStatus::OK && !inst_ptr.is_null() {
                         let plugin = Arc::new(NativePlugin::new(desc, vtable, inst_ptr, lib));
                         self.register_plugin(plugin);
+                    } else {
+                        warnings.push(PluginLoadWarning {
+                            path: path.clone(),
+                            message: format!(
+                                "plugin '{}' create() failed with status {:?}",
+                                desc.id, status
+                            ),
+                        });
                     }
+                }
+                Err(e) => {
+                    warnings.push(PluginLoadWarning {
+                        path: path.clone(),
+                        message: e.to_string(),
+                    });
                 }
             }
         }
+    }
+
+    /// Returns all parsed plugin tool specs across every loaded dynamic plugin
+    /// (regardless of active view) in deterministic sorted order.
+    pub fn all_plugin_tool_specs(&self) -> Vec<PluginToolSpec> {
+        let mut specs = Vec::new();
+        for desc in &self.descriptors {
+            if desc.is_builtin {
+                continue;
+            }
+            specs.extend(parse_plugin_tool_specs(
+                &desc.id,
+                &desc.id,
+                &desc.mcp_tool_json_schema,
+            ));
+        }
+        specs.sort_by(|a, b| {
+            a.plugin_id
+                .cmp(&b.plugin_id)
+                .then_with(|| a.tool_name.cmp(&b.tool_name))
+        });
+        specs
+    }
+
+    /// Invokes any loaded plugin tool by `tool_name` against an explicit byte slice
+    /// after validating and sanitizing arguments via [`validate_plugin_tool_args`].
+    pub fn invoke_plugin_tool_on_slice(
+        &self,
+        tool_name: &str,
+        bytes: &[u8],
+        offset: u64,
+        args: &PluginToolArgs,
+    ) -> Result<String, String> {
+        let spec = self
+            .all_plugin_tool_specs()
+            .into_iter()
+            .find(|s| s.tool_name == tool_name)
+            .ok_or_else(|| format!("unknown plugin tool '{}'", tool_name))?;
+        self.invoke_plugin_spec_on_slice(&spec, bytes, offset, args)
+    }
+
+    /// Invokes a specific plugin tool matched by `(plugin_or_view, tool_name)` for CLI dispatch.
+    pub fn invoke_plugin_tool_for_view_on_slice(
+        &self,
+        plugin_or_view: &str,
+        tool_name: &str,
+        bytes: &[u8],
+        offset: u64,
+        args: &PluginToolArgs,
+    ) -> Result<String, String> {
+        let spec = self
+            .all_plugin_tool_specs()
+            .into_iter()
+            .find(|s| {
+                (s.plugin_id == plugin_or_view || s.view_id == plugin_or_view)
+                    && s.tool_name == tool_name
+            })
+            .ok_or_else(|| {
+                format!(
+                    "plugin '{}' has no tool '{}' (run `hexing-unit plugins` to inspect loaded plugins)",
+                    plugin_or_view, tool_name
+                )
+            })?;
+        self.invoke_plugin_spec_on_slice(&spec, bytes, offset, args)
+    }
+
+    fn invoke_plugin_spec_on_slice(
+        &self,
+        spec: &PluginToolSpec,
+        bytes: &[u8],
+        offset: u64,
+        args: &PluginToolArgs,
+    ) -> Result<String, String> {
+        let sanitized = validate_plugin_tool_args(spec, args)?;
+        let plugin = self
+            .loaded_plugins
+            .get(&spec.plugin_id)
+            .ok_or_else(|| format!("plugin '{}' is not loaded", spec.plugin_id))?;
+        let args_json = sanitized.to_json_string()?;
+        plugin
+            .invoke_tool_with_bytes(bytes, offset, &spec.tool_name, &args_json)
+            .map_err(|e| e.to_string())
     }
 
     pub fn available_views(&self) -> Vec<PluginDescriptor> {
@@ -517,8 +656,17 @@ impl PluginManager {
         &self,
         view_id: &str,
     ) -> crate::Result<Box<dyn ViewTransformer + Send + Sync>> {
+        self.create_transformer_with_width_mode(view_id, crate::app_config::HexWidthMode::default())
+    }
+
+    /// Uniform factory honoring a configured [`crate::app_config::HexWidthMode`].
+    pub fn create_transformer_with_width_mode(
+        &self,
+        view_id: &str,
+        width_mode: crate::app_config::HexWidthMode,
+    ) -> crate::Result<Box<dyn ViewTransformer + Send + Sync>> {
         if view_id == TRANSFORMER_ID_HEX_SYMBOL {
-            return Ok(Box::new(HexSymbolTransformer::new()));
+            return Ok(Box::new(HexSymbolTransformer::with_width_mode(width_mode)));
         }
         if view_id == TRANSFORMER_ID_PLAIN_TEXT {
             return Ok(Box::new(PlainTextTransformer::new()));
@@ -534,7 +682,8 @@ impl PluginManager {
 
     /// Activates any built-in or dynamic plugin view on `engine` through a single uniform path.
     pub fn set_active_view(&self, view_id: &str, engine: &mut FileEngine) -> crate::Result<()> {
-        let transformer = self.create_transformer(view_id)?;
+        let transformer =
+            self.create_transformer_with_width_mode(view_id, engine.hex_width_mode)?;
         engine.set_transformer(transformer);
         Ok(())
     }
@@ -619,48 +768,6 @@ unsafe fn extract_manifest_metadata(
     Ok((id, name, description, schema))
 }
 
-/// Validates a plugin's `mcp_tool_json_schema` on load.
-/// Accepts empty/whitespace, `{}`, a JSON array of tool objects with non-empty `name`,
-/// or a JSON object containing a `tools` array of such tool objects.
-pub fn validate_mcp_tool_schema(raw_schema: &str) -> crate::Result<()> {
-    let trimmed = raw_schema.trim();
-    if trimmed.is_empty() || trimmed == "{}" {
-        return Ok(());
-    }
-    let parsed: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| {
-        crate::Error::InvalidOperation(format!("Invalid plugin mcp_tool_json_schema JSON: {}", e))
-    })?;
-    let entries = match &parsed {
-        serde_json::Value::Array(arr) => arr.as_slice(),
-        serde_json::Value::Object(map) => match map.get("tools") {
-            Some(serde_json::Value::Array(arr)) => arr.as_slice(),
-            None if map.is_empty() => &[],
-            _ => {
-                return Err(crate::Error::InvalidOperation(
-                    "Plugin mcp_tool_json_schema object must contain a 'tools' array".into(),
-                ));
-            }
-        },
-        _ => {
-            return Err(crate::Error::InvalidOperation(
-                "Plugin mcp_tool_json_schema must be a JSON array or object".into(),
-            ));
-        }
-    };
-    for entry in entries {
-        let valid_name = entry
-            .get("name")
-            .and_then(|v| v.as_str())
-            .map(|n| !n.is_empty())
-            .unwrap_or(false);
-        if !valid_name {
-            return Err(crate::Error::InvalidOperation(
-                "Plugin tool schema entry missing non-empty string 'name'".into(),
-            ));
-        }
-    }
-    Ok(())
-}
 
 unsafe fn extract_manifest_panes(manifest: &FFIPluginManifest) -> Vec<PaneMetadata> {
     let mut panes = Vec::new();
@@ -699,10 +806,6 @@ unsafe fn ffi_pane_to_pane_metadata(p: &FFIPaneMetadata) -> Option<PaneMetadata>
     })
 }
 
-fn is_dynamic_library(path: &Path) -> bool {
-    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
-    matches!(ext, "dylib" | "so" | "dll")
-}
 
 #[cfg(test)]
 mod tests {

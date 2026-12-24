@@ -128,7 +128,7 @@ impl SlotManager {
             cursor_offset: 0,
             view_mode: ViewMode::Hex,
             view_id: TRANSFORMER_ID_HEX_SYMBOL.to_string(),
-            transformer: Some(Box::new(HexSymbolTransformer::new())),
+            transformer: Some(Box::new(HexSymbolTransformer::with_width_mode(self.hex_width_mode))),
             grep_state: GrepSearchState::default(),
             pinned_regions: Vec::new(),
             last_used_seq: seq,

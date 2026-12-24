@@ -475,10 +475,12 @@ fn test_dynamic_plugin_mcp_view_tools_list_changed_and_live_bytes() {
     // 8 requests + 2 notifications/tools/list_changed = 10 JSON-RPC messages
     assert_eq!(responses.len(), 10);
 
-    // Before switching: 12 core tools, no plugin tool
+    // Track 4: 15 core tools + 1 always-visible loaded plugin tool = 16 immediately
+    let init_instr = responses[0]["result"]["instructions"].as_str().unwrap();
+    assert!(init_instr.contains("com_acme_elf__decode_header"));
     let tools_before = responses[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools_before.len(), 12);
-    assert!(!tools_before
+    assert_eq!(tools_before.len(), 16);
+    assert!(tools_before
         .iter()
         .any(|t| t["name"] == "com_acme_elf__decode_header"));
 
@@ -495,9 +497,9 @@ fn test_dynamic_plugin_mcp_view_tools_list_changed_and_live_bytes() {
     assert_eq!(responses[4]["method"], "notifications/tools/list_changed");
     assert!(responses[4].get("id").is_none());
 
-    // tools/list after switching (idx 5) includes namespaced plugin tool
+    // tools/list after switching (idx 5) keeps all 15 core + 1 plugin = 16 tools
     let tools_after = responses[5]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools_after.len(), 13);
+    assert_eq!(tools_after.len(), 16);
     assert!(tools_after
         .iter()
         .any(|t| t["name"] == "com_acme_elf__decode_header"));
@@ -510,10 +512,23 @@ fn test_dynamic_plugin_mcp_view_tools_list_changed_and_live_bytes() {
     assert_eq!(sc["viewport_len"], 20);
     assert_eq!(sc["first_four_hex"], "7f454c46");
 
-    // Switching back emits notification (idx 8) and removes plugin tool from tools/list (idx 9)
+    // Switching back emits notification (idx 8) while plugin tool remains callable & visible (idx 9)
     assert_eq!(responses[8]["method"], "notifications/tools/list_changed");
     let tools_restored = responses[9]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools_restored.len(), 12);
+    assert_eq!(tools_restored.len(), 16);
+    assert!(tools_restored
+        .iter()
+        .any(|t| t["name"] == "com_acme_elf__decode_header"));
+
+    // Verify plugin tool can be called directly with explicit offset/length WITHOUT switching views
+    let direct_call = server
+        .handle_tool_call(
+            "com_acme_elf__decode_header",
+            serde_json::json!({ "offset": 0, "length": 8, "verbose": true }),
+        )
+        .unwrap();
+    assert_eq!(direct_call["structuredContent"]["first_four_hex"], "7f454c46");
+    assert_eq!(direct_call["structuredContent"]["viewport_len"], 8);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -678,9 +693,20 @@ fn test_core_agent_tools_open_file_file_info_search_and_navigate_offset() {
     assert!(!nav_decoded["viewport"]["rows"].as_array().unwrap().is_empty());
     assert!(nav_in["structuredContent"].get("viewport").is_none());
 
-    // 11b. search without start_offset defaults to current cursor_offset (now 12, past 0xDEADBEEF at 7)
-    let from_cursor = server
+    // 11b. Track 4: search without start_offset scans from offset 0 by default (finds 0xDEADBEEF at 7)
+    let from_start = server
         .handle_tool_call("search", serde_json::json!({ "query": "DE AD BE EF", "mode": "hex" }))
+        .unwrap();
+    assert_eq!(from_start["structuredContent"]["start_offset"], 0);
+    assert_eq!(from_start["structuredContent"]["match_count"], 1);
+    assert_eq!(from_start["structuredContent"]["matches"][0]["offset"], 7);
+
+    // 11b2. Opt-in from_cursor=true starts at current cursor_offset (12, past 0xDEADBEEF at 7)
+    let from_cursor = server
+        .handle_tool_call(
+            "search",
+            serde_json::json!({ "query": "DE AD BE EF", "mode": "hex", "from_cursor": true }),
+        )
         .unwrap();
     assert_eq!(from_cursor["structuredContent"]["start_offset"], 12);
     assert_eq!(from_cursor["structuredContent"]["match_count"], 0);
@@ -1702,4 +1728,287 @@ fn test_mcp_compare_slots_validation_open_run_split_origin_and_growth_refresh() 
     a[0] = 0;
     let _ = a;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+#[test]
+fn test_phase4b_mcp_fluency_tools_read_bytes_workspace_atomic_view_and_search_options() {
+    let base = create_temp_dir("hexing_mcp_phase4b_fluency");
+    let ws = base.join("ws");
+    let sub = ws.join("nested");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(ws.join(".gitignore"), "ignored.bin\n").unwrap();
+    create_temp_test_file(&ws, "ignored.bin", b"SECRET");
+    create_temp_test_file(&ws, ".hidden.bin", b"HIDDEN");
+    create_temp_test_file(&sub, "payload.bin", b"Hello [world]\\c! \x00\x7fELF_END");
+
+    let mcp_cfg = hexing_unit::app_config::McpConfig {
+        max_read_bytes: 32,
+        default_read_bytes: 16,
+        ..hexing_unit::app_config::McpConfig::default()
+    };
+    let engine = FileEngine::new(ws.clone(), 16384);
+    let mut server = McpServer::with_config(engine, PluginManager::new(), mcp_cfg);
+
+    // 1. Dynamic initialize.instructions reflects workspace and configured limits
+    let init = server.process_request(serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": { "protocolVersion": MCP_PROTOCOL_VERSION_STRUCTURED }
+    }));
+    let instr = init[0]["result"]["instructions"].as_str().unwrap();
+    assert!(instr.contains("max_read_bytes=32"));
+    assert!(instr.contains(&ws.display().to_string()));
+
+    // 2. list_workspace_files honors .gitignore and hidden filter, decodes as Pure-TOON v4.4
+    let listed = server
+        .handle_tool_call("list_workspace_files", serde_json::json!({ "sniff_binary": true }))
+        .unwrap();
+    assert!(listed.get("structuredContent").is_none());
+    let listed_dec: serde_json::Value =
+        toon_format::decode_default(listed["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(listed_dec["count"], 1);
+    assert_eq!(listed_dec["files"][0]["path"], "nested/payload.bin");
+    assert_eq!(listed_dec["files"][0]["is_binary"], true);
+
+    // Workspace escape rejected cleanly
+    assert!(server
+        .handle_tool_call("list_workspace_files", serde_json::json!({ "path": ".." }))
+        .is_err());
+
+    // 3. open_file with invalid view_id fails BEFORE opening slot; valid view_id switches atomically
+    assert!(server
+        .handle_tool_call(
+            "open_file",
+            serde_json::json!({ "path": "nested/payload.bin", "view_id": "no.such.view" })
+        )
+        .is_err());
+    assert_eq!(server.engine.slots.len(), 0);
+
+    let opened = server
+        .handle_tool_call(
+            "open_file",
+            serde_json::json!({ "path": "nested/payload.bin", "view_id": "core.plain_text" }),
+        )
+        .unwrap();
+    let opened_dec: serde_json::Value =
+        toon_format::decode_default(opened["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(opened_dec["view_id"], "core.plain_text");
+    assert_eq!(opened_dec["active_view"], "core.plain_text");
+
+    // 4. slot_info returns canonical Pure-TOON metadata matching file_info
+    let sinfo = server
+        .handle_tool_call("slot_info", serde_json::json!({ "slot_id": "s1" }))
+        .unwrap();
+    let sinfo_dec: serde_json::Value =
+        toon_format::decode_default(sinfo["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(sinfo_dec["slot_id"], "s1");
+    assert_eq!(sinfo_dec["view_id"], "core.plain_text");
+    assert_eq!(sinfo_dec["file_open"], true);
+
+    // 5. read_bytes supports 0xHEX offset/size strings and enforces max_read_bytes
+    let rb = server
+        .handle_tool_call(
+            "read_bytes",
+            serde_json::json!({ "slot_id": "s1", "offset": "0x0", "length": "0x10" }),
+        )
+        .unwrap();
+    let rb_dec: serde_json::Value =
+        toon_format::decode_default(rb["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(rb_dec["length"], 16);
+    assert_eq!(rb_dec["ascii"], "Hello [world]\\c!");
+    assert_eq!(rb_dec["eof"], false);
+
+    assert!(server
+        .handle_tool_call("read_bytes", serde_json::json!({ "length": 64 }))
+        .is_err());
+
+    // 6. search literal=true preserves regex metachars and literal \c; case_insensitive works; hex+literal rejected
+    let lit = server
+        .handle_tool_call(
+            "search",
+            serde_json::json!({
+                "query": "[world]\\c",
+                "mode": "text",
+                "literal": true,
+                "case_insensitive": false
+            }),
+        )
+        .unwrap();
+    let lit_dec: serde_json::Value =
+        toon_format::decode_default(lit["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(lit_dec["match_count"], 1);
+    assert_eq!(lit_dec["matches"][0]["offset"], 6);
+
+    let ci = server
+        .handle_tool_call(
+            "search",
+            serde_json::json!({
+                "query": "HELLO [WORLD]",
+                "mode": "text",
+                "literal": true,
+                "case_insensitive": true
+            }),
+        )
+        .unwrap();
+    let ci_dec: serde_json::Value =
+        toon_format::decode_default(ci["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(ci_dec["match_count"], 1);
+    assert_eq!(ci_dec["matches"][0]["offset"], 0);
+
+    assert!(server
+        .handle_tool_call(
+            "search",
+            serde_json::json!({ "query": "7f 45", "mode": "hex", "literal": true })
+        )
+        .is_err());
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_mcp_remediation_git_guard_query_budget_config_defaults_and_atomic_open_rollback() {
+    let base = std::env::temp_dir().join(format!("hexing_mcp_remed_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join(".git")).unwrap();
+    std::fs::write(base.join(".git/config"), b"[core]\n").unwrap();
+    std::fs::write(base.join("aaa.bin"), b"MATCH_1 MATCH_2 MATCH_3").unwrap();
+    std::fs::write(base.join("bbb.bin"), b"MATCH_1 MATCH_2 MATCH_3").unwrap();
+    std::fs::write(base.join("zzz_needle.bin"), b"needle").unwrap();
+
+    let mcp_cfg = hexing_unit::app_config::McpConfig {
+        default_search_max_matches: 1,
+        default_diff_max_diffs: 1,
+        default_viewport_cols: 8,
+        default_viewport_rows: 2,
+        ..Default::default()
+    };
+
+    let mut engine = FileEngine::new(base.clone(), 4096);
+    engine.open_file(base.join("aaa.bin")).unwrap();
+    let mut server = McpServer::with_config(engine, PluginManager::new(), mcp_cfg);
+
+    // 1. list_workspace_files MUST refuse direct .git subpath even with include_hidden=true
+    let git_res = server.handle_tool_call(
+        "list_workspace_files",
+        serde_json::json!({ "path": ".git", "include_hidden": true }),
+    );
+    assert!(git_res.is_err());
+
+    // 2. list_workspace_files with query + small max_entries=1 still finds zzz_needle.bin
+    let q_res = server
+        .handle_tool_call(
+            "list_workspace_files",
+            serde_json::json!({ "query": "zzz_needle", "max_entries": 1 }),
+        )
+        .unwrap();
+    let q_dec: serde_json::Value =
+        toon_format::decode_default(q_res["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(q_dec["count"], 1);
+    assert_eq!(q_dec["files"][0]["path"], "zzz_needle.bin");
+
+    // 3. Configured default_search_max_matches=1 is honored when max_matches is omitted
+    let s_res = server
+        .handle_tool_call(
+            "search",
+            serde_json::json!({ "query": "MATCH_", "mode": "text" }),
+        )
+        .unwrap();
+    let s_dec: serde_json::Value =
+        toon_format::decode_default(s_res["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(s_dec["match_count"], 1);
+    assert_eq!(s_dec["done"], false);
+
+    // 4. open_file with unknown view_id must fail without leaking a slot or changing focus
+    let before_slots = server.engine.slots.len();
+    let before_focus = server.engine.slots.focus_id();
+    let bad_open = server.handle_tool_call(
+        "open_file",
+        serde_json::json!({ "path": "bbb.bin", "view_id": "nonexistent.plugin" }),
+    );
+    assert!(bad_open.is_err());
+    assert_eq!(server.engine.slots.len(), before_slots);
+    assert_eq!(server.engine.slots.focus_id(), before_focus);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+
+#[test]
+fn test_mcp_hex_and_unit_string_offsets_accepted_uniformly() {
+    let base = create_temp_dir("mcp_uniform_hex_offsets");
+    let f1 = base.join("a.bin");
+    let f2 = base.join("b.bin");
+    let mut buf1 = vec![0x11u8; 8192];
+    let mut buf2 = vec![0x11u8; 8192];
+    buf1[0x100..0x104].copy_from_slice(b"MARK");
+    buf2[0x100..0x104].copy_from_slice(b"DIFF");
+    std::fs::write(&f1, &buf1).unwrap();
+    std::fs::write(&f2, &buf2).unwrap();
+
+    let engine = FileEngine::new(base.clone(), 65536);
+    let mut server = McpServer::new(engine, PluginManager::new());
+
+    let open1 = server
+        .handle_tool_call("open_file", serde_json::json!({ "path": "a.bin", "offset": "0x80" }))
+        .unwrap();
+    let d1: serde_json::Value =
+        toon_format::decode_default(open1["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(d1["cursor_offset"], 0x80);
+
+    let _ = server
+        .handle_tool_call("open_file", serde_json::json!({ "path": "b.bin", "offset": "1KiB", "focus": false }))
+        .unwrap();
+
+    let nav = server
+        .handle_tool_call("navigate_offset", serde_json::json!({ "offset": "0x100" }))
+        .unwrap();
+    let d_nav: serde_json::Value =
+        toon_format::decode_default(nav["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(d_nav["cursor_offset"], 0x100);
+
+    let pin = server
+        .handle_tool_call("pin_region", serde_json::json!({ "offset": "0x100", "len": "1KiB" }))
+        .unwrap();
+    let d_pin: serde_json::Value =
+        toon_format::decode_default(pin["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(d_pin["offset"], 0x100);
+    assert_eq!(d_pin["len"], 1024);
+
+    let srch = server
+        .handle_tool_call(
+            "search",
+            serde_json::json!({
+                "query": "MARK",
+                "mode": "text",
+                "literal": true,
+                "start_offset": "0x80",
+                "end_offset": "0x200"
+            }),
+        )
+        .unwrap();
+    let d_srch: serde_json::Value =
+        toon_format::decode_default(srch["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(d_srch["match_count"], 1);
+    assert_eq!(d_srch["matches"][0]["offset"], 0x100);
+
+    let cmp = server
+        .handle_tool_call(
+            "compare_slots",
+            serde_json::json!({
+                "slot_a": "s1",
+                "slot_b": "s2",
+                "offset_a": "0x100",
+                "offset_b": "0x100",
+                "len_a": "0x100",
+                "len_b": "0x100"
+            }),
+        )
+        .unwrap();
+    let d_cmp: serde_json::Value =
+        toon_format::decode_default(cmp["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(d_cmp["equal"], false);
+    assert_eq!(d_cmp["diffs"][0]["offset_a"], 0x100);
+    assert_eq!(d_cmp["diffs"][0]["length"], 4);
+
+    let _ = std::fs::remove_dir_all(&base);
 }

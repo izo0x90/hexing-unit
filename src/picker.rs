@@ -2,7 +2,7 @@ use crate::buffered_file::{BufferedFileView, ViewTransformer};
 use crate::config::{AppAction, PickerConfig, Theme};
 use crate::slots::SlotId;
 use crate::ui::{AppContext, AppSignal, Component};
-use fff_search::SharedFilePicker;
+use crate::workspace_walk::{WorkspaceEntry, WorkspaceWalker, fuzzy_filter_entries};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::Style;
@@ -34,6 +34,10 @@ pub enum PickerItem {
         name: String,
     },
     Slot(crate::slots::SlotMetadata),
+    Pin {
+        slot_id: SlotId,
+        pin: crate::slots::PinSummary,
+    },
 }
 
 impl PickerItem {
@@ -108,6 +112,12 @@ impl PickerItem {
                 Self::kv_line("Derived Match: ", format!("0x{:08x}", m.start), theme, false),
                 Self::kv_line("Preview: ", m.preview.trim().to_string(), theme, false),
             ],
+            PickerItem::Pin { slot_id, pin } => vec![
+                Self::kv_line("Pin: ", format!("{} on {}", pin.id, slot_id), theme, false),
+                Self::kv_line("Range: ", format!("0x{:08x} ({} bytes)", pin.offset, pin.len), theme, false),
+                Self::kv_line("Label: ", pin.label.clone().unwrap_or_else(|| "-".to_string()), theme, true),
+                Line::from(Span::styled("Press Enter to focus slot and jump to pin.", theme.title.bold())),
+            ],
             _ => return,
         };
         frame.render_widget(Paragraph::new(lines), rect);
@@ -147,6 +157,14 @@ impl PickerItem {
                     meta.cursor_offset
                 )
             }
+            PickerItem::Pin { slot_id, pin } => {
+                let lbl = pin.label.as_deref().unwrap_or("-");
+                let stale = if pin.stale { " [STALE]" } else { "" };
+                format!(
+                    "[{}] {} @ 0x{:08x} ({}B) {}{}",
+                    slot_id, pin.id, pin.offset, pin.len, lbl, stale
+                )
+            }
         }
     }
 
@@ -155,6 +173,7 @@ impl PickerItem {
         match self {
             PickerItem::GrepMatch(m) => Some((m.start, m.end)),
             PickerItem::CrossSlotMatch { matched, .. } => Some((matched.start, matched.end)),
+            PickerItem::Pin { pin, .. } => Some((pin.offset, pin.offset.saturating_add(pin.len as u64))),
             PickerItem::File { .. } | PickerItem::View { .. } | PickerItem::Slot(_) => None,
         }
     }
@@ -178,6 +197,7 @@ pub enum PickerMode {
     GrepMatches,
     ViewSwitcher,
     SlotSwitcher,
+    Pins,
 }
 
 pub struct PickerComponent {
@@ -192,7 +212,7 @@ pub struct PickerComponent {
     pub last_preview_key: Option<(PathBuf, u64)>,
     pub preview_view: Option<BufferedFileView>,
     pub preview_transformer: Box<dyn ViewTransformer>,
-    pub file_picker: Option<SharedFilePicker>,
+    pub workspace_entries: Vec<WorkspaceEntry>,
     pub has_more_backward: bool,
     pub has_more_forward: bool,
     pub config: PickerConfig,
@@ -202,10 +222,14 @@ pub struct PickerComponent {
 
 impl PickerComponent {
     pub fn new_file_search(
-        shared_picker: SharedFilePicker,
+        walker: &WorkspaceWalker,
         transformer: Box<dyn ViewTransformer>,
         config: &PickerConfig,
     ) -> Self {
+        let workspace_entries = walker
+            .walk(walker.root(), false)
+            .map(|res| res.entries)
+            .unwrap_or_default();
         let mut s = Self {
             query: String::new(),
             cursor: 0,
@@ -218,11 +242,11 @@ impl PickerComponent {
             last_preview_key: None,
             preview_view: None,
             preview_transformer: transformer,
-            file_picker: Some(shared_picker),
+            workspace_entries,
             has_more_backward: false,
             has_more_forward: false,
             config: config.clone(),
-            workspace_root: None,
+            workspace_root: Some(walker.root().to_path_buf()),
             enforce_workspace_boundary: true,
         };
         s.update_search();
@@ -266,7 +290,7 @@ impl PickerComponent {
             last_preview_key: None,
             preview_view: None,
             preview_transformer: transformer,
-            file_picker: None,
+            workspace_entries: Vec::new(),
             has_more_backward,
             has_more_forward,
             config: config.clone(),
@@ -300,7 +324,7 @@ impl PickerComponent {
             last_preview_key: None,
             preview_view: None,
             preview_transformer: transformer,
-            file_picker: None,
+            workspace_entries: Vec::new(),
             has_more_backward: false,
             has_more_forward: false,
             config: config.clone(),
@@ -334,7 +358,7 @@ impl PickerComponent {
             last_preview_key: None,
             preview_view: None,
             preview_transformer: transformer,
-            file_picker: None,
+            workspace_entries: Vec::new(),
             has_more_backward: false,
             has_more_forward: false,
             config: config.clone(),
@@ -361,7 +385,37 @@ impl PickerComponent {
             last_preview_key: None,
             preview_view: None,
             preview_transformer: transformer,
-            file_picker: None,
+            workspace_entries: Vec::new(),
+            has_more_backward: false,
+            has_more_forward: false,
+            config: config.clone(),
+            workspace_root: None,
+            enforce_workspace_boundary: true,
+        }
+    }
+
+    pub fn new_pins_picker(
+        pins: Vec<(SlotId, crate::slots::PinSummary)>,
+        transformer: Box<dyn ViewTransformer>,
+        config: &PickerConfig,
+    ) -> Self {
+        let items: Vec<PickerItem> = pins
+            .into_iter()
+            .map(|(slot_id, pin)| PickerItem::Pin { slot_id, pin })
+            .collect();
+        Self {
+            query: String::new(),
+            cursor: 0,
+            items: items.clone(),
+            all_items: items,
+            mode: PickerMode::Pins,
+            active: true,
+            preview_mode: PreviewMode::default(),
+            preview_path: None,
+            last_preview_key: None,
+            preview_view: None,
+            preview_transformer: transformer,
+            workspace_entries: Vec::new(),
             has_more_backward: false,
             has_more_forward: false,
             config: config.clone(),
@@ -379,39 +433,23 @@ impl PickerComponent {
 
     pub fn update_search(&mut self) {
         if self.mode == PickerMode::FileSearch {
-            if let Some(ref shared_picker) = self.file_picker
-                && let Ok(picker_guard) = shared_picker.read()
-                && let Some(ref p) = *picker_guard
-            {
-                let parser = fff_search::QueryParser::default();
-                let query = parser.parse(&self.query);
-                let search_results = p.fuzzy_search(
-                    &query,
-                    None,
-                    fff_search::FuzzySearchOptions {
-                        max_threads: 0,
-                        current_file: None,
-                        pagination: fff_search::PaginationArgs {
-                            offset: 0,
-                            limit: crate::config::DEFAULT_FUZZY_SEARCH_LIMIT,
-                        },
-                        ..Default::default()
-                    },
-                );
-                self.items = search_results
-                    .items
-                    .iter()
-                    .map(|item| PickerItem::File {
-                        path: PathBuf::from(item.relative_path(p)),
-                        relative_display: item.relative_path(p),
-                    })
-                    .collect();
-                self.cursor = if self.items.is_empty() {
-                    0
-                } else {
-                    self.cursor.min(self.items.len() - 1)
-                };
-            }
+            let matches = fuzzy_filter_entries(
+                &self.workspace_entries,
+                &self.query,
+                crate::config::DEFAULT_FUZZY_SEARCH_LIMIT,
+            );
+            self.items = matches
+                .into_iter()
+                .map(|entry| PickerItem::File {
+                    path: entry.full_path.clone(),
+                    relative_display: entry.relative_path.clone(),
+                })
+                .collect();
+            self.cursor = if self.items.is_empty() {
+                0
+            } else {
+                self.cursor.min(self.items.len() - 1)
+            };
         } else {
             let query_str = self.query.trim();
             if query_str.is_empty() {
@@ -453,16 +491,10 @@ impl PickerComponent {
             return;
         }
 
-        let mut base_path = self
+        let base_path = self
             .workspace_root
             .clone()
             .unwrap_or_else(|| PathBuf::from("."));
-        if let Some(ref shared_picker) = self.file_picker
-            && let Ok(picker_guard) = shared_picker.read()
-            && let Some(ref p) = *picker_guard
-        {
-            base_path = p.base_path().to_path_buf();
-        }
         let full_path = match selected_item.target_path(&base_path) {
             Some(path) => path,
             None => {
@@ -627,6 +659,7 @@ impl PickerComponent {
             PickerMode::GrepMatches => "Matches Query",
             PickerMode::ViewSwitcher => "Switch View Mode",
             PickerMode::SlotSwitcher => "Switch Open Slot",
+            PickerMode::Pins => "Jump to Pinned Region",
         };
         let input_block = Block::bordered()
             .title(search_title)
@@ -653,6 +686,7 @@ impl PickerComponent {
             }
             PickerMode::ViewSwitcher => format!("Available Views ({})", self.items.len()),
             PickerMode::SlotSwitcher => format!("Open Slots ({})", self.items.len()),
+            PickerMode::Pins => format!("Pinned Regions ({})", self.items.len()),
         };
         let results_block = Block::bordered()
             .title(results_title)
@@ -718,8 +752,12 @@ impl PickerComponent {
         frame.render_widget(Paragraph::new(line), line_rect);
     }
 
-    fn build_preview_constraints(&self, preview_cols: usize) -> Vec<Constraint> {
-        crate::ui::compute_pane_constraints(self.preview_transformer.as_ref(), preview_cols)
+    fn build_preview_constraints(&self, preview_cols: usize, total_width: usize) -> Vec<Constraint> {
+        crate::ui::compute_pane_constraints_for_width(
+            self.preview_transformer.as_ref(),
+            preview_cols,
+            total_width,
+        )
     }
 
     fn render_preview_panel(&mut self, frame: &mut Frame, theme: &Theme, rect: Rect) {
@@ -739,10 +777,10 @@ impl PickerComponent {
         let preview_inner = preview_block.inner(rect);
         frame.render_widget(preview_block, rect);
 
-        let preview_cols = if preview_inner.width > 0 {
-            self.preview_transformer
-                .calculate_cols(preview_inner.width as usize)
-                .max(1)
+        let preview_width = preview_inner.width as usize;
+        self.preview_transformer.configure_for_width(preview_width);
+        let preview_cols = if preview_width > 0 {
+            self.preview_transformer.calculate_cols(preview_width).max(1)
         } else {
             0
         };
@@ -754,10 +792,11 @@ impl PickerComponent {
             preview_view.resize(preview_cols, rows);
 
             let viewport_abs_start = preview_view.viewport_start_offset();
-            let _ = ViewTransformer::transform(
+            let _ = ViewTransformer::transform_bounded(
                 self.preview_transformer.as_mut(),
                 preview_view.active_bytes(),
                 preview_cols,
+                rows,
                 viewport_abs_start,
                 viewport_abs_start,
                 &[],
@@ -765,7 +804,7 @@ impl PickerComponent {
             );
             let line_count = self.preview_transformer.line_count();
 
-            let constraints = self.build_preview_constraints(preview_cols);
+            let constraints = self.build_preview_constraints(preview_cols, preview_width);
             let data_panes = Layout::default()
                 .direction(Direction::Horizontal)
                 .constraints(constraints)
@@ -901,6 +940,10 @@ impl PickerComponent {
                 ctx.emit(AppSignal::FocusSlot(meta.id));
                 ctx.emit(AppSignal::PopLayer);
             }
+            PickerItem::Pin { slot_id, pin } => {
+                ctx.emit(AppSignal::JumpToSlotOffset(*slot_id, pin.offset));
+                ctx.emit(AppSignal::PopLayer);
+            }
         }
         Ok(true)
     }
@@ -913,13 +956,10 @@ impl PickerComponent {
             ctx.emit(AppSignal::LoadMoreGrepMatches(true));
             ctx.emit(AppSignal::PopLayer);
         } else {
-            let mut base_path = PathBuf::from(".");
-            if let Some(ref shared_picker) = self.file_picker
-                && let Ok(picker_guard) = shared_picker.read()
-                && let Some(ref p) = *picker_guard
-            {
-                base_path = p.base_path().to_path_buf();
-            }
+            let base_path = self
+                .workspace_root
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("."));
             let full_path = base_path.join(path);
             ctx.emit(AppSignal::LoadFile(full_path));
             ctx.emit(AppSignal::PopLayer);
@@ -935,7 +975,7 @@ impl Component for PickerComponent {
             AppAction::MoveCursorUp => self.handle_cursor_move(false, ctx),
             AppAction::MoveCursorDown => self.handle_cursor_move(true, ctx),
             AppAction::ConfirmSelection => self.handle_confirm_selection(ctx),
-            AppAction::DismissFinder => {
+            AppAction::DismissFinder | AppAction::CancelSearch => {
                 ctx.emit(AppSignal::PopLayer);
                 Ok(true)
             }

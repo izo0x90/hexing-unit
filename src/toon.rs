@@ -98,6 +98,91 @@ impl<'a> ToonWriter<'a> {
         self.out.push(ch);
     }
 
+    /// Appends a decimal unsigned integer directly to the underlying buffer.
+    pub fn write_u64(&mut self, value: u64) {
+        let _ = write!(self.out, "{}", value);
+    }
+
+    /// Appends a canonical lowercase `0x`-prefixed hexadecimal unsigned integer directly to the underlying buffer.
+    pub fn write_hex_u64(&mut self, value: u64) {
+        let _ = write!(self.out, "0x{:x}", value);
+    }
+
+    /// Writes a TOON v4.4 null field (`key: null\n`).
+    pub fn write_field_null(&mut self, key: &str) {
+        self.write_indent();
+        self.write_key(key);
+        self.out.push_str(": null\n");
+    }
+
+    /// Writes an optional string field (`key: value\n` or `key: null\n`).
+    pub fn write_field_opt_str(&mut self, key: &str, value: Option<&str>) {
+        match value {
+            Some(v) => self.write_field_str(key, v),
+            None => self.write_field_null(key),
+        }
+    }
+
+    /// Writes an optional unsigned integer field (`key: <u64>\n` or `key: null\n`).
+    pub fn write_field_opt_u64(&mut self, key: &str, value: Option<u64>) {
+        match value {
+            Some(v) => self.write_field_u64(key, v),
+            None => self.write_field_null(key),
+        }
+    }
+
+    /// Writes a TOON v4.4 inline string array field (`key[0\t]:\n` or `key[N\t]: a\tb\n`).
+    pub fn write_str_array_field(&mut self, key: &str, items: &[String]) {
+        self.write_indent();
+        self.write_key(key);
+        let _ = write!(self.out, "[{}\t]", items.len());
+        if items.is_empty() {
+            self.out.push_str(":\n");
+            return;
+        }
+        self.out.push_str(": ");
+        for (idx, item) in items.iter().enumerate() {
+            if idx > 0 {
+                self.out.push('\t');
+            }
+            self.write_scalar_str(item, '\t');
+        }
+        self.out.push('\n');
+    }
+
+    /// Writes an empty TOON v4.4 array field (`key[0\t]:\n`).
+    pub fn write_empty_array_field(&mut self, key: &str) {
+        self.write_indent();
+        self.write_key(key);
+        self.out.push_str("[0\t]:\n");
+    }
+
+    /// Starts an indented nested object field (`key:\n`) and increments indentation.
+    pub fn begin_object_field(&mut self, key: &str) {
+        self.write_indent();
+        self.write_key(key);
+        self.out.push_str(":\n");
+        self.indent += 1;
+    }
+
+    /// Ends a nested object field and decrements indentation.
+    pub fn end_object_field(&mut self) {
+        self.indent = self.indent.saturating_sub(1);
+    }
+
+    /// Writes a boolean cell inside a tabular row.
+    pub fn write_cell_bool(&mut self, value: bool) {
+        self.out.push_str(if value { "true" } else { "false" });
+    }
+
+    /// Writes an optional string cell inside a tabular row (`null` if `None`).
+    pub fn write_cell_opt_str(&mut self, value: Option<&str>) {
+        match value {
+            Some(v) => self.write_scalar_str(v, '\t'),
+            None => self.out.push_str("null"),
+        }
+    }
+
     /// Recursively encodes any `&serde_json::Value` into tab-delimited TOON v4.4
     /// directly into `self.out` without cloning the tree or allocating `Vec<String>`.
     pub(crate) fn write_json_value(&mut self, value: &serde_json::Value) {

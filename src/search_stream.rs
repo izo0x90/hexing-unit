@@ -20,7 +20,7 @@ use crate::config::{
     DEFAULT_MCP_SEARCH_TIMEOUT_MS, DEFAULT_SEARCH_OVERLAP_BYTES, DEFAULT_STREAM_CHUNK_BYTES,
     MAX_STREAM_CHUNK_BYTES, SEARCH_CANCEL_CHECK_MASK,
 };
-use crate::search::{extract_preview, GrepMatch, ParsedSearchQuery, QueryMode};
+use crate::search::{extract_preview, GrepMatch, ParsedSearchQuery, QueryMode, SearchQueryOptions};
 use crate::search_stream_pread::scan_pread_stream_path;
 use crate::{os_io, Error, Result};
 
@@ -602,7 +602,7 @@ pub fn stream_search_range(
     local_handle: &mut BackingReadHandle,
     file_path: &Path,
     query_str: &str,
-    query_mode: QueryMode,
+    query_opts: impl Into<SearchQueryOptions>,
     start_offset: u64,
     range_bound: Option<u64>,
     direction: SearchDirection,
@@ -610,7 +610,7 @@ pub fn stream_search_range(
     cancel_token: &AtomicBool,
     on_progress: Option<&mut dyn FnMut(u64, u64)>,
 ) -> Result<StreamSearchResult> {
-    let parsed = ParsedSearchQuery::parse_with_mode(query_str, query_mode)?;
+    let parsed = ParsedSearchQuery::parse_with_options(query_str, query_opts.into())?;
     let Some(regex) = parsed.regex else {
         local_handle.guard_before_read()?;
         let file_len = local_handle.file_size();

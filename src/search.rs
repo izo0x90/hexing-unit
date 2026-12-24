@@ -134,6 +134,49 @@ fn compile_byte_literal_regex(bytes: &[u8]) -> crate::Result<regex::bytes::Regex
     Ok(regex::bytes::Regex::new(&pattern)?)
 }
 
+/// Unified search query compilation options shared by CLI, MCP, and TUI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SearchQueryOptions {
+    pub mode: QueryMode,
+    /// When true, treats `query` as a fixed literal string (`regex::escape`) and
+    /// NEVER strips inline `\c`/`\C` modifiers (preserving paths like `C:\code`).
+    pub literal: bool,
+    /// Explicit case-insensitivity override. When `None`, falls back to Vim-style
+    /// smartcase (or `\c`/`\C` suffix in non-literal mode).
+    pub case_insensitive: Option<bool>,
+}
+
+impl From<QueryMode> for SearchQueryOptions {
+    fn from(mode: QueryMode) -> Self {
+        Self {
+            mode,
+            literal: false,
+            case_insensitive: None,
+        }
+    }
+}
+
+fn count_preceding_backslashes(s: &str, before_idx: usize) -> usize {
+    s.as_bytes()[..before_idx]
+        .iter()
+        .rev()
+        .take_while(|&&b| b == b'\\')
+        .count()
+}
+
+fn strip_unescaped_case_suffix(query: &str) -> (&str, Option<bool>) {
+    if query.len() >= 2 {
+        let split_at = query.len() - 2;
+        let tail = &query[split_at..];
+        if (tail == r"\c" || tail == r"\C")
+            && count_preceding_backslashes(query, split_at).is_multiple_of(2)
+        {
+            return (&query[..split_at], Some(tail == r"\c"));
+        }
+    }
+    (query, None)
+}
+
 #[derive(Debug, Clone)]
 pub struct ParsedSearchQuery {
     pub query: String,
@@ -144,6 +187,69 @@ pub struct ParsedSearchQuery {
 impl ParsedSearchQuery {
     pub fn parse(query: &str) -> crate::Result<Self> {
         Self::parse_with_mode(query, QueryMode::Auto)
+    }
+
+    pub fn parse_with_mode(query: &str, mode: QueryMode) -> crate::Result<Self> {
+        Self::parse_with_options(query, SearchQueryOptions::from(mode))
+    }
+
+    pub fn parse_with_options(query: &str, opts: SearchQueryOptions) -> crate::Result<Self> {
+        if opts.mode == QueryMode::Hex && (opts.literal || opts.case_insensitive.is_some()) {
+            return Err(crate::Error::InvalidOperation(
+                "hex search mode cannot be combined with literal or case_insensitive options"
+                    .to_string(),
+            ));
+        }
+        if query.is_empty() {
+            return Ok(Self {
+                query: query.to_string(),
+                is_hex: opts.mode == QueryMode::Hex,
+                regex: None,
+            });
+        }
+        if opts.mode == QueryMode::Hex {
+            return Self::parse_strict_hex(query);
+        }
+
+        if opts.literal {
+            let escaped = regex::escape(query);
+            let ci = opts.case_insensitive.unwrap_or(false);
+            let mut builder = regex::bytes::RegexBuilder::new(&escaped);
+            builder.case_insensitive(ci);
+            let re = builder.build()?;
+            return Ok(Self {
+                query: query.to_string(),
+                is_hex: false,
+                regex: Some(re),
+            });
+        }
+
+        let (clean_query, forced_case) = strip_unescaped_case_suffix(query);
+        if clean_query.is_empty() {
+            return Err(crate::Error::InvalidOperation(
+                "search pattern cannot be empty after stripping \\c/\\C modifier".to_string(),
+            ));
+        }
+
+        let case_insensitive = opts.case_insensitive.unwrap_or_else(|| {
+            forced_case.unwrap_or_else(|| !clean_query.chars().any(|c| c.is_uppercase()))
+        });
+        let is_hex = opts.mode == QueryMode::Auto
+            && forced_case.is_none()
+            && opts.case_insensitive.is_none()
+            && (is_space_separated_hex(clean_query) || contains_backslash_hex_escape(clean_query));
+        let re = if is_hex {
+            Self::build_auto_hex_regex(clean_query)?
+        } else {
+            let mut builder = regex::bytes::RegexBuilder::new(clean_query);
+            builder.case_insensitive(case_insensitive);
+            builder.build()?
+        };
+        Ok(Self {
+            query: query.to_string(),
+            is_hex,
+            regex: Some(re),
+        })
     }
 
     fn parse_strict_hex(query: &str) -> crate::Result<Self> {
@@ -171,53 +277,6 @@ impl ParsedSearchQuery {
             decode_backslash_hex_escapes(clean_query)
         };
         compile_byte_literal_regex(&decoded)
-    }
-
-    pub fn parse_with_mode(query: &str, mode: QueryMode) -> crate::Result<Self> {
-        if query.is_empty() {
-            return Ok(Self {
-                query: query.to_string(),
-                is_hex: mode == QueryMode::Hex,
-                regex: None,
-            });
-        }
-        if mode == QueryMode::Hex {
-            return Self::parse_strict_hex(query);
-        }
-
-        let mut forced_case = None;
-        let mut clean_query = query.to_string();
-        if clean_query.ends_with("\\c") {
-            forced_case = Some(true);
-            clean_query.truncate(clean_query.len() - 2);
-        } else if clean_query.ends_with("\\C") {
-            forced_case = Some(false);
-            clean_query.truncate(clean_query.len() - 2);
-        }
-        if clean_query.is_empty() {
-            return Ok(Self {
-                query: query.to_string(),
-                is_hex: false,
-                regex: None,
-            });
-        }
-
-        let case_insensitive =
-            forced_case.unwrap_or_else(|| !clean_query.chars().any(|c| c.is_uppercase()));
-        let is_hex = mode == QueryMode::Auto
-            && (is_space_separated_hex(&clean_query) || contains_backslash_hex_escape(&clean_query));
-        let re = if is_hex {
-            Self::build_auto_hex_regex(&clean_query)?
-        } else {
-            let mut builder = regex::bytes::RegexBuilder::new(&clean_query);
-            builder.case_insensitive(case_insensitive);
-            builder.build()?
-        };
-        Ok(Self {
-            query: query.to_string(),
-            is_hex,
-            regex: Some(re),
-        })
     }
 }
 
@@ -284,66 +343,8 @@ pub struct GrepSearchResult {
     pub has_more_backward: bool,
 }
 
-pub struct RegexMatcher(pub regex::bytes::Regex);
-
-impl fff_grep::Matcher for RegexMatcher {
-    type Error = regex::Error;
-
-    #[inline]
-    fn find_at(&self, haystack: &[u8], at: usize) -> Result<Option<fff_grep::Match>, Self::Error> {
-        Ok(self
-            .0
-            .find_at(haystack, at)
-            .map(|m| fff_grep::Match::new(m.start(), m.end())))
-    }
-}
-
 struct GrepSink {
-    file_path: PathBuf,
-    chunk_start_file_offset: u64,
-    buffer_data: Arc<Vec<u8>>,
-    buffer_start_offset: u64,
-    buffer_size: usize,
-    re: regex::bytes::Regex,
     matches: Vec<GrepMatch>,
-    target_count: usize,
-    cancel_token: Arc<AtomicBool>,
-}
-
-impl fff_grep::Sink for GrepSink {
-    type Error = std::io::Error;
-
-    fn matched(
-        &mut self,
-        _searcher: &fff_grep::Searcher,
-        mat: &fff_grep::SinkMatch<'_>,
-    ) -> Result<bool, Self::Error> {
-        if self.cancel_token.load(std::sync::atomic::Ordering::Relaxed) {
-            return Ok(false); // Halt fff_grep Searcher instantly
-        }
-
-        let linebuf = mat.bytes();
-        let line_offset_in_haystack = mat.absolute_byte_offset();
-        let line_start_file_offset = self.chunk_start_file_offset + line_offset_in_haystack;
-
-        for m in self.re.find_iter(linebuf) {
-            let start_abs = line_start_file_offset + m.start() as u64;
-            let end_abs = line_start_file_offset + m.end() as u64;
-            let start_buf = start_abs.saturating_sub(self.buffer_start_offset);
-            let end_buf = end_abs.saturating_sub(self.buffer_start_offset);
-            let preview =
-                extract_preview(&self.buffer_data[0..self.buffer_size], start_buf, end_buf);
-
-            self.matches.push(GrepMatch {
-                file_path: self.file_path.clone(),
-                start: start_abs,
-                end: end_abs,
-                preview,
-            });
-        }
-
-        Ok(self.matches.len() < self.target_count)
-    }
 }
 
 pub struct GrepSearchEngine;
@@ -577,41 +578,40 @@ fn search_forward_chunks(
     let start_idx = cursor_idx.min(buffer_data.len());
     let end_idx = buffer_size.min(buffer_data.len()).max(start_idx);
     let forward_slice = &buffer_data[start_idx..end_idx];
-    let mut forward_sink = GrepSink {
-        file_path: file_path.to_path_buf(),
-        chunk_start_file_offset: buffer_start_offset + cursor_idx as u64,
-        buffer_data: buffer_data.clone(),
-        buffer_start_offset,
-        buffer_size,
-        re: re.clone(),
-        matches: Vec::new(),
-        target_count,
-        cancel_token: cancel_token.clone(),
-    };
+    let step = search_chunk_size.max(1);
+    let mut matches = Vec::new();
 
-    let matcher = RegexMatcher(re.clone());
-    let searcher = fff_grep::Searcher::new();
+    let mut chunk_offset = 0;
+    while chunk_offset < forward_slice.len() {
+        if cancel_token.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(crate::Error::RegexError("Cancelled".to_string()));
+        }
+        let chunk_end = std::cmp::min(chunk_offset + step, forward_slice.len());
+        let slice_chunk = &forward_slice[chunk_offset..chunk_end];
+        let base_abs = buffer_start_offset + start_idx as u64 + chunk_offset as u64;
 
-    if !forward_slice.is_empty() {
-        let mut chunk_offset = 0;
-        while chunk_offset < forward_slice.len() {
+        for m in re.find_iter(slice_chunk) {
             if cancel_token.load(std::sync::atomic::Ordering::Relaxed) {
                 return Err(crate::Error::RegexError("Cancelled".to_string()));
             }
-            let chunk_end = std::cmp::min(chunk_offset + search_chunk_size, forward_slice.len());
-            let slice_chunk = &forward_slice[chunk_offset..chunk_end];
-
-            forward_sink.chunk_start_file_offset =
-                buffer_start_offset + cursor_idx as u64 + chunk_offset as u64;
-            let _ = searcher.search_slice(&matcher, slice_chunk, &mut forward_sink);
-
-            if forward_sink.matches.len() >= target_count {
-                break;
+            let start_abs = base_abs + m.start() as u64;
+            let end_abs = base_abs + m.end() as u64;
+            let start_buf = start_abs.saturating_sub(buffer_start_offset);
+            let end_buf = end_abs.saturating_sub(buffer_start_offset);
+            let preview = extract_preview(&buffer_data[0..end_idx], start_buf, end_buf);
+            matches.push(GrepMatch {
+                file_path: file_path.to_path_buf(),
+                start: start_abs,
+                end: end_abs,
+                preview,
+            });
+            if matches.len() >= target_count {
+                return Ok(GrepSink { matches });
             }
-            chunk_offset += search_chunk_size;
         }
+        chunk_offset += step;
     }
-    Ok(forward_sink)
+    Ok(GrepSink { matches })
 }
 
 fn search_backward_chunks(
@@ -625,41 +625,45 @@ fn search_backward_chunks(
     search_chunk_size: usize,
     cancel_token: &Arc<AtomicBool>,
 ) -> crate::Result<GrepSink> {
-    let backward_slice = &buffer_data[0..cursor_idx];
-    let mut backward_sink = GrepSink {
-        file_path: file_path.to_path_buf(),
-        chunk_start_file_offset: buffer_start_offset,
-        buffer_data: buffer_data.clone(),
-        buffer_start_offset,
-        buffer_size,
-        re: re.clone(),
-        matches: Vec::new(),
-        target_count,
-        cancel_token: cancel_token.clone(),
-    };
+    let clamped_cursor = cursor_idx.min(buffer_data.len());
+    let valid_end = buffer_size.min(buffer_data.len());
+    let backward_slice = &buffer_data[0..clamped_cursor];
+    let step = search_chunk_size.max(1);
+    let mut matches = Vec::new();
 
-    let matcher = RegexMatcher(re.clone());
-    let searcher = fff_grep::Searcher::new();
+    let mut chunk_end = clamped_cursor;
+    while chunk_end > 0 {
+        if cancel_token.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(crate::Error::RegexError("Cancelled".to_string()));
+        }
+        let chunk_start = chunk_end.saturating_sub(step);
+        let slice_chunk = &backward_slice[chunk_start..chunk_end];
+        let base_abs = buffer_start_offset + chunk_start as u64;
 
-    if !backward_slice.is_empty() {
-        let mut chunk_end = cursor_idx;
-        while chunk_end > 0 {
+        let mut chunk_matches: Vec<GrepMatch> = Vec::new();
+        for m in re.find_iter(slice_chunk) {
             if cancel_token.load(std::sync::atomic::Ordering::Relaxed) {
                 return Err(crate::Error::RegexError("Cancelled".to_string()));
             }
-            let chunk_start = chunk_end.saturating_sub(search_chunk_size);
-            let slice_chunk = &backward_slice[chunk_start..chunk_end];
-
-            backward_sink.chunk_start_file_offset = buffer_start_offset + chunk_start as u64;
-            let _ = searcher.search_slice(&matcher, slice_chunk, &mut backward_sink);
-
-            if backward_sink.matches.len() >= target_count {
-                break;
-            }
-            chunk_end = chunk_start;
+            let start_abs = base_abs + m.start() as u64;
+            let end_abs = base_abs + m.end() as u64;
+            let start_buf = start_abs.saturating_sub(buffer_start_offset);
+            let end_buf = end_abs.saturating_sub(buffer_start_offset);
+            let preview = extract_preview(&buffer_data[0..valid_end], start_buf, end_buf);
+            chunk_matches.push(GrepMatch {
+                file_path: file_path.to_path_buf(),
+                start: start_abs,
+                end: end_abs,
+                preview,
+            });
         }
+        matches.splice(0..0, chunk_matches);
+        if matches.len() >= target_count {
+            break;
+        }
+        chunk_end = chunk_start;
     }
-    Ok(backward_sink)
+    Ok(GrepSink { matches })
 }
 
 pub(crate) fn extract_preview(bytes: &[u8], start: u64, end: u64) -> String {
@@ -840,21 +844,12 @@ mod tests {
         handle.join().unwrap();
         let result = rx.recv().unwrap();
 
-        // Ensure the panic was caught and mapped to a RegexError containing the panic info
+        // Mismatched buffer_size > buffer_data.len() is now safely clamped without panicking.
         match result {
-            Err(crate::Error::RegexError(msg)) => {
-                assert!(
-                    msg.contains("Panic:"),
-                    "Expected error to contain Panic:, got: {}",
-                    msg
-                );
-                assert!(
-                    msg.contains("out of range") || msg.contains("range"),
-                    "Expected error to mention bounds or slice panic, got: {}",
-                    msg
-                );
+            Ok(res) => {
+                assert!(res.matches.is_empty());
             }
-            other => panic!("Expected a caught panic RegexError, got: {:?}", other),
+            other => panic!("Expected safe clamped Ok(empty), got: {:?}", other),
         }
     }
 }

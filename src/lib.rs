@@ -18,8 +18,12 @@
 )]
 
 pub mod abi;
+pub mod app_config;
 pub mod backing;
 pub mod buffered_file;
+pub mod capabilities;
+pub mod cli;
+pub(crate) mod cli_ops;
 pub mod config;
 pub mod cross_slot;
 pub mod diff_stream;
@@ -30,10 +34,13 @@ pub mod logo_data;
 pub mod mcp;
 pub(crate) mod mcp_cross_slot;
 pub(crate) mod mcp_schemas;
+pub(crate) mod mcp_tools;
+pub(crate) mod mcp_toon;
 pub(crate) mod mcp_transport;
 pub mod os_io;
 pub mod picker;
 pub mod plugin;
+pub mod plugin_tools;
 pub mod search;
 pub mod search_stream;
 pub(crate) mod search_stream_pread;
@@ -42,6 +49,8 @@ pub mod slots;
 pub mod toon;
 pub mod transformer;
 pub mod ui;
+pub mod ui_overlays;
 pub mod welcome;
+pub mod workspace_walk;
 
 pub use self::error::{Error, Result};

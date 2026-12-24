@@ -8,11 +8,14 @@ use crate::config::{DEFAULT_MCP_PROGRESS_INTERVAL_MS, MAX_MCP_BUFFERED_PROGRESS}
 use crate::cross_slot::SearchScope;
 use crate::mcp::{McpError, McpServer};
 use crate::mcp_schemas::{
-    format_cross_slot_search_output, format_mcp_value_result, format_stream_diff_output,
-    format_stream_search_output, parse_compare_slots_args, parse_search_tool_args,
-    ParsedSearchToolArgs,
+    parse_compare_slots_args, parse_search_tool_args, ParsedSearchToolArgs,
+};
+use crate::mcp_toon::{
+    encode_dto_toon, CrossSlotMatchRowDto, CrossSlotSearchDto, DiffRowDto, SearchMatchRowDto,
+    StreamDiffDto, StreamSearchDto,
 };
 use crate::search_stream::SearchDirection;
+use crate::toon::encode_hex_lower;
 
 fn make_progress_notification(
     ptok: &serde_json::Value,
@@ -96,19 +99,19 @@ impl McpServer {
                 self.engine.cursor_offset = file_size.saturating_sub(1);
             }
         }
-        let start_offset = match (parsed.start_offset, parsed.end_offset) {
-            (Some(start), _) => start,
-            (None, Some(_)) => match parsed.direction {
-                SearchDirection::Forward => 0,
-                SearchDirection::Backward => file_size,
-            },
-            (None, None) => {
+        let start_offset = match parsed.start_offset {
+            Some(start) => start,
+            None if parsed.from_cursor && parsed.end_offset.is_none() => {
                 if Some(resolved_id) == focus_id {
                     self.engine.cursor_offset
                 } else {
                     slot_cursor
                 }
             }
+            None => match parsed.direction {
+                SearchDirection::Forward => 0,
+                SearchDirection::Backward => file_size,
+            },
         };
         if let Some(end) = parsed.end_offset {
             if parsed.direction == SearchDirection::Backward && end > start_offset {
@@ -127,7 +130,7 @@ impl McpServer {
         token: &Arc<AtomicBool>,
         progress_token: Option<&serde_json::Value>,
         live_emit: Option<&mut dyn FnMut(serde_json::Value)>,
-    ) -> Result<serde_json::Value, McpError> {
+    ) -> Result<StreamSearchDto, McpError> {
         let (resolved_id, start_offset) = self.resolve_single_slot_start(parsed)?;
         let engine = &mut self.engine;
         let pending = &mut self.pending_notifications;
@@ -136,7 +139,7 @@ impl McpServer {
                 .stream_search_slot_range(
                     Some(resolved_id),
                     &parsed.query,
-                    parsed.query_mode,
+                    parsed.query_options,
                     start_offset,
                     parsed.end_offset,
                     parsed.direction,
@@ -146,12 +149,30 @@ impl McpServer {
                 )
                 .map_err(|e| McpError::ExecutionFailed(e.to_string()))
         })?;
-        Ok(format_stream_search_output(
-            resolved_id,
-            &parsed.query,
-            &parsed.mode,
-            &result,
-        ))
+        let matches = result
+            .matches
+            .iter()
+            .map(|m| SearchMatchRowDto {
+                offset: m.start,
+                length: m.end.saturating_sub(m.start),
+                end: m.end,
+            })
+            .collect::<Vec<_>>();
+        Ok(StreamSearchDto {
+            slot_id: resolved_id.to_string(),
+            query: parsed.query.clone(),
+            mode: parsed.mode.clone(),
+            direction: result.direction.as_str().to_string(),
+            start_offset: result.start_offset,
+            scanned_from: result.scanned_from,
+            scanned_to: result.scanned_to,
+            next_offset: result.next_offset,
+            stop_reason: result.stop_reason.as_str().to_string(),
+            done: result.done,
+            match_count: matches.len(),
+            truncated: !result.done,
+            matches,
+        })
     }
 
     fn run_multi_slot_search(
@@ -160,8 +181,8 @@ impl McpServer {
         token: &Arc<AtomicBool>,
         progress_token: Option<&serde_json::Value>,
         live_emit: Option<&mut dyn FnMut(serde_json::Value)>,
-    ) -> Result<serde_json::Value, McpError> {
-        let scope_name = parsed.scope.as_str();
+    ) -> Result<CrossSlotSearchDto, McpError> {
+        let scope_name = parsed.scope.as_str().to_string();
         let engine = &mut self.engine;
         let pending = &mut self.pending_notifications;
         let result = run_with_mcp_progress(progress_token, live_emit, pending, |cb| {
@@ -169,7 +190,7 @@ impl McpServer {
                 .stream_search_slots(
                     parsed.scope,
                     &parsed.query,
-                    parsed.query_mode,
+                    parsed.query_options,
                     parsed.resume_slot_id,
                     parsed.start_offset,
                     parsed.direction,
@@ -179,12 +200,34 @@ impl McpServer {
                 )
                 .map_err(|e| McpError::ExecutionFailed(e.to_string()))
         })?;
-        Ok(format_cross_slot_search_output(
-            scope_name,
-            &parsed.query,
-            &parsed.mode,
-            &result,
-        ))
+        let matches = result
+            .matches
+            .iter()
+            .map(|m| CrossSlotMatchRowDto {
+                slot_id: m.slot_id.to_string(),
+                offset: m.matched.start,
+                length: m.matched.end.saturating_sub(m.matched.start),
+                end: m.matched.end,
+            })
+            .collect::<Vec<_>>();
+        let to_strs = |ids: &[crate::slots::SlotId]| ids.iter().map(|id| id.to_string()).collect();
+        Ok(CrossSlotSearchDto {
+            scope: scope_name,
+            query: parsed.query,
+            mode: parsed.mode,
+            direction: result.direction.as_str().to_string(),
+            slots_scanned: to_strs(&result.slots_scanned),
+            slots_completed: to_strs(&result.slots_completed),
+            slots_remaining: to_strs(&result.slots_remaining),
+            next_slot_id: result.next_slot_id.map(|id| id.to_string()),
+            next_offset: result.next_offset,
+            bytes_scanned: result.bytes_scanned,
+            stop_reason: result.stop_reason.as_str().to_string(),
+            done: result.done,
+            match_count: matches.len(),
+            truncated: !result.done,
+            matches,
+        })
     }
 
     pub(crate) fn tool_search(
@@ -194,19 +237,26 @@ impl McpServer {
         progress_token: Option<serde_json::Value>,
         live_emit: Option<&mut dyn FnMut(serde_json::Value)>,
     ) -> Result<serde_json::Value, McpError> {
-        let parsed = parse_search_tool_args(&args)?;
+        let parsed = parse_search_tool_args(&args, &self.mcp_config)?;
         let token = cancel_token.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-        let data = if matches!(parsed.scope, SearchScope::FocusSlot) {
-            self.run_single_slot_search(&parsed, &token, progress_token.as_ref(), live_emit)?
-        } else {
-            self.run_multi_slot_search(parsed, &token, progress_token.as_ref(), live_emit)?
-        };
         let include_structured = self.supports_structured_content();
-        Ok(format_mcp_value_result(
-            data,
-            &mut self.toon_buf,
-            include_structured,
-        ))
+        if matches!(parsed.scope, SearchScope::FocusSlot) {
+            let dto = self.run_single_slot_search(
+                &parsed,
+                &token,
+                progress_token.as_ref(),
+                live_emit,
+            )?;
+            Ok(encode_dto_toon(&dto, &mut self.toon_buf, include_structured))
+        } else {
+            let dto = self.run_multi_slot_search(
+                parsed,
+                &token,
+                progress_token.as_ref(),
+                live_emit,
+            )?;
+            Ok(encode_dto_toon(&dto, &mut self.toon_buf, include_structured))
+        }
     }
 
     pub(crate) fn tool_compare_slots(
@@ -216,7 +266,7 @@ impl McpServer {
         progress_token: Option<serde_json::Value>,
         live_emit: Option<&mut dyn FnMut(serde_json::Value)>,
     ) -> Result<serde_json::Value, McpError> {
-        let parsed = parse_compare_slots_args(&args)?;
+        let parsed = parse_compare_slots_args(&args, &self.mcp_config)?;
         let token = cancel_token.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
         let engine = &mut self.engine;
         let pending = &mut self.pending_notifications;
@@ -235,12 +285,39 @@ impl McpServer {
                 )
                 .map_err(|e| McpError::ExecutionFailed(e.to_string()))
         })?;
-        let data = format_stream_diff_output(parsed.slot_a, parsed.slot_b, &result);
+        let diffs = result
+            .diffs
+            .iter()
+            .map(|d| DiffRowDto {
+                offset_a: d.offset_a,
+                offset_b: d.offset_b,
+                length: d.len,
+                hex_a: encode_hex_lower(&d.preview_a),
+                hex_b: encode_hex_lower(&d.preview_b),
+            })
+            .collect::<Vec<_>>();
+        let dto = StreamDiffDto {
+            slot_a: parsed.slot_a.to_string(),
+            slot_b: parsed.slot_b.to_string(),
+            file_size_a: result.file_size_a,
+            file_size_b: result.file_size_b,
+            start_offset_a: result.start_offset_a,
+            start_offset_b: result.start_offset_b,
+            bytes_compared: result.bytes_compared,
+            next_offset_a: result.next_offset_a,
+            next_offset_b: result.next_offset_b,
+            remaining_len_a: result.remaining_len_a,
+            remaining_len_b: result.remaining_len_b,
+            tail_a_bytes: result.tail_a_bytes,
+            tail_b_bytes: result.tail_b_bytes,
+            equal: result.equal,
+            open_run_split: result.open_run_split,
+            stop_reason: result.stop_reason.as_str().to_string(),
+            done: result.done,
+            diff_count: diffs.len(),
+            diffs,
+        };
         let include_structured = self.supports_structured_content();
-        Ok(format_mcp_value_result(
-            data,
-            &mut self.toon_buf,
-            include_structured,
-        ))
+        Ok(encode_dto_toon(&dto, &mut self.toon_buf, include_structured))
     }
 }

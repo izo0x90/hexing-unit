@@ -9,8 +9,8 @@ use crate::backing::BackingReadHandle;
 use crate::config::MAX_CROSS_SLOT_TARGETS;
 use crate::cross_slot::{CrossSlotSearchResult, CrossSlotTarget, SearchScope};
 use crate::diff_stream::{DiffBudget, StreamDiffResult};
-use crate::engine::{CompareState, EngineSignal, FileEngine};
-use crate::search::QueryMode;
+use crate::engine::{CompareState, EngineSignal, FileEngine, SlotSliceRead};
+use crate::search::SearchQueryOptions;
 use crate::search_stream::{SearchBudget, SearchDirection, StreamSearchResult};
 use crate::slots::{OpenSlotResult, SlotId, SlotOrigin};
 use crate::{Error, Result};
@@ -55,7 +55,7 @@ impl FileEngine {
         &mut self,
         slot_id: Option<SlotId>,
         query: &str,
-        query_mode: QueryMode,
+        query_mode: impl Into<SearchQueryOptions>,
         start_offset: u64,
         direction: SearchDirection,
         budget: SearchBudget,
@@ -80,7 +80,7 @@ impl FileEngine {
         &mut self,
         slot_id: Option<SlotId>,
         query: &str,
-        query_mode: QueryMode,
+        query_mode: impl Into<SearchQueryOptions>,
         start_offset: u64,
         range_bound: Option<u64>,
         direction: SearchDirection,
@@ -239,7 +239,7 @@ impl FileEngine {
         &mut self,
         scope: SearchScope,
         query: &str,
-        query_mode: QueryMode,
+        query_mode: impl Into<SearchQueryOptions>,
         resume_slot_id: Option<SlotId>,
         start_offset: Option<u64>,
         direction: SearchDirection,
@@ -373,4 +373,203 @@ impl FileEngine {
         self.handle_signal(EngineSignal::JumpToOffset(target_off), cols, rows)?;
         Ok(Some((target_slot, self.cursor_offset)))
     }
+
+    /// Reads a bounded raw byte slice from a slot without SIGBUS or integer overflow.
+    ///
+    /// - Rejects `length > max_read_bytes` prior to allocation.
+    /// - Uses `slot.find_pinned_slice` fast path when a covering pin exists.
+    /// - Computes clamped length via `file_size.saturating_sub(offset).min(length as u64)`.
+    /// - Reads through `BackingReadHandle::read_at_guarded` in bounded chunks and propagates `slot.stale`.
+    pub fn read_slot_slice(
+        &mut self,
+        slot_id: Option<SlotId>,
+        offset: u64,
+        length: usize,
+        max_read_bytes: usize,
+    ) -> Result<SlotSliceRead> {
+        if length > max_read_bytes {
+            return Err(Error::InvalidOperation(format!(
+                "requested length {} exceeds max_read_bytes limit {}",
+                length, max_read_bytes
+            )));
+        }
+
+        let slot = self.slots.resolve_target_mut(slot_id)?;
+        let _ = slot.check_freshness();
+        let resolved_id = slot.id;
+        let file_size = slot.file_size();
+        let mut stale = slot.stale;
+
+        if length == 0 || offset >= file_size {
+            return Ok(SlotSliceRead {
+                slot_id: resolved_id,
+                offset,
+                bytes: Vec::new(),
+                file_size,
+                stale,
+                eof: offset >= file_size,
+            });
+        }
+
+        let clamped_len = file_size.saturating_sub(offset).min(length as u64) as usize;
+        if let Some(pinned) = slot.find_pinned_slice(offset, clamped_len) {
+            let bytes = pinned.to_vec();
+            let eof = offset.saturating_add(bytes.len() as u64) >= file_size;
+            return Ok(SlotSliceRead {
+                slot_id: resolved_id,
+                offset,
+                bytes,
+                file_size,
+                stale,
+                eof,
+            });
+        }
+
+        let handle = slot.read_handle();
+        let bytes = read_guarded_chunked(&handle, offset, clamped_len)?;
+        if slot.check_freshness().is_ok() {
+            stale = stale || slot.stale;
+        }
+        let updated_size = slot.file_size();
+        let eof = offset.saturating_add(bytes.len() as u64) >= updated_size
+            || bytes.len() < clamped_len;
+
+        Ok(SlotSliceRead {
+            slot_id: resolved_id,
+            offset,
+            bytes,
+            file_size: updated_size,
+            stale,
+            eof,
+        })
+    }
+
+    /// Resolves and clamps the cursor & aligned viewport start for an agent render request.
+    fn resolve_slot_agent_window(
+        &mut self,
+        slot_id: Option<SlotId>,
+        eff_cols: usize,
+        desired: usize,
+        is_focus: bool,
+    ) -> Result<(SlotId, u64, u64)> {
+        let slot = self.slots.resolve_target_mut(slot_id)?;
+        let _ = slot.check_freshness();
+        let file_len = slot.file_size();
+        let raw_cursor = if is_focus {
+            self.cursor_offset
+        } else {
+            slot.cursor_offset
+        };
+        let cursor = if file_len == 0 {
+            0
+        } else {
+            raw_cursor.min(file_len.saturating_sub(1))
+        };
+        slot.cursor_offset = cursor;
+        let cur_start = slot.view.viewport_start_offset();
+        let cur_end = cur_start.saturating_add(desired as u64);
+        let start = if cursor < cur_start || cursor >= cur_end {
+            if is_focus {
+                self.transformer.align_to_row_start(cursor, eff_cols)
+            } else {
+                slot.ensure_transformer_with_width_mode(self.hex_width_mode).align_to_row_start(cursor, eff_cols)
+            }
+        } else {
+            cur_start
+        };
+        let resolved_id = slot.id;
+        if is_focus {
+            self.cursor_offset = cursor;
+        }
+        Ok((resolved_id, start, cursor))
+    }
+
+    /// Renders a bounded, SIGBUS-safe TOON viewport for either Focus or Ambient slot.
+    pub fn render_slot_agent_view(
+        &mut self,
+        slot_id: Option<SlotId>,
+        cols: usize,
+        rows: usize,
+    ) -> Result<(String, String, bool)> {
+        let eff_cols = cols.clamp(1, crate::config::MAX_MCP_COLS);
+        let max_rows = (crate::config::MAX_MCP_VIEWPORT_BYTES / eff_cols).max(1);
+        let eff_rows = rows.clamp(1, crate::config::MAX_MCP_ROWS.min(max_rows));
+        let desired = eff_cols
+            .saturating_mul(eff_rows)
+            .min(crate::config::MAX_MCP_VIEWPORT_BYTES);
+        let is_focus = slot_id.is_none() || slot_id == self.slots.focus_id();
+
+        let (resolved_id, start_offset, cursor_offset) =
+            self.resolve_slot_agent_window(slot_id, eff_cols, desired, is_focus)?;
+        let slice = self.read_slot_slice(
+            Some(resolved_id),
+            start_offset,
+            desired,
+            crate::config::MAX_MCP_VIEWPORT_BYTES,
+        )?;
+        if is_focus {
+            self.transformer.transform_bounded(
+                &slice.bytes,
+                eff_cols,
+                eff_rows,
+                start_offset,
+                cursor_offset,
+                &self.grep_state.matches,
+                self.grep_state.active_match_index,
+            )?;
+            self.is_dirty = true;
+            return Ok((
+                self.transformer.id().to_string(),
+                self.active_agent_representation().to_string(),
+                slice.stale,
+            ));
+        }
+        let width_mode = self.hex_width_mode;
+        let slot = self.slots.resolve_target_mut(Some(resolved_id))?;
+        let _ = slot.ensure_transformer_with_width_mode(width_mode);
+        let view_id = slot.view_id.clone();
+        if let Some(transformer) = slot.transformer.as_deref_mut() {
+            transformer.transform_bounded(
+                &slice.bytes,
+                eff_cols,
+                eff_rows,
+                start_offset,
+                cursor_offset,
+                &slot.grep_state.matches,
+                slot.grep_state.active_match_index,
+            )?;
+            return Ok((
+                view_id,
+                transformer.get_agent_representation().to_string(),
+                slice.stale,
+            ));
+        }
+        Ok((view_id, String::new(), slice.stale))
+    }
+}
+
+fn read_guarded_chunked(
+    handle: &BackingReadHandle,
+    offset: u64,
+    clamped_len: usize,
+) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(clamped_len).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::OutOfMemory,
+            format!("failed to allocate {} bytes for slot slice read", clamped_len),
+        )
+    })?;
+    buf.resize(clamped_len, 0);
+    let mut n = 0usize;
+    while n < clamped_len {
+        let chunk_end = (n + crate::config::CLI_STREAM_CHUNK_BYTES).min(clamped_len);
+        let got = handle.read_at_guarded(offset.saturating_add(n as u64), &mut buf[n..chunk_end])?;
+        if got == 0 {
+            break;
+        }
+        n += got;
+    }
+    buf.truncate(n);
+    Ok(buf)
 }

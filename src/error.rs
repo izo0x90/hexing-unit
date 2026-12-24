@@ -12,7 +12,14 @@ pub enum Error {
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:?}", self)
+        match self {
+            Error::FileReadFailed(err) => write!(f, "I/O error: {}", err),
+            Error::NoFileDataLoaded => write!(f, "no file loaded"),
+            Error::OverflowDevBadAtMath(err) => write!(f, "integer overflow: {}", err),
+            Error::DebugBuffRangeErr => write!(f, "buffer range out of bounds"),
+            Error::RegexError(msg) => write!(f, "invalid search pattern: {}", msg),
+            Error::InvalidOperation(msg) => f.write_str(msg),
+        }
     }
 }
 
@@ -40,5 +47,25 @@ impl From<regex_syntax::ast::Error> for Error {
     }
 }
 
-// TODO: (Hristo) implement fn source method so backtracing works properly
-impl std::error::Error for Error {}
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::FileReadFailed(err) => Some(err),
+            Error::OverflowDevBadAtMath(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Error;
+
+    #[test]
+    fn display_strips_invalid_operation_wrapper() {
+        let err = Error::InvalidOperation("slot 99 not found".to_string());
+        let formatted = err.to_string();
+        assert_eq!(formatted, "slot 99 not found");
+        assert!(!formatted.contains("InvalidOperation"));
+    }
+}

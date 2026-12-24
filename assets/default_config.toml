@@ -1,0 +1,54 @@
+# hexing-unit default configuration (embedded in the binary).
+# Export to an editable override file with: hexing-unit config init
+# Inspect effective merged configuration with: hexing-unit config show
+# Unknown keys are rejected loudly at startup (exit code 2).
+
+# Optional paths to custom theme (.vim) or keymap files.
+# When omitted, hexing-unit uses its embedded shades_of_purple theme and built-in keymap.
+# theme_path = "~/.config/hexing-unit/theme.vim"
+# keymap_path = "~/.config/hexing-unit/keymap.conf"
+
+[tui]
+# Hex bytes-per-row sizing: "pow2" (exact 8/16/32), "auto", or { fixed = 16 }
+hex_width_mode = "pow2"
+# Delay (ms) before showing the calm which-key hint bar for pure prefix chords (g, [, ]).
+# Pure prefix chords wait indefinitely once shown until the next key or Esc.
+which_key_delay_ms = 250
+# Disambiguation timeout (ms) applied ONLY to ambiguous chords (when a prefix is itself a complete binding).
+key_chord_timeout_ms = 500
+# Show concise key hints on the Welcome screen footer.
+show_welcome_hints = true
+
+[mcp]
+# Default and maximum byte counts for MCP read_bytes and plugin slice reads.
+default_read_bytes = 4096
+max_read_bytes = 65536
+# Maximum entries and directory depth for MCP list_workspace_files.
+max_list_files = 200
+workspace_max_depth = 16
+# Default limits for MCP search, compare_slots, and read_viewport.
+default_search_max_matches = 20
+default_diff_max_diffs = 50
+default_viewport_rows = 64
+default_viewport_cols = 64
+
+[plugins]
+# Automatically discover dynamic plugins from XDG/config plugin directories.
+auto_discover = true
+# Extra directories to scan for dynamic C-ABI plugins (.so / .dylib / .dll).
+plugin_dirs = []
+# Plugin IDs or view IDs to disable even when discovered.
+disabled_plugins = []
+
+[workspace]
+# Shared bounds for WorkspaceWalker (used by TUI Ctrl+p picker and MCP list_workspace_files).
+max_entries = 10000
+max_depth = 16
+include_hidden = false
+respect_gitignore = true
+
+[backing]
+# Minimum file size (bytes) before preferring memory-mapped I/O over heap snapshot.
+mmap_min_bytes = 268435456
+# Maximum total RAM budget (bytes) across open slots and pinned regions.
+max_ram_budget_bytes = 268435456

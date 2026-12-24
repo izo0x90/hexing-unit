@@ -34,7 +34,7 @@ pub enum FooterState {
 // Layout Constants & Dimension Metrics
 pub use crate::config::layout_consts;
 
-use crate::config::{AppAction, Config, InputMode, KeyBindings, SequenceResult, Theme};
+use crate::config::{AppAction, TuiRuntimeConfig, InputMode, KeyBindings, SequenceResult, Theme};
 use crate::config::PaneWidth;
 
 pub fn pane_width_to_constraint(width: PaneWidth) -> Constraint {
@@ -398,15 +398,12 @@ impl PluginTuiView {
 
 impl Component for PluginTuiView {
     fn handle_action(&mut self, action: &AppAction, ctx: &mut AppContext) -> crate::Result<bool> {
-        if action == &AppAction::Quit {
-            ctx.emit(AppSignal::Quit);
-            return Ok(true);
-        }
-        if action == &AppAction::ToggleViewMode {
-            ctx.emit(AppSignal::ToggleViewMode);
-            return Ok(true);
-        }
-        Ok(false)
+        Ok(crate::ui_overlays::ViewportNavController::handle_view_action(
+            &mut self.local_row,
+            &mut self.local_col,
+            action,
+            ctx,
+        ))
     }
 }
 
@@ -491,121 +488,30 @@ impl Default for HexViewComponent {
 }
 
 impl HexViewComponent {
-    pub fn sync_local_cursor(&mut self, global_cursor_offset: u64, view_start_offset: u64, cols: usize) {
-        if cols > 0 && global_cursor_offset >= view_start_offset {
-            let relative = (global_cursor_offset - view_start_offset) as usize;
-            self.local_row = relative / cols;
-            self.local_col = relative % cols;
-        } else {
-            self.local_row = 0;
-            self.local_col = 0;
-        }
-    }
-
-    fn handle_cursor_action(&mut self, action: &AppAction, ctx: &mut AppContext) -> bool {
-        let cols = ctx.cols;
-        let rows = ctx.rows;
-
-        match action {
-            AppAction::MoveCursorLeft => {
-                if self.local_col > 0 {
-                    self.local_col -= 1;
-                    ctx.emit(AppSignal::MarkDirty);
-                } else if self.local_row > 0 {
-                    self.local_row -= 1;
-                    self.local_col = cols.saturating_sub(1);
-                    ctx.emit(AppSignal::MarkDirty);
-                } else {
-                    ctx.emit(AppSignal::slide_up_line());
-                }
-                true
-            }
-            AppAction::MoveCursorRight => {
-                if self.local_col + 1 < cols {
-                    self.local_col += 1;
-                    ctx.emit(AppSignal::MarkDirty);
-                } else if self.local_row + 1 < rows {
-                    self.local_row += 1;
-                    self.local_col = 0;
-                    ctx.emit(AppSignal::MarkDirty);
-                } else {
-                    ctx.emit(AppSignal::slide_down_line());
-                }
-                true
-            }
-            AppAction::MoveCursorUp => {
-                if self.local_row > 0 {
-                    self.local_row -= 1;
-                    ctx.emit(AppSignal::MarkDirty);
-                } else {
-                    ctx.emit(AppSignal::slide_up_row(cols));
-                }
-                true
-            }
-            AppAction::MoveCursorDown => {
-                if self.local_row + 1 < rows {
-                    self.local_row += 1;
-                    ctx.emit(AppSignal::MarkDirty);
-                } else {
-                    ctx.emit(AppSignal::slide_down_row(cols));
-                }
-                true
-            }
-            _ => false,
-        }
-    }
-
-    fn handle_scroll_action(&mut self, action: &AppAction, ctx: &mut AppContext) -> bool {
-        let cols = ctx.cols;
-        let rows = ctx.rows;
-
-        match action {
-            AppAction::ScrollDownPage => {
-                ctx.emit(AppSignal::slide_down_page(rows, cols));
-                true
-            }
-            AppAction::ScrollUpPage => {
-                ctx.emit(AppSignal::slide_up_page(rows, cols));
-                true
-            }
-            AppAction::ScrollToTop => {
-                ctx.emit(AppSignal::JumpToOffset(0));
-                true
-            }
-            AppAction::ScrollToBottom => {
-                ctx.emit(AppSignal::JumpToOffset(u64::MAX));
-                true
-            }
-            AppAction::JumpToBufferTop => {
-                ctx.emit(AppSignal::JumpToBufferTop);
-                true
-            }
-            AppAction::JumpToBufferBottom => {
-                ctx.emit(AppSignal::JumpToBufferBottom);
-                true
-            }
-            _ => false,
-        }
+    pub fn sync_local_cursor(
+        &mut self,
+        global_cursor_offset: u64,
+        view_start_offset: u64,
+        cols: usize,
+    ) {
+        crate::ui_overlays::ViewportNavController::sync_local_cursor(
+            &mut self.local_row,
+            &mut self.local_col,
+            global_cursor_offset,
+            view_start_offset,
+            cols,
+        );
     }
 }
 
 impl Component for HexViewComponent {
     fn handle_action(&mut self, action: &AppAction, ctx: &mut AppContext) -> crate::Result<bool> {
-        if action == &AppAction::Quit {
-            ctx.emit(AppSignal::Quit);
-            return Ok(true);
-        }
-        if action == &AppAction::ToggleViewMode {
-            ctx.emit(AppSignal::ToggleViewMode);
-            return Ok(true);
-        }
-        if self.handle_cursor_action(action, ctx) {
-            return Ok(true);
-        }
-        if self.handle_scroll_action(action, ctx) {
-            return Ok(true);
-        }
-        Ok(false)
+        Ok(crate::ui_overlays::ViewportNavController::handle_view_action(
+            &mut self.local_row,
+            &mut self.local_col,
+            action,
+            ctx,
+        ))
     }
 }
 
@@ -626,111 +532,14 @@ impl Default for PlainTextViewComponent {
     }
 }
 
-impl PlainTextViewComponent {
-    fn handle_cursor_action(&mut self, action: &AppAction, ctx: &mut AppContext) -> bool {
-        let cols = ctx.cols;
-        let rows = ctx.rows;
-
-        match action {
-            AppAction::MoveCursorLeft => {
-                if self.local_col > 0 {
-                    self.local_col -= 1;
-                    ctx.emit(AppSignal::MarkDirty);
-                } else if self.local_row > 0 {
-                    self.local_row -= 1;
-                    self.local_col = cols.saturating_sub(1);
-                    ctx.emit(AppSignal::MarkDirty);
-                } else {
-                    ctx.emit(AppSignal::slide_up_line());
-                }
-                true
-            }
-            AppAction::MoveCursorRight => {
-                if self.local_col + 1 < cols {
-                    self.local_col += 1;
-                    ctx.emit(AppSignal::MarkDirty);
-                } else if self.local_row + 1 < rows {
-                    self.local_row += 1;
-                    self.local_col = 0;
-                    ctx.emit(AppSignal::MarkDirty);
-                } else {
-                    ctx.emit(AppSignal::slide_down_line());
-                }
-                true
-            }
-            AppAction::MoveCursorUp => {
-                if self.local_row > 0 {
-                    self.local_row -= 1;
-                    ctx.emit(AppSignal::MarkDirty);
-                } else {
-                    ctx.emit(AppSignal::slide_up_row(cols));
-                }
-                true
-            }
-            AppAction::MoveCursorDown => {
-                if self.local_row + 1 < rows {
-                    self.local_row += 1;
-                    ctx.emit(AppSignal::MarkDirty);
-                } else {
-                    ctx.emit(AppSignal::slide_down_row(cols));
-                }
-                true
-            }
-            _ => false,
-        }
-    }
-
-    fn handle_scroll_action(&mut self, action: &AppAction, ctx: &mut AppContext) -> bool {
-        let cols = ctx.cols;
-        let rows = ctx.rows;
-
-        match action {
-            AppAction::ScrollDownPage => {
-                ctx.emit(AppSignal::slide_down_page(rows, cols));
-                true
-            }
-            AppAction::ScrollUpPage => {
-                ctx.emit(AppSignal::slide_up_page(rows, cols));
-                true
-            }
-            AppAction::ScrollToTop => {
-                ctx.emit(AppSignal::JumpToOffset(0));
-                true
-            }
-            AppAction::ScrollToBottom => {
-                ctx.emit(AppSignal::JumpToOffset(u64::MAX));
-                true
-            }
-            AppAction::JumpToBufferTop => {
-                ctx.emit(AppSignal::JumpToBufferTop);
-                true
-            }
-            AppAction::JumpToBufferBottom => {
-                ctx.emit(AppSignal::JumpToBufferBottom);
-                true
-            }
-            _ => false,
-        }
-    }
-}
-
 impl Component for PlainTextViewComponent {
     fn handle_action(&mut self, action: &AppAction, ctx: &mut AppContext) -> crate::Result<bool> {
-        if action == &AppAction::Quit {
-            ctx.emit(AppSignal::Quit);
-            return Ok(true);
-        }
-        if action == &AppAction::ToggleViewMode {
-            ctx.emit(AppSignal::ToggleViewMode);
-            return Ok(true);
-        }
-        if self.handle_cursor_action(action, ctx) {
-            return Ok(true);
-        }
-        if self.handle_scroll_action(action, ctx) {
-            return Ok(true);
-        }
-        Ok(false)
+        Ok(crate::ui_overlays::ViewportNavController::handle_view_action(
+            &mut self.local_row,
+            &mut self.local_col,
+            action,
+            ctx,
+        ))
     }
 }
 
@@ -738,13 +547,16 @@ pub struct UIApp {
     pub engine: FileEngine,
     pub plugin_manager: crate::plugin::PluginManager,
     exit: bool,
-    pub config: Config,
+    pub config: TuiRuntimeConfig,
 
     pub layers: Vec<AppLayer>,
 
     pub sequence_accumulator: Vec<(KeyCode, KeyModifiers)>,
     pub ambiguous_fallback: Option<AppAction>,
     pub last_key_time: Option<std::time::Instant>,
+    pub ui_dirty: bool,
+    pub active_modal: crate::ui_overlays::ActiveModal,
+    pub which_key_visible: bool,
 
     pub footer_state: FooterState,
     pub pending_signal: Option<AppSignal>,
@@ -754,7 +566,7 @@ pub struct UIApp {
     event_signals: Vec<AppSignal>,
     // Caching/State Retention
     last_area: Option<Rect>,                // Tracks screen area changes
-    cached_layout: Option<ViewportLayout>, // Remembers previous layout
+    pub(crate) cached_layout: Option<ViewportLayout>, // Remembers previous layout
 }
 
 pub struct MainView<'a> {
@@ -777,17 +589,22 @@ pub struct ViewportLayout {
     pub rows: usize,
 }
 
-pub fn compute_pane_constraints(
+pub fn compute_pane_constraints_for_width(
     transformer: &dyn ViewTransformer,
     cols: usize,
+    total_width: usize,
 ) -> Vec<Constraint> {
-    let widths = transformer.pane_widths(cols);
+    let widths = transformer.pane_widths_for_width(cols, total_width);
     let panes = transformer.panes();
     widths
         .into_iter()
         .enumerate()
         .map(|(idx, inner_w)| {
-            let border_overhead = if idx == 0 { 2 } else { 1 };
+            let border_overhead = if idx == 0 {
+                layout_consts::ADDRESS_BORDER_OVERHEAD
+            } else {
+                1
+            };
             let total_w = (inner_w + border_overhead).min(u16::MAX as usize) as u16;
             if idx == panes.len() - 1 {
                 Constraint::Min(total_w)
@@ -796,6 +613,13 @@ pub fn compute_pane_constraints(
             }
         })
         .collect()
+}
+
+pub fn compute_pane_constraints(
+    transformer: &dyn ViewTransformer,
+    cols: usize,
+) -> Vec<Constraint> {
+    compute_pane_constraints_for_width(transformer, cols, layout_consts::ADDRESS_WIDE_BREAKPOINT)
 }
 
 impl ViewportLayout {
@@ -820,7 +644,7 @@ impl ViewportLayout {
             0
         };
 
-        let constraints = compute_pane_constraints(transformer, cols);
+        let constraints = compute_pane_constraints_for_width(transformer, cols, data_area.width as usize);
 
         let data_panes = Layout::default()
             .direction(Direction::Horizontal)
@@ -868,7 +692,7 @@ impl UIApp {
 
     pub fn new(
         engine: FileEngine,
-        config: Config,
+        config: TuiRuntimeConfig,
         initial_size: Rect,
     ) -> UIApp {
         let mut layers = Vec::new();
@@ -893,6 +717,9 @@ impl UIApp {
             sequence_accumulator: Vec::new(),
             ambiguous_fallback: None,
             last_key_time: None,
+            ui_dirty: true,
+            active_modal: crate::ui_overlays::ActiveModal::None,
+            which_key_visible: false,
             footer_state: FooterState::Normal,
             pending_signal: None,
             search_input: String::new(),
@@ -904,7 +731,18 @@ impl UIApp {
         }
     }
 
-    pub fn apply_config(&mut self, config: Config) {
+    pub fn with_plugin_manager(
+        engine: FileEngine,
+        config: TuiRuntimeConfig,
+        plugin_manager: crate::plugin::PluginManager,
+        initial_size: Rect,
+    ) -> UIApp {
+        let mut app = Self::new(engine, config, initial_size);
+        app.plugin_manager = plugin_manager;
+        app
+    }
+
+    pub fn apply_config(&mut self, config: TuiRuntimeConfig) {
         self.config = config;
         self.cached_layout = None;
         self.engine.is_dirty = true;
@@ -916,6 +754,32 @@ impl UIApp {
 
     pub fn is_dirty(&self) -> bool {
         self.engine.is_dirty
+    }
+
+    pub fn is_exiting(&self) -> bool {
+        self.exit
+    }
+
+    fn sync_active_match_index_for_offset(&mut self, offset: u64) {
+        if self.engine.grep_state.matches.is_empty() {
+            return;
+        }
+        let found = self
+            .engine
+            .grep_state
+            .matches
+            .iter()
+            .position(|m| m.start == offset)
+            .or_else(|| {
+                self.engine
+                    .grep_state
+                    .matches
+                    .iter()
+                    .position(|m| offset >= m.start && offset < m.end)
+            });
+        if let Some(idx) = found {
+            self.engine.grep_state.active_match_index = Some(idx);
+        }
     }
 
     pub fn set_dirty(&mut self, dirty: bool) {
@@ -959,7 +823,7 @@ impl UIApp {
         self.engine.active_pane_line(pane_idx, line_idx)
     }
 
-    fn sync_hex_cursor(&mut self, cols: usize) {
+    pub(crate) fn sync_hex_cursor(&mut self, cols: usize) {
         if let Some(AppLayer::View(layer_view)) = self.layers.first_mut() {
             if let Some(fv) = self.engine.active_view() {
                 let view_start = fv.viewport_start_offset();
@@ -1234,15 +1098,18 @@ impl UIApp {
             AppSignal::LoadFileAtOffset(path, offset) => {
                 self.engine.open_file_at_offset(path, offset)?;
                 self.sync_active_slot_layer();
+                self.sync_active_match_index_for_offset(self.engine.cursor_offset);
                 self.engine.set_status(EngineStatus::Ready);
                 self.footer_state = FooterState::Normal;
             }
             AppSignal::JumpToSlotOffset(slot_id, offset) => {
                 self.execute_jump_to_slot_offset(slot_id, offset, cols, rows)?;
+                self.sync_active_match_index_for_offset(self.engine.cursor_offset);
             }
             AppSignal::JumpToOffset(target_offset) => {
                 self.engine.handle_signal(crate::engine::EngineSignal::JumpToOffset(target_offset), cols, rows)?;
                 self.sync_hex_cursor(cols);
+                self.sync_active_match_index_for_offset(self.engine.cursor_offset);
                 self.engine.set_status(EngineStatus::Ready);
                 self.footer_state = FooterState::Normal;
             }
@@ -1330,79 +1197,118 @@ impl UIApp {
         }
     }
 
+    fn has_active_welcome_animation(&self) -> bool {
+        self.layers
+            .iter()
+            .any(|layer| matches!(layer, AppLayer::Welcome(_)))
+    }
+
+    pub fn current_poll_timeout(&self) -> Option<std::time::Duration> {
+        crate::ui_overlays::next_poll_timeout(crate::ui_overlays::PollScheduleInputs {
+            has_welcome_animation: self.has_active_welcome_animation(),
+            is_searching: self.engine.grep_state.is_searching,
+            has_pending_chord: !self.sequence_accumulator.is_empty(),
+            has_ambiguous_fallback: self.ambiguous_fallback.is_some(),
+            chord_elapsed: self.last_key_time.map(|t| t.elapsed()),
+            which_key_visible: self.which_key_visible,
+            which_key_delay_ms: self.config.app.tui.which_key_delay_ms,
+            key_chord_timeout_ms: self.config.app.tui.key_chord_timeout_ms,
+        })
+    }
+
     pub fn run(&mut self, mut terminal: DefaultTerminal) -> Result<()> {
         let mut last_tick = std::time::Instant::now();
         let tick_rate = std::time::Duration::from_millis(layout_consts::ANIMATION_TICK_RATE_MS);
 
         while !self.exit {
-            terminal.draw(|frame| self.render_view(frame))?;
+            if self.ui_dirty || self.engine.is_dirty || self.pending_signal.is_some() {
+                terminal.draw(|frame| self.render_view(frame))?;
+                self.ui_dirty = false;
+            }
 
             if let Some(signal) = self.pending_signal.take() {
                 if let Err(e) = self.execute_pending_signal(signal) {
-                    self.engine.set_status(EngineStatus::ErrorBanner(e.to_string()));
+                    self.engine
+                        .set_status(EngineStatus::ErrorBanner(e.to_string()));
                 }
                 self.engine.is_dirty = true;
-                terminal.draw(|frame| self.render_view(frame))?;
+                self.ui_dirty = true;
                 continue;
             }
 
-            self.check_key_timeout()?;
+            let timeout = self.current_poll_timeout();
+            if self.handle_events_with_timeout(timeout)? {
+                self.ui_dirty = true;
+            }
 
+            self.check_key_timeout()?;
             self.process_polled_search_results();
 
-            let _ = self.handle_events()?;
-
-            if last_tick.elapsed() >= tick_rate {
+            if self.has_active_welcome_animation() && last_tick.elapsed() >= tick_rate {
                 for layer in &mut self.layers {
                     if let AppLayer::Welcome(welcome) = layer {
                         welcome.tick_animation();
                     }
                 }
                 last_tick = std::time::Instant::now();
+                self.ui_dirty = true;
             }
-
-            std::thread::sleep(std::time::Duration::from_millis(
-                layout_consts::IDLE_LOOP_SLEEP_MS,
-            ));
         }
         Ok(())
     }
 
-    fn render_view(&mut self, frame: &mut Frame) {
-        let current_area = frame.area();
-
-        if Some(current_area) != self.last_area || self.cached_layout.is_none() {
-            self.engine.is_dirty = true;
-            self.last_area = Some(current_area);
+    fn ensure_builtin_fallback_on_error(&mut self, current_area: Rect) {
+        if !matches!(self.engine.status(), EngineStatus::ErrorBanner(_)) {
+            return;
+        }
+        let is_plugin = matches!(
+            self.layers.first(),
+            Some(AppLayer::View(lv))
+                if lv.component.view_id() != crate::config::TRANSFORMER_ID_HEX_SYMBOL
+                    && lv.component.view_id() != crate::config::TRANSFORMER_ID_PLAIN_TEXT
+        );
+        if is_plugin {
+            let fallback_layer = Self::create_layer_view_for_mode(ViewMode::Hex);
+            self.replace_base_layer(fallback_layer);
+            self.engine.set_view_mode(ViewMode::Hex);
             self.cached_layout = Some(ViewportLayout::compute(
                 current_area,
                 self.engine.transformer.as_ref(),
             ));
         }
+    }
 
-        if let EngineStatus::ErrorBanner(_) = self.engine.status() {
-            let needs_fallback = if let Some(AppLayer::View(layer_view)) = self.layers.first() {
-                layer_view.component.view_id() != crate::config::TRANSFORMER_ID_HEX_SYMBOL
-            } else {
-                false
-            };
-            if needs_fallback {
-                let fallback_layer = Self::create_layer_view_for_mode(ViewMode::Hex);
-                self.replace_base_layer(fallback_layer);
-                self.engine.set_view_mode(ViewMode::Hex);
-            }
+    pub fn render_view(&mut self, frame: &mut Frame) {
+        let current_area = frame.area();
+
+        if Some(current_area) != self.last_area || self.cached_layout.is_none() {
+            self.engine.is_dirty = true;
+            self.last_area = Some(current_area);
+            let layout = ViewportLayout::compute(current_area, self.engine.transformer.as_ref());
+            let new_cols = layout.cols;
+            self.cached_layout = Some(layout);
+            self.sync_hex_cursor(new_cols);
         }
+
+        self.ensure_builtin_fallback_on_error(current_area);
 
         if let Some(ref layout) = self.cached_layout {
             let cols = layout.cols;
             let rows = layout.rows;
+            let width = layout.data_area.width as usize;
+            self.engine.transformer.configure_for_width(width);
             self.engine.transform_active_view(cols, rows);
         }
 
         for layer in &mut self.layers {
             match layer {
                 AppLayer::Welcome(welcome) => {
-                    welcome.render(frame, &self.config.theme, &self.config.bindings);
+                    welcome.render(
+                        frame,
+                        &self.config.theme,
+                        &self.config.bindings,
+                        self.config.app.tui.show_welcome_hints,
+                    );
                 }
                 AppLayer::View(layer_view) => {
                     if let Some(ref layout) = self.cached_layout {
@@ -1423,6 +1329,8 @@ impl UIApp {
                 }
             }
         }
+
+        self.render_overlays(frame, current_area);
     }
 
     fn handle_cancel_search_prompt_action(&mut self, action: &AppAction) -> crate::Result<bool> {
@@ -1533,7 +1441,7 @@ impl UIApp {
         }
     }
 
-    fn toggle_picker_layer<F>(&mut self, signals: &mut Vec<AppSignal>, build: F)
+    pub(crate) fn toggle_picker_layer<F>(&mut self, signals: &mut Vec<AppSignal>, build: F)
     where
         F: FnOnce(&mut Self) -> crate::picker::PickerComponent,
     {
@@ -1552,7 +1460,7 @@ impl UIApp {
         match action {
             AppAction::ToggleFuzzyFinder => self.toggle_picker_layer(signals, |app| {
                 let mut finder = crate::picker::PickerComponent::new_file_search(
-                    app.engine.shared_picker.clone(),
+                    &app.engine.workspace_walker,
                     app.engine.transformer.clone_box(),
                     &app.config.picker,
                 );
@@ -1599,7 +1507,7 @@ impl UIApp {
             AppAction::NextSlot => signals.push(AppSignal::CycleSlot(true)),
             AppAction::PrevSlot => signals.push(AppSignal::CycleSlot(false)),
             AppAction::CloseSlot => signals.push(AppSignal::CloseActiveSlot),
-            _ => {}
+            _ => self.handle_track4_global_action(action, cols, signals),
         }
     }
 
@@ -1666,6 +1574,10 @@ impl UIApp {
             (layout_consts::DEFAULT_LAYOUT_COLS, layout_consts::DEFAULT_LAYOUT_ROWS)
         };
 
+        if self.handle_active_modal_action(&action, cols, rows)? {
+            return Ok(());
+        }
+
         if self.handle_cancel_search_prompt_action(&action)? {
             return Ok(());
         }
@@ -1708,15 +1620,31 @@ impl UIApp {
     }
 
     pub fn check_key_timeout(&mut self) -> crate::Result<()> {
-        if let Some(last_time) = self.last_key_time
-            && last_time.elapsed()
-                >= std::time::Duration::from_millis(layout_consts::MULTI_KEY_TIMEOUT_MS)
-        {
-            if let Some(action) = self.ambiguous_fallback.take() {
-                self.dispatch_action(action)?;
+        let Some(last_time) = self.last_key_time else {
+            return Ok(());
+        };
+        let elapsed = last_time.elapsed();
+        if self.ambiguous_fallback.is_some() {
+            let chord_timeout =
+                std::time::Duration::from_millis(self.config.app.tui.key_chord_timeout_ms);
+            if elapsed >= chord_timeout {
+                if let Some(action) = self.ambiguous_fallback.take() {
+                    self.dispatch_action(action)?;
+                }
+                self.sequence_accumulator.clear();
+                self.last_key_time = None;
+                self.which_key_visible = false;
+                self.ui_dirty = true;
             }
-            self.sequence_accumulator.clear();
-            self.last_key_time = None;
+            return Ok(());
+        }
+        // Calm which-key: pure Pending chords wait indefinitely; surface hint bar after delay.
+        if !self.sequence_accumulator.is_empty() && !self.which_key_visible {
+            let delay = std::time::Duration::from_millis(self.config.app.tui.which_key_delay_ms);
+            if elapsed >= delay {
+                self.which_key_visible = true;
+                self.ui_dirty = true;
+            }
         }
         Ok(())
     }
@@ -1730,19 +1658,35 @@ impl UIApp {
         None
     }
 
-    fn resolve_and_dispatch_key(
+    fn clear_chord_state(&mut self) {
+        self.sequence_accumulator.clear();
+        self.ambiguous_fallback = None;
+        self.last_key_time = None;
+        self.which_key_visible = false;
+    }
+
+    pub fn resolve_and_dispatch_key(
         &mut self,
         code: KeyCode,
         mods: KeyModifiers,
         input_mode: InputMode,
     ) -> Result<()> {
-        if input_mode == InputMode::Normal && self.sequence_accumulator.len() == 1 {
+        // Esc cancels an active multi-key chord prefix cleanly without falling through.
+        if code == KeyCode::Esc && self.sequence_accumulator.len() > 1 {
+            self.clear_chord_state();
+            self.ui_dirty = true;
+            return Ok(());
+        }
+
+        if input_mode == InputMode::Normal
+            && !self.active_modal.is_open()
+            && self.sequence_accumulator.len() == 1
+        {
             if let Some(vkb) = self.active_view_key_bindings() {
                 if let Some(action) = vkb.resolve(code, mods) {
                     self.dispatch_action(action)?;
-                    self.sequence_accumulator.clear();
-                    self.ambiguous_fallback = None;
-                    self.last_key_time = None;
+                    self.clear_chord_state();
+                    self.ui_dirty = true;
                     return Ok(());
                 }
             }
@@ -1755,10 +1699,9 @@ impl UIApp {
 
         match res {
             SequenceResult::Complete(action) => {
+                self.clear_chord_state();
                 self.dispatch_action(action)?;
-                self.sequence_accumulator.clear();
-                self.ambiguous_fallback = None;
-                self.last_key_time = None;
+                self.ui_dirty = true;
             }
             SequenceResult::Ambiguous(action) => {
                 self.ambiguous_fallback = Some(action);
@@ -1768,50 +1711,65 @@ impl UIApp {
                 if let Some(fallback_action) = self.ambiguous_fallback.take() {
                     self.dispatch_action(fallback_action)?;
                 }
-
-                self.sequence_accumulator.clear();
-                self.ambiguous_fallback = None;
-                self.last_key_time = None;
-
-                self.sequence_accumulator.push((code, mods));
-                let re_res = self
-                    .config
-                    .bindings
-                    .resolve_sequence(input_mode, &self.sequence_accumulator);
-                match re_res {
-                    SequenceResult::Complete(action) => {
-                        self.dispatch_action(action)?;
-                        self.sequence_accumulator.clear();
-                    }
-                    SequenceResult::Ambiguous(action) => {
-                        self.ambiguous_fallback = Some(action);
-                        self.last_key_time = Some(std::time::Instant::now());
-                    }
-                    SequenceResult::Pending => {
-                        self.last_key_time = Some(std::time::Instant::now());
-                    }
-                    SequenceResult::NoMatch => {
-                        self.sequence_accumulator.clear();
-                    }
-                }
+                self.clear_chord_state();
+                self.re_evaluate_single_key(code, mods, input_mode)?;
+                self.ui_dirty = true;
             }
         }
         Ok(())
     }
 
-    fn handle_events(&mut self) -> Result<Option<Event>> {
-        if !crossterm::event::poll(std::time::Duration::from_millis(
-            layout_consts::EVENT_POLL_TIMEOUT_MS,
-        ))? {
-            return Ok(None);
+    fn re_evaluate_single_key(
+        &mut self,
+        code: KeyCode,
+        mods: KeyModifiers,
+        input_mode: InputMode,
+    ) -> Result<()> {
+        self.sequence_accumulator.push((code, mods));
+        let re_res = self
+            .config
+            .bindings
+            .resolve_sequence(input_mode, &self.sequence_accumulator);
+        match re_res {
+            SequenceResult::Complete(action) => {
+                self.clear_chord_state();
+                self.dispatch_action(action)?;
+            }
+            SequenceResult::Ambiguous(action) => {
+                self.ambiguous_fallback = Some(action);
+                self.last_key_time = Some(std::time::Instant::now());
+            }
+            SequenceResult::Pending => {
+                self.last_key_time = Some(std::time::Instant::now());
+            }
+            SequenceResult::NoMatch => {
+                self.clear_chord_state();
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_events_with_timeout(
+        &mut self,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<bool> {
+        if let Some(dur) = timeout {
+            if !crossterm::event::poll(dur)? {
+                return Ok(false);
+            }
         }
         let event = event::read()?;
         match event {
             Event::Key(key_event) if key_event.kind == KeyEventKind::Press => {
-                let (code, mods) = KeyBindings::normalize_key_event(key_event.code, key_event.modifiers);
+                let (code, mods) =
+                    KeyBindings::normalize_key_event(key_event.code, key_event.modifiers);
 
-                let input_mode = if self.footer_state == FooterState::SearchPrompt {
+                let input_mode = if self.footer_state == FooterState::SearchPrompt
+                    || self.active_modal.is_text_input()
+                {
                     InputMode::Insert
+                } else if self.active_modal.is_open() {
+                    InputMode::Normal
                 } else {
                     self.layers
                         .last()
@@ -1822,27 +1780,37 @@ impl UIApp {
                 self.sequence_accumulator.push((code, mods));
                 self.last_key_time = Some(std::time::Instant::now());
                 self.resolve_and_dispatch_key(code, mods, input_mode)?;
-                Ok(None)
+                Ok(true)
             }
-            Event::Mouse(mouse_event) => {
-                self.handle_mouse_event(mouse_event)?;
-                Ok(None)
-            }
-            Event::Resize(cols, rows) => {
+            Event::Mouse(mouse_event) => self.handle_mouse_event(mouse_event),
+            Event::Resize(_, _) => {
                 self.engine.is_dirty = true;
-                Ok(Some(Event::Resize(cols, rows)))
+                self.ui_dirty = true;
+                Ok(true)
             }
-            event => Ok(Some(event)),
+            _ => Ok(false),
         }
     }
 
-    fn handle_mouse_event(&mut self, mouse_event: crossterm::event::MouseEvent) -> Result<()> {
+    fn handle_mouse_event(&mut self, mouse_event: crossterm::event::MouseEvent) -> Result<bool> {
         use crossterm::event::MouseEventKind;
         let action = match mouse_event.kind {
             MouseEventKind::ScrollDown => AppAction::MoveCursorDown,
             MouseEventKind::ScrollUp => AppAction::MoveCursorUp,
-            _ => return Ok(()),
+            _ => return Ok(false),
         };
+
+        if let crate::ui_overlays::ActiveModal::Help { scroll } = &mut self.active_modal {
+            if action == AppAction::MoveCursorDown {
+                *scroll = scroll.saturating_add(1);
+            } else {
+                *scroll = scroll.saturating_sub(1);
+            }
+            return Ok(true);
+        }
+        if self.active_modal.is_open() {
+            return Ok(false);
+        }
 
         let (cols, rows) = self
             .cached_layout
@@ -1857,7 +1825,7 @@ impl UIApp {
             self.execute_pending_signal(sig)?;
         }
         self.event_signals = signals;
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -1871,7 +1839,9 @@ impl<'a> MainView<'a> {
         label_style: ratatui::style::Style,
         footer_width: usize,
     ) -> Line<'b> {
-        let used_width = left_block.len() + left_sub.len() + right_str.len() + status_label.len();
+        use unicode_width::UnicodeWidthStr;
+        let used_width =
+            left_block.width() + left_sub.width() + right_str.width() + status_label.width();
         let padding_str = " ".repeat(footer_width.saturating_sub(used_width));
         Line::from(vec![
             Span::styled(left_block, self.theme.title.bold().reversed()),
@@ -1919,15 +1889,20 @@ impl<'a> MainView<'a> {
     }
 
     fn build_footer_left_sub(&self) -> String {
-        let quit_key_raw = self.bindings.get_shortcut_string(AppAction::Quit);
-        let quit_key = if quit_key_raw.starts_with('<') { quit_key_raw } else { format!("<{}>", quit_key_raw) };
+        let help_key = self.bindings.get_shortcut_string(AppAction::ShowHelpModal);
         let slot_prefix = self
             .engine
             .slots
             .focus_id()
-            .map(|fid| format!(" [{}/{}] ", fid, self.engine.slots.len()))
+            .map(|fid| format!(" [{}/{}]", fid, self.engine.slots.len()))
             .unwrap_or_default();
-        let mut left_sub = format!("{}{} │ ", slot_prefix, quit_key);
+        let mut left_sub = format!("{} [{}] Help │ ", slot_prefix, help_key);
+        if let Some(ref cs) = self.engine.compare_state {
+            if !cs.diffs.is_empty() {
+                let di = cs.active_diff_index.map(|i| i + 1).unwrap_or(layout_consts::FIRST_MATCH_INDEX);
+                left_sub.push_str(&format!("Diff [{}/{}] │ ", di, cs.diffs.len()));
+            }
+        }
         let grep_state = &self.engine.grep_state;
         if let Some(ref err) = grep_state.error {
             left_sub.push_str(&format!("Search: [Error: {}] │ ", err));
@@ -1981,7 +1956,11 @@ impl<'a> MainView<'a> {
             0
         };
 
-        let left_block = format!(" {} ", AppAction::Quit.description().to_uppercase());
+        let left_block = match self.engine.transformer.id() {
+            crate::config::TRANSFORMER_ID_HEX_SYMBOL => " HEX ".to_string(),
+            crate::config::TRANSFORMER_ID_PLAIN_TEXT => " TXT ".to_string(),
+            _ => " VIEW ".to_string(),
+        };
         let left_sub = self.build_footer_left_sub();
         let right_str = self.build_footer_right_str(file_view, footer_width, view_start, view_end, percentage);
 
@@ -2062,7 +2041,7 @@ mod tests {
 
     #[test]
     fn test_ui_app_init() {
-        let config = Config::default();
+        let config = TuiRuntimeConfig::default();
         let engine = FileEngine::new(std::env::temp_dir(), 1024);
         let app = UIApp::new(engine, config, Rect::new(0, 0, 80, 24));
 
@@ -2089,7 +2068,7 @@ mod tests {
 
     #[test]
     fn test_ui_app_open_file() {
-        let config = Config::default();
+        let config = TuiRuntimeConfig::default();
         let engine = FileEngine::new(std::env::temp_dir(), 1024);
         let mut app = UIApp::new(engine, config, Rect::new(0, 0, 80, 24));
 
@@ -2125,7 +2104,7 @@ mod tests {
         let mut engine = FileEngine::new(std::env::temp_dir(), 1024);
         engine.open_file(&path).unwrap();
 
-        let config = Config::default();
+        let config = TuiRuntimeConfig::default();
         let mut app = UIApp::new(engine, config, Rect::new(0, 0, 80, 24));
         app.cached_layout = Some(ViewportLayout {
             header: Rect::default(),
@@ -2216,7 +2195,7 @@ mod tests {
         let mut engine = FileEngine::new(std::env::temp_dir(), 1024);
         engine.open_file(&path).unwrap();
 
-        let config = Config::default();
+        let config = TuiRuntimeConfig::default();
         let mut app = UIApp::new(engine, config, Rect::new(0, 0, 80, 24));
         app.cached_layout = Some(ViewportLayout {
             header: Rect::default(),
@@ -2260,7 +2239,7 @@ mod tests {
 
     #[test]
     fn test_replace_base_layer_signal() {
-        let config = Config::default();
+        let config = TuiRuntimeConfig::default();
         let engine = FileEngine::new(std::env::temp_dir(), 1024);
         let mut app = UIApp::new(engine, config, Rect::new(0, 0, 80, 24));
 
@@ -2312,7 +2291,7 @@ mod tests {
         let mut engine = FileEngine::new(std::env::temp_dir(), 1024);
         engine.open_file(&path).unwrap();
 
-        let config = Config::default();
+        let config = TuiRuntimeConfig::default();
         let mut app = UIApp::new(engine, config, Rect::new(0, 0, 80, 24));
 
         app.dispatch_action(AppAction::Search).unwrap();
@@ -2427,7 +2406,7 @@ mod tests {
         let mut engine = FileEngine::new(std::env::temp_dir(), 40);
         engine.open_file(&path).unwrap();
 
-        let config = Config::default();
+        let config = TuiRuntimeConfig::default();
         let mut app = UIApp::new(engine, config, Rect::new(0, 0, 80, 3));
         app.engine.transform_active_view(16, 1);
 
@@ -2482,7 +2461,7 @@ mod tests {
         let mut engine = FileEngine::new(std::env::temp_dir(), 1024);
         engine.open_file(&path).unwrap();
 
-        let config = Config::default();
+        let config = TuiRuntimeConfig::default();
         let mut app = UIApp::new(engine, config, Rect::new(0, 0, 80, 24));
 
         app.cached_layout = Some(ViewportLayout {
@@ -2580,7 +2559,7 @@ mod tests {
         let mut engine = FileEngine::new(std::env::temp_dir(), 1024);
         engine.open_file(&path).unwrap();
 
-        let config = Config::default();
+        let config = TuiRuntimeConfig::default();
         let mut app = UIApp::new(engine, config, Rect::new(0, 0, 80, 24));
 
         if let AppLayer::View(ref mut lv) = app.layers[0] {
@@ -2651,7 +2630,7 @@ mod tests {
 
         let mut engine = FileEngine::new(std::env::temp_dir(), 1024);
         engine.open_file(&path).unwrap();
-        let config = Config::default();
+        let config = TuiRuntimeConfig::default();
         let mut app = UIApp::new(engine, config, Rect::new(0, 0, 80, 24));
 
         // Phase 1: Handling heavy signal sets EngineStatus::Loading and enqueues pending_signal
@@ -2683,23 +2662,57 @@ mod tests {
 
         let mut engine = FileEngine::new(std::env::temp_dir(), 1024);
         engine.open_file(&path).unwrap();
-        let config = Config::default();
+        let config = TuiRuntimeConfig::default();
         let mut app = UIApp::new(engine, config, Rect::new(0, 0, 80, 24));
 
-        // Switch to plain text layer first
-        app.replace_base_layer(UIApp::create_layer_view_for_mode(ViewMode::PlainText));
-        if let AppLayer::View(ref lv) = app.layers[0] {
-            assert_eq!(lv.component.view_id(), crate::config::TRANSFORMER_ID_PLAIN_TEXT);
+        struct DummyPluginView {
+            kb: ViewKeyBindings,
+        }
+        impl Component for DummyPluginView {
+            fn handle_action(&mut self, _a: &AppAction, _ctx: &mut AppContext) -> crate::Result<bool> {
+                Ok(false)
+            }
+        }
+        impl ViewComponent for DummyPluginView {
+            fn view_id(&self) -> &str { "plugin.dummy_crash" }
+            fn key_bindings(&self) -> &ViewKeyBindings { &self.kb }
+            fn render_data_area(
+                &self,
+                _buf: &mut Buffer,
+                _layout: &ViewportLayout,
+                _engine: &FileEngine,
+                _theme: &Theme,
+            ) {}
+            fn sync_local_cursor(&mut self, _g: u64, _v: u64, _c: usize) {}
+            fn local_cursor_offset(&self, _c: usize) -> usize { 0 }
+            fn as_any(&self) -> &dyn std::any::Any { self }
+            fn as_any_mut(&mut self) -> &mut dyn std::any::Any { self }
         }
 
-        // Simulate plugin error setting EngineStatus::ErrorBanner
-        app.engine.set_status(EngineStatus::ErrorBanner("Plugin crash".to_string()));
-
-        // Render view should detect ErrorBanner and trigger fallback sync to HexViewComponent
+        // 1. Built-in PlainText view must NOT be clobbered by transient ErrorBanner
+        app.replace_base_layer(UIApp::create_layer_view_for_mode(ViewMode::PlainText));
+        app.engine.set_view_mode(ViewMode::PlainText);
+        app.engine.set_status(EngineStatus::ErrorBanner("Open at least two slots".to_string()));
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
-        let mut frame = term.get_frame();
-        app.render_view(&mut frame);
+        {
+            let mut frame = term.get_frame();
+            app.render_view(&mut frame);
+        }
+        if let AppLayer::View(ref lv) = app.layers[0] {
+            assert_eq!(lv.component.view_id(), crate::config::TRANSFORMER_ID_PLAIN_TEXT);
+        } else {
+            panic!("Expected PlainText view to remain active");
+        }
 
+        // 2. Non-builtin plugin view MUST fall back to HexViewComponent on ErrorBanner
+        app.replace_base_layer(AppLayer::View(LayerView::new(Box::new(DummyPluginView {
+            kb: ViewKeyBindings::new("plugin.dummy_crash"),
+        }))));
+        app.engine.set_status(EngineStatus::ErrorBanner("Plugin crash".to_string()));
+        {
+            let mut frame = term.get_frame();
+            app.render_view(&mut frame);
+        }
         if let AppLayer::View(ref lv) = app.layers[0] {
             assert_eq!(lv.component.view_id(), crate::config::TRANSFORMER_ID_HEX_SYMBOL);
         } else {
@@ -2832,7 +2845,7 @@ mod tests {
         assert_eq!(tui_view.local_col, 2);
 
         let engine = FileEngine::new(std::env::temp_dir(), 1024);
-        let mut app = UIApp::new(engine, Config::default(), Rect::new(0, 0, 80, 24));
+        let mut app = UIApp::new(engine, TuiRuntimeConfig::default(), Rect::new(0, 0, 80, 24));
         app.plugin_manager.register_plugin(plugin);
 
         app.handle_signal(AppSignal::SelectView("plugin.tui_test".to_string()), 16, 20).unwrap();

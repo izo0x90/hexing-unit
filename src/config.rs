@@ -18,6 +18,14 @@ pub mod layout_consts {
             + ADDRESS_SEPARATOR_WIDTH_CHAR * (ADDRESS_SECTION_COUNT - 1)
             + BORDER_CHARS_COUNT;
 
+    pub const ADDRESS_WIDE_BREAKPOINT: usize = 80;
+    pub const ADDRESS_MEDIUM_BREAKPOINT: usize = 54;
+    pub const ADDRESS_INNER_RANGE64: usize = 33;
+    pub const ADDRESS_INNER_SINGLE64: usize = 16;
+    pub const ADDRESS_INNER_SINGLE32: usize = 8;
+    pub const ADDRESS_BORDER_OVERHEAD: usize = 2;
+    pub const HEX_MIN_BYTES_CLAMP: usize = 1;
+
     pub const HEX_VIEW_SEPARATOR_WIDTH_CHAR: u16 = 1;
     pub const HEX_VIEW_SECTION_WIDTH_BYTES: u16 = 2;
     pub const HEX_VIEW_SECTION_WIDTH_CHAR: u16 = HEX_VIEW_SECTION_WIDTH_BYTES * CHARS_PER_HEX_BYTE;
@@ -67,13 +75,28 @@ pub mod layout_consts {
     pub const DEFAULT_LAYOUT_ROWS: usize = 24;
     pub const DRAW_ROWS_PADDING: usize = 4;
     pub const UTF8_ENCODE_BUFFER_LEN: usize = 4;
+
+    // Stage 7 TUI overlay & interactive fluency constants
+    pub const HELP_MODAL_WIDTH_PCT: u16 = 80;
+    pub const HELP_MODAL_HEIGHT_PCT: u16 = 80;
+    pub const GOTO_MODAL_WIDTH_PCT: u16 = 56;
+    pub const GOTO_MODAL_HEIGHT_LINES: u16 = 5;
+    pub const WHICH_KEY_BAR_HEIGHT: u16 = 2;
+    pub const SEARCH_POLL_MS: u64 = 30;
+    pub const DEFAULT_TUI_PIN_LENGTH: usize = 4096;
+    pub const TUI_DIFF_MAX_RUNS: usize = 256;
+    pub const TUI_CROSS_SLOT_MAX_MATCHES: usize = 200;
+    pub const PERCENT_SCALE_U64: u64 = 100;
+    pub const HELP_KEY_COL_WIDTH: usize = 12;
+    pub const CENTER_HALF_DIVISOR: u16 = 2;
+    pub const WHICH_KEY_MAX_CONTENT_ROWS: u16 = 5;
+    pub const HELP_MODAL_PAGE_STEP: u16 = 8;
 }
 use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::style::{Color, Style};
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{self, BufRead, BufReader};
+
 use std::path::Path;
 
 pub const HEX_RADIX: u32 = 16;
@@ -98,6 +121,36 @@ pub const DEFAULT_MCP_ROWS: usize = 64;
 pub const MAX_MCP_COLS: usize = 1024;
 pub const MAX_MCP_ROWS: usize = 1024;
 pub const MAX_MCP_VIEWPORT_BYTES: usize = 256 * BYTES_PER_KB as usize;
+pub const DEFAULT_MCP_READ_BYTES: usize = 4 * BYTES_PER_KB as usize;
+pub const DEFAULT_MCP_MAX_READ_BYTES: usize = 64 * BYTES_PER_KB as usize;
+pub const HARD_MAX_MCP_READ_BYTES: usize = 16 * BYTES_PER_MB as usize;
+pub const DEFAULT_WORKSPACE_MAX_ENTRIES: usize = 10_000;
+pub const HARD_MAX_WORKSPACE_ENTRIES: usize = 100_000;
+pub const DEFAULT_WORKSPACE_MAX_DEPTH: usize = 16;
+pub const HARD_MAX_WORKSPACE_DEPTH: usize = 64;
+pub const DEFAULT_MCP_LIST_FILES: usize = 200;
+pub const HARD_MAX_HEX_WIDTH: usize = 256;
+pub const CLI_STREAM_CHUNK_BYTES: usize = 64 * BYTES_PER_KB as usize;
+pub const DEFAULT_CLI_PLUGIN_SLICE_BYTES: usize = BYTES_PER_MB as usize;
+pub const CLI_BATCH_LIMIT: usize = 4096;
+pub const CLI_OUTPUT_INIT_CAP: usize = 512;
+pub const CLI_HEADER_INIT_CAP: usize = 256;
+pub const CLI_FOOTER_INIT_CAP: usize = 768;
+pub const AGENT_HELP_INIT_CAP: usize = 2048;
+pub const MCP_INSTRUCTIONS_INIT_CAP: usize = 1536;
+pub const CLI_ROW_ESTIMATE_BYTES: usize = 64;
+pub const CLI_ADDR_HEX_DIGITS_32: usize = 8;
+pub const CLI_ADDR_HEX_DIGITS_64: usize = 16;
+pub const CLI_HEX_CELL_STRIDE: usize = 3;
+pub const CLI_TOON_ROW_MULT: usize = 4;
+pub const CLI_TOON_ROW_OVERHEAD: usize = 32;
+pub const CLI_ASCII_PRINTABLE_MIN: u8 = 0x20;
+pub const CLI_ASCII_PRINTABLE_MAX: u8 = 0x7e;
+pub const WORKSPACE_BINARY_SNIFF_BYTES: usize = 512;
+pub const ASCII_TAB: u8 = 0x09;
+pub const ASCII_LF: u8 = 0x0a;
+pub const ASCII_CR: u8 = 0x0d;
+pub const WORKSPACE_BINARY_CONTROL_DIVISOR: usize = 3;
 pub const MAX_MCP_LINE_BYTES: usize = 4 * BYTES_PER_MB as usize;
 pub const MAX_MCP_CHANNEL_CAPACITY: usize = 64;
 pub const MAX_MCP_REQUEST_ID_STR_LEN: usize = 256;
@@ -355,6 +408,14 @@ pub enum AppAction {
     PrevSlot,
     ToggleSlotSwitcher,
     CloseSlot,
+    ShowHelpModal,
+    OpenGotoPrompt,
+    TogglePinsPicker,
+    TogglePinRegion,
+    CompareSlots,
+    NextDiff,
+    PrevDiff,
+    CrossSlotSearch,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -394,6 +455,8 @@ impl Default for Theme {
     }
 }
 
+pub const EMBEDDED_DEFAULT_THEME_VIM: &str = include_str!("../assets/shades_of_purple.vim");
+
 impl Theme {
     const HIGHLIGHT_CMD_STR: &'static str = "hi";
 
@@ -407,11 +470,34 @@ impl Theme {
         }
     }
 
-    pub fn from_file<P: AsRef<Path>>(path: P) -> io::Result<Self> {
-        let style_mapping = Self::parse_vim_theme_file(path)?;
+    /// Parses the embedded `assets/shades_of_purple.vim` theme with zero runtime
+    /// filesystem dependency on `./assets/shades_of_purple.vim`.
+    pub fn default_embedded() -> Self {
+        Self::from_str_with_source(EMBEDDED_DEFAULT_THEME_VIM, "<embedded shades_of_purple.vim>")
+            .unwrap_or_default()
+    }
+
+    pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self, String> {
+        let path_ref = path.as_ref();
+        let content = std::fs::read_to_string(path_ref)
+            .map_err(|e| format!("{}: {}", path_ref.display(), e))?;
+        Self::from_str_with_source(&content, &path_ref.display().to_string())
+    }
+
+    pub fn from_str_with_source(content: &str, source_label: &str) -> Result<Self, String> {
+        let style_mapping = Self::parse_vim_theme_str(content, source_label)?;
+        if style_mapping.is_empty() {
+            return Err(format!(
+                "{}: theme file contains no valid 'hi' highlight directives",
+                source_label
+            ));
+        }
 
         let get_color = |group: &str, key: &str| -> Option<Color> {
             let val = style_mapping.get(group)?.get(key)?;
+            if val.eq_ignore_ascii_case("NONE") {
+                return None;
+            }
             std::str::FromStr::from_str(val).ok()
         };
 
@@ -458,31 +544,54 @@ impl Theme {
         })
     }
 
-    fn parse_vim_theme_file<P: AsRef<Path>>(
-        path: P,
-    ) -> io::Result<HashMap<String, HashMap<String, String>>> {
-        let file = File::open(path)?;
-        let lines = io::BufRead::lines(BufReader::new(file));
+    fn parse_vim_theme_str(
+        content: &str,
+        source_label: &str,
+    ) -> Result<HashMap<String, HashMap<String, String>>, String> {
         let mut style_mapping = HashMap::new();
 
-        for line_or_err in lines {
-            let line = line_or_err?;
-            let mut fragments = line.split_whitespace();
-            match fragments.next() {
-                Some(Self::HIGHLIGHT_CMD_STR) => (),
-                _ => continue,
+        for (idx, raw_line) in content.lines().enumerate() {
+            let line_no = idx + 1;
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('"') {
+                continue;
             }
-            let name = match fragments.next() {
-                Some(name) => name,
-                _ => continue,
+            let mut fragments = trimmed.split_whitespace();
+            let Some(cmd) = fragments.next() else {
+                continue;
             };
+            if cmd != Self::HIGHLIGHT_CMD_STR && cmd != "highlight" && cmd != "hi!" {
+                continue;
+            }
+            let Some(name) = fragments.next() else {
+                return Err(format!(
+                    "{}:{}: incomplete highlight directive (missing group name)",
+                    source_label, line_no
+                ));
+            };
+            if matches!(name, "clear" | "link" | "default") {
+                continue;
+            }
 
-            let values: HashMap<String, String> = fragments
-                .filter_map(|token| match token.split_once("=") {
-                    Some((key, value)) => Some((key.to_string(), value.to_string())),
-                    _ => None,
-                })
-                .collect();
+            let mut values = HashMap::new();
+            for token in fragments {
+                let Some((key, value)) = token.split_once('=') else {
+                    return Err(format!(
+                        "{}:{}: invalid highlight attribute '{}' (expected key=value)",
+                        source_label, line_no, token
+                    ));
+                };
+                if matches!(key, "guifg" | "guibg")
+                    && !value.eq_ignore_ascii_case("NONE")
+                    && <Color as std::str::FromStr>::from_str(value).is_err()
+                {
+                    return Err(format!(
+                        "{}:{}: invalid color '{}' for '{}'",
+                        source_label, line_no, value, key
+                    ));
+                }
+                values.insert(key.to_string(), value.to_string());
+            }
 
             style_mapping.insert(name.to_lowercase(), values);
         }
@@ -590,6 +699,14 @@ fn populate_normal_action_keys(
     map.insert((n, vec![(KeyCode::Char('['), KeyModifiers::NONE), (KeyCode::Char('s'), KeyModifiers::NONE)]), AppAction::PrevSlot);
     map.insert((n, vec![(KeyCode::Char('g'), KeyModifiers::NONE), (KeyCode::Char('s'), KeyModifiers::NONE)]), AppAction::ToggleSlotSwitcher);
     map.insert((n, vec![(KeyCode::Char('g'), KeyModifiers::NONE), (KeyCode::Char('x'), KeyModifiers::NONE)]), AppAction::CloseSlot);
+    map.insert((n, vec![(KeyCode::Char('?'), KeyModifiers::NONE)]), AppAction::ShowHelpModal);
+    map.insert((n, vec![(KeyCode::Char(':'), KeyModifiers::NONE)]), AppAction::OpenGotoPrompt);
+    map.insert((n, vec![(KeyCode::Char('m'), KeyModifiers::NONE)]), AppAction::TogglePinRegion);
+    map.insert((n, vec![(KeyCode::Char('g'), KeyModifiers::NONE), (KeyCode::Char('m'), KeyModifiers::NONE)]), AppAction::TogglePinsPicker);
+    map.insert((n, vec![(KeyCode::Char('g'), KeyModifiers::NONE), (KeyCode::Char('d'), KeyModifiers::NONE)]), AppAction::CompareSlots);
+    map.insert((n, vec![(KeyCode::Char(']'), KeyModifiers::NONE), (KeyCode::Char('d'), KeyModifiers::NONE)]), AppAction::NextDiff);
+    map.insert((n, vec![(KeyCode::Char('['), KeyModifiers::NONE), (KeyCode::Char('d'), KeyModifiers::NONE)]), AppAction::PrevDiff);
+    map.insert((n, vec![(KeyCode::Char('g'), KeyModifiers::NONE), (KeyCode::Char('S'), KeyModifiers::SHIFT)]), AppAction::CrossSlotSearch);
 }
 
 #[allow(clippy::type_complexity)]
@@ -613,7 +730,12 @@ impl KeyBindings {
     pub fn normalize_key_event(code: KeyCode, mods: KeyModifiers) -> (KeyCode, KeyModifiers) {
         match code {
             KeyCode::Char(c) => {
-                if c.is_uppercase() {
+                // Non-alphabetic punctuation (e.g. '?', ':', '/') has no case distinction;
+                // strip SHIFT so terminals reporting (Char('?'), SHIFT) match (Char('?'), NONE).
+                let is_case_invariant = c.to_uppercase().eq(c.to_lowercase());
+                if is_case_invariant {
+                    (KeyCode::Char(c), mods - KeyModifiers::SHIFT)
+                } else if c.is_uppercase() {
                     (KeyCode::Char(c), mods | KeyModifiers::SHIFT)
                 } else if mods.contains(KeyModifiers::SHIFT) {
                     let upper = c.to_uppercase().next().unwrap_or(c);
@@ -626,38 +748,56 @@ impl KeyBindings {
         }
     }
 
-    pub fn from_file<P: AsRef<Path>>(path: P) -> io::Result<Self> {
-        let file = File::open(path)?;
-        let reader = BufReader::new(file);
-        let mut bindings = Self::default(); // Start with defaults, override custom ones
+    pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self, String> {
+        let path_ref = path.as_ref();
+        let content = std::fs::read_to_string(path_ref)
+            .map_err(|e| format!("{}: {}", path_ref.display(), e))?;
+        Self::from_str_with_source(&content, &path_ref.display().to_string())
+    }
 
-        for line_result in reader.lines() {
-            let line = line_result?;
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('"') {
-                continue; // Skip empty lines and Vim comments
+    pub fn from_str_with_source(content: &str, source_label: &str) -> Result<Self, String> {
+        let mut bindings = Self::default();
+        let mut remapped_actions = std::collections::HashSet::new();
+
+        for (idx, raw_line) in content.lines().enumerate() {
+            let line_no = idx + 1;
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('"') || trimmed.starts_with('#') {
+                continue;
             }
 
             let fragments: Vec<&str> = trimmed.split_whitespace().collect();
-            if fragments.len() >= 3 {
-                let mode = match fragments[0] {
-                    "nmap" => Some(InputMode::Normal),
-                    "imap" => Some(InputMode::Insert),
-                    "map" => Some(InputMode::Normal),
-                    _ => None,
-                };
-                if let Some(m) = mode {
-                    let key_str = fragments[1];
-                    let action_str = fragments[2];
-
-                    if let (Some(seq), Some(action)) = (
-                        Self::parse_sequence(key_str),
-                        Self::parse_action(action_str),
-                    ) {
-                        bindings.mappings.insert((m, seq), action);
-                    }
-                }
+            if fragments.len() != 3 {
+                return Err(format!(
+                    "{}:{}: expected '<mode> <keys> <action>', got '{}'",
+                    source_label, line_no, trimmed
+                ));
             }
+            let mode = match fragments[0] {
+                "nmap" | "map" => InputMode::Normal,
+                "imap" => InputMode::Insert,
+                other => {
+                    return Err(format!(
+                        "{}:{}: unknown keymap mode '{}' (expected nmap, imap, or map)",
+                        source_label, line_no, other
+                    ));
+                }
+            };
+            let seq = Self::parse_sequence(fragments[1]).ok_or_else(|| {
+                format!(
+                    "{}:{}: invalid key sequence '{}'",
+                    source_label, line_no, fragments[1]
+                )
+            })?;
+            let action = Self::parse_action(fragments[2]).map_err(|e| {
+                format!("{}:{}: {}", source_label, line_no, e)
+            })?;
+            if remapped_actions.insert((mode, action)) {
+                bindings
+                    .mappings
+                    .retain(|(m, _), act| !(*m == mode && *act == action));
+            }
+            bindings.mappings.insert((mode, seq), action);
         }
         Ok(bindings)
     }
@@ -797,51 +937,84 @@ impl KeyBindings {
         }
     }
 
-    /// Maps action strings to our abstract AppAction enum
-    fn parse_action(action: &str) -> Option<AppAction> {
+    /// Maps action strings to our abstract AppAction enum, failing loudly on unknown identifiers.
+    pub fn parse_action(action: &str) -> Result<AppAction, String> {
         match action {
-            "Quit" => Some(AppAction::Quit),
-            "MoveCursorLeft" => Some(AppAction::MoveCursorLeft),
-            "MoveCursorRight" => Some(AppAction::MoveCursorRight),
-            "MoveCursorUp" => Some(AppAction::MoveCursorUp),
-            "MoveCursorDown" => Some(AppAction::MoveCursorDown),
-            "ScrollDownPage" => Some(AppAction::ScrollDownPage),
-            "ScrollUpPage" => Some(AppAction::ScrollUpPage),
-            "ScrollToTop" => Some(AppAction::ScrollToTop),
-            "ScrollToBottom" => Some(AppAction::ScrollToBottom),
-            "ToggleViewMode" => Some(AppAction::ToggleViewMode),
-            "ToggleFuzzyFinder" => Some(AppAction::ToggleFuzzyFinder),
-            "ConfirmSelection" => Some(AppAction::ConfirmSelection),
-            "DismissFinder" => Some(AppAction::DismissFinder),
-            "Search" => Some(AppAction::Search),
-            "NextMatch" => Some(AppAction::NextMatch),
-            "PrevMatch" => Some(AppAction::PrevMatch),
-            "CancelSearch" => Some(AppAction::CancelSearch),
-            "ToggleMatchesPicker" => Some(AppAction::ToggleMatchesPicker),
-            "JumpToBufferTop" => Some(AppAction::JumpToBufferTop),
-            "JumpToBufferBottom" => Some(AppAction::JumpToBufferBottom),
-            "NextSlot" => Some(AppAction::NextSlot),
-            "PrevSlot" => Some(AppAction::PrevSlot),
-            "ToggleSlotSwitcher" => Some(AppAction::ToggleSlotSwitcher),
-            "CloseSlot" => Some(AppAction::CloseSlot),
-            _ => None,
+            "Quit" => Ok(AppAction::Quit),
+            "MoveCursorLeft" => Ok(AppAction::MoveCursorLeft),
+            "MoveCursorRight" => Ok(AppAction::MoveCursorRight),
+            "MoveCursorUp" => Ok(AppAction::MoveCursorUp),
+            "MoveCursorDown" => Ok(AppAction::MoveCursorDown),
+            "ScrollDownPage" => Ok(AppAction::ScrollDownPage),
+            "ScrollUpPage" => Ok(AppAction::ScrollUpPage),
+            "ScrollToTop" => Ok(AppAction::ScrollToTop),
+            "ScrollToBottom" => Ok(AppAction::ScrollToBottom),
+            "ToggleViewMode" => Ok(AppAction::ToggleViewMode),
+            "ToggleFuzzyFinder" => Ok(AppAction::ToggleFuzzyFinder),
+            "ConfirmSelection" => Ok(AppAction::ConfirmSelection),
+            "DismissFinder" => Ok(AppAction::DismissFinder),
+            "Search" => Ok(AppAction::Search),
+            "NextMatch" => Ok(AppAction::NextMatch),
+            "PrevMatch" => Ok(AppAction::PrevMatch),
+            "CancelSearch" => Ok(AppAction::CancelSearch),
+            "ToggleMatchesPicker" => Ok(AppAction::ToggleMatchesPicker),
+            "JumpToBufferTop" => Ok(AppAction::JumpToBufferTop),
+            "JumpToBufferBottom" => Ok(AppAction::JumpToBufferBottom),
+            "NextSlot" => Ok(AppAction::NextSlot),
+            "PrevSlot" => Ok(AppAction::PrevSlot),
+            "ToggleSlotSwitcher" => Ok(AppAction::ToggleSlotSwitcher),
+            "CloseSlot" => Ok(AppAction::CloseSlot),
+            "ShowHelpModal" => Ok(AppAction::ShowHelpModal),
+            "OpenGotoPrompt" => Ok(AppAction::OpenGotoPrompt),
+            "TogglePinsPicker" => Ok(AppAction::TogglePinsPicker),
+            "TogglePinRegion" => Ok(AppAction::TogglePinRegion),
+            "CompareSlots" => Ok(AppAction::CompareSlots),
+            "NextDiff" => Ok(AppAction::NextDiff),
+            "PrevDiff" => Ok(AppAction::PrevDiff),
+            "CrossSlotSearch" => Ok(AppAction::CrossSlotSearch),
+            _ => Err(format!("unknown keymap action '{}'", action)),
         }
     }
 
-    /// Returns the human-readable shortcut string bound to an action,
-    /// formatted strictly in standard Vimrc notation (e.g., "<C-d>", "<S-g>", "q").
+    /// Returns the deterministic human-readable shortcut string bound to an action,
+    /// preferring Normal mode and shorter canonical key labels (e.g. `"h"` over `"Left"`).
     pub fn get_shortcut_string(&self, action: AppAction) -> String {
-        for ((mode, seq), act) in &self.mappings {
-            if *act == action && *mode == InputMode::Normal {
-                return Self::format_sequence_vim(seq);
-            }
+        self.mappings
+            .iter()
+            .filter(|(_, act)| **act == action)
+            .map(|((mode, seq), _)| {
+                let label = Self::format_sequence_vim(seq);
+                (*mode != InputMode::Normal, seq.len(), label.len(), label)
+            })
+            .min()
+            .map(|(_, _, _, label)| label)
+            .unwrap_or_else(|| "Unbound".to_string())
+    }
+
+    /// Formats a key sequence in human-readable Vim notation (e.g., `"g"`, `"<C-p>"`).
+    pub fn format_sequence_label(seq: &[(KeyCode, KeyModifiers)]) -> String {
+        Self::format_sequence_vim(seq)
+    }
+
+    /// Returns all sorted `(remaining_keys, action)` continuations for a pending chord prefix.
+    pub fn continuations_for_prefix(
+        &self,
+        mode: InputMode,
+        prefix: &[(KeyCode, KeyModifiers)],
+    ) -> Vec<(String, AppAction)> {
+        if prefix.is_empty() {
+            return Vec::new();
         }
-        for ((_, seq), act) in &self.mappings {
-            if *act == action {
-                return Self::format_sequence_vim(seq);
-            }
-        }
-        "Unbound".to_string()
+        let mut items: Vec<(String, AppAction)> = self
+            .mappings
+            .iter()
+            .filter(|((m, seq), _)| {
+                *m == mode && seq.len() > prefix.len() && seq[..prefix.len()] == *prefix
+            })
+            .map(|((_, seq), &act)| (Self::format_sequence_vim(&seq[prefix.len()..]), act))
+            .collect();
+        items.sort_by(|a, b| a.0.cmp(&b.0));
+        items
     }
 
     fn format_sequence_vim(seq: &[(KeyCode, KeyModifiers)]) -> String {
@@ -929,6 +1102,14 @@ impl AppAction {
             AppAction::PrevSlot => "Switch to Previous Open Slot",
             AppAction::ToggleSlotSwitcher => "Open Slot Switcher",
             AppAction::CloseSlot => "Close Active Slot",
+            AppAction::ShowHelpModal => "Toggle Help Modal",
+            AppAction::OpenGotoPrompt => "Goto Offset Prompt",
+            AppAction::TogglePinsPicker => "Open Pinned Regions Picker",
+            AppAction::TogglePinRegion => "Pin / Unpin Region at Cursor",
+            AppAction::CompareSlots => "Compare Open Slots (Diff)",
+            AppAction::NextDiff => "Jump to Next Diff",
+            AppAction::PrevDiff => "Jump to Previous Diff",
+            AppAction::CrossSlotSearch => "Cross-Slot Search",
         }
     }
 }
@@ -946,29 +1127,36 @@ pub struct GrepSearchState {
 }
 
 #[derive(Debug, Clone)]
-pub struct Config {
+pub struct TuiRuntimeConfig {
+    pub app: crate::app_config::AppConfig,
     pub theme: Theme,
     pub bindings: KeyBindings,
     pub picker: PickerConfig,
 }
 
-impl Default for Config {
+impl Default for TuiRuntimeConfig {
     fn default() -> Self {
+        let app = crate::app_config::AppConfig::default();
+        let picker = app.to_picker_config();
         Self {
-            theme: Theme::default(),
+            app,
+            theme: Theme::default_embedded(),
             bindings: KeyBindings::default(),
-            picker: PickerConfig::default(),
+            picker,
         }
     }
 }
 
-impl Config {
-    pub fn load<P: AsRef<Path>>(theme_path: P) -> Result<Self, crate::Error> {
-        let theme = Theme::from_file(theme_path)?;
+impl TuiRuntimeConfig {
+    pub fn from_app_config(app: crate::app_config::AppConfig) -> Result<Self, crate::app_config::ConfigError> {
+        let theme = app.load_theme()?;
+        let bindings = app.load_keybindings()?;
+        let picker = app.to_picker_config();
         Ok(Self {
+            app,
             theme,
-            bindings: KeyBindings::default(),
-            picker: PickerConfig::default(),
+            bindings,
+            picker,
         })
     }
 }

@@ -78,6 +78,17 @@ pub enum EngineSignal {
     CancelSearch,
 }
 
+/// Bounded raw byte slice returned by [`FileEngine::read_slot_slice`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotSliceRead {
+    pub slot_id: SlotId,
+    pub offset: u64,
+    pub bytes: Vec<u8>,
+    pub file_size: u64,
+    pub stale: bool,
+    pub eof: bool,
+}
+
 pub struct FileEngine {
     pub workspace_root: PathBuf,
     canonical_workspace_root: Option<PathBuf>,
@@ -87,6 +98,7 @@ pub struct FileEngine {
     pub backing_config: BackingConfig,
 
     pub view_mode: ViewMode,
+    pub hex_width_mode: crate::app_config::HexWidthMode,
     pub transformer: Box<dyn ViewTransformer + Send + Sync>,
     pub cursor_offset: u64,
     last_render_dims: (usize, usize),
@@ -99,9 +111,8 @@ pub struct FileEngine {
     pub grep_thread: Option<JoinHandle<()>>,
     pub compare_state: Option<CompareState>,
 
-    // Scanners
-    pub shared_picker: fff_search::SharedFilePicker,
-    pub shared_frecency: fff_search::SharedFrecency,
+    // Workspace walker (replaces fff_search)
+    pub workspace_walker: crate::workspace_walk::WorkspaceWalker,
 }
 
 impl Drop for FileEngine {
@@ -111,18 +122,58 @@ impl Drop for FileEngine {
 }
 
 impl FileEngine {
+    pub fn with_config(
+        workspace_root: PathBuf,
+        app_config: &crate::app_config::AppConfig,
+    ) -> Self {
+        let canonical_workspace_root = std::fs::canonicalize(&workspace_root).ok();
+        let workspace_walker = crate::workspace_walk::WorkspaceWalker::new(
+            workspace_root.clone(),
+            app_config.workspace.clone(),
+        );
+
+        let backing_config = BackingConfig {
+            heap_snapshot_threshold: app_config.backing.mmap_min_bytes,
+            max_memory_bytes: Some(app_config.backing.max_ram_budget_bytes),
+            ..BackingConfig::default()
+        };
+        let retained_capacity =
+            usize::try_from(app_config.backing.max_ram_budget_bytes).unwrap_or(usize::MAX);
+        let mut slots = SlotManager::new(
+            DEFAULT_MAX_OPEN_SLOTS,
+            backing_config.effective_memory_budget(),
+        );
+        slots.set_auto_budget(false);
+        slots.hex_width_mode = app_config.tui.hex_width_mode;
+
+        Self {
+            workspace_root,
+            canonical_workspace_root,
+            enforce_workspace_boundary: true,
+            slots,
+            retained_capacity,
+            backing_config,
+            view_mode: ViewMode::Hex,
+            hex_width_mode: app_config.tui.hex_width_mode,
+            transformer: Box::new(HexSymbolTransformer::with_width_mode(app_config.tui.hex_width_mode)),
+            cursor_offset: 0,
+            last_render_dims: (0, 0),
+            is_dirty: true,
+            status: EngineStatus::Ready,
+            grep_state: GrepSearchState::default(),
+            grep_receiver: None,
+            grep_thread: None,
+            compare_state: None,
+            workspace_walker,
+        }
+    }
+
     pub fn new(workspace_root: PathBuf, retained_capacity: usize) -> Self {
         let canonical_workspace_root = std::fs::canonicalize(&workspace_root).ok();
-        let opts = fff_search::FilePickerOptions {
-            base_path: workspace_root.to_string_lossy().into_owned(),
-            ..Default::default()
-        };
-        let shared_picker = fff_search::SharedFilePicker::default();
-        let shared_frecency = fff_search::SharedFrecency::default();
-        if let Ok(mut picker_guard) = shared_picker.write() {
-            *picker_guard = fff_search::FilePicker::new(opts).ok();
-        }
-        let _ = shared_picker.trigger_full_rescan_async(&shared_frecency);
+        let workspace_walker = crate::workspace_walk::WorkspaceWalker::new(
+            workspace_root.clone(),
+            crate::app_config::WorkspaceConfig::default(),
+        );
 
         let backing_config = BackingConfig {
             max_memory_bytes: (retained_capacity > 0).then_some(retained_capacity as u64),
@@ -142,6 +193,7 @@ impl FileEngine {
             retained_capacity,
             backing_config,
             view_mode: ViewMode::Hex,
+            hex_width_mode: crate::app_config::HexWidthMode::default(),
             transformer: Box::new(HexSymbolTransformer::new()),
             cursor_offset: 0,
             last_render_dims: (0, 0),
@@ -151,8 +203,7 @@ impl FileEngine {
             grep_receiver: None,
             grep_thread: None,
             compare_state: None,
-            shared_picker,
-            shared_frecency,
+            workspace_walker,
         }
     }
 
@@ -237,7 +288,7 @@ impl FileEngine {
             return;
         };
         let placeholder: Box<dyn ViewTransformer + Send + Sync> =
-            Box::new(HexSymbolTransformer::new());
+            Box::new(HexSymbolTransformer::with_width_mode(self.hex_width_mode));
         let live_transformer = std::mem::replace(&mut self.transformer, placeholder);
         let live_grep = std::mem::take(&mut self.grep_state);
         let cursor = self.cursor_offset;
@@ -266,7 +317,7 @@ impl FileEngine {
         self.view_mode = slot.view_mode;
         self.grep_state = std::mem::take(&mut slot.grep_state);
         let restored = slot.transformer.take().unwrap_or_else(|| match slot.view_mode {
-            ViewMode::Hex => Box::new(HexSymbolTransformer::new()),
+            ViewMode::Hex => Box::new(HexSymbolTransformer::with_width_mode(self.hex_width_mode)),
             ViewMode::PlainText => Box::new(PlainTextTransformer::new()),
         });
         slot.view_id = restored.id().to_string();
@@ -433,7 +484,8 @@ impl FileEngine {
         Ok(next_focus)
     }
 
-    /// Navigates the Focus Slot or an Ambient Slot to `target_offset` without disturbing Focus.
+    /// Navigates the Focus Slot or an Ambient Slot to `target_offset` with unified
+    /// clamp, row-alignment, viewport re-anchoring, and dirty-state semantics.
     pub fn navigate_slot_offset(
         &mut self,
         slot_id: Option<SlotId>,
@@ -442,17 +494,8 @@ impl FileEngine {
         rows: usize,
     ) -> Result<(u64, u64, bool)> {
         let is_focus = slot_id.is_none() || slot_id == self.slots.focus_id();
-        if is_focus {
-            let slot = self.slots.focus_slot_mut().ok_or(Error::NoFileDataLoaded)?;
-            let _ = slot.check_freshness();
-            let file_len = slot.file_size();
-            self.handle_jump_signal(target_offset, cols, rows)?;
-            if let Some(focus_slot) = self.slots.focus_slot_mut() {
-                focus_slot.cursor_offset = self.cursor_offset;
-            }
-            return Ok((self.cursor_offset, file_len, self.cursor_offset != target_offset));
-        }
-
+        let eff_cols = cols.max(1);
+        let eff_rows = rows.max(1);
         let slot = self.slots.resolve_target_mut(slot_id)?;
         let _ = slot.check_freshness();
         let file_len = slot.file_size();
@@ -461,42 +504,22 @@ impl FileEngine {
         } else {
             0
         };
-        let aligned = slot
-            .ensure_transformer()
-            .align_to_row_start(clamped, cols);
-        slot.sync_viewport_to(aligned, cols, rows)?;
+        let aligned = if is_focus {
+            self.transformer.align_to_row_start(clamped, eff_cols)
+        } else {
+            slot.ensure_transformer_with_width_mode(self.hex_width_mode).align_to_row_start(clamped, eff_cols)
+        };
+        slot.sync_viewport_to(aligned, eff_cols, eff_rows)?;
         slot.cursor_offset = clamped;
-        Ok((clamped, file_len, clamped != target_offset))
-    }
-
-    /// Renders a TOON viewport for either the Focus Slot or an Ambient Slot in isolation.
-    pub fn render_slot_agent_view(
-        &mut self,
-        slot_id: Option<SlotId>,
-        cols: usize,
-        rows: usize,
-    ) -> Result<(String, String, bool)> {
-        let is_focus = slot_id.is_none() || slot_id == self.slots.focus_id();
         if is_focus {
-            let stale = {
-                let slot = self.slots.focus_slot_mut().ok_or(Error::NoFileDataLoaded)?;
-                let _ = slot.check_freshness();
-                slot.stale
-            };
-            self.transform_active_view(cols, rows);
-            return Ok((
-                self.transformer.id().to_string(),
-                self.active_agent_representation().to_string(),
-                stale,
-            ));
+            self.cursor_offset = clamped;
+            self.last_render_dims = (eff_cols, eff_rows);
+            self.is_dirty = true;
+            if matches!(self.status, EngineStatus::ErrorBanner(_)) {
+                self.status = EngineStatus::Ready;
+            }
         }
-
-        let slot = self.slots.resolve_target_mut(slot_id)?;
-        let _ = slot.check_freshness();
-        let stale = slot.stale;
-        let view_id = slot.view_id.clone();
-        let body = slot.transform_ambient_view(cols, rows)?.to_string();
-        Ok((view_id, body, stale))
+        Ok((clamped, file_len, clamped != target_offset))
     }
 
     /// Guards the target slot's backing against external truncation (`SIGBUS`) and ensures
@@ -560,7 +583,7 @@ impl FileEngine {
             return;
         }
         let transformer: Box<dyn ViewTransformer + Send + Sync> = match mode {
-            ViewMode::Hex => Box::new(HexSymbolTransformer::new()),
+            ViewMode::Hex => Box::new(HexSymbolTransformer::with_width_mode(self.hex_width_mode)),
             ViewMode::PlainText => Box::new(PlainTextTransformer::new()),
         };
         self.set_transformer(transformer);
@@ -614,9 +637,10 @@ impl FileEngine {
         let start_offset = slot.view.viewport_start_offset();
         if self.is_dirty || self.transformer.line_count() == 0 {
             let bytes = slot.active_viewport_bytes();
-            if let Err(e) = self.transformer.transform(
+            if let Err(e) = self.transformer.transform_bounded(
                 bytes,
                 cols,
+                rows,
                 start_offset,
                 self.cursor_offset,
                 &self.grep_state.matches,

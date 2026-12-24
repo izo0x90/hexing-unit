@@ -5,6 +5,8 @@
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
+use unicode_width::UnicodeWidthChar;
+use crate::app_config::HexWidthMode;
 use crate::buffered_file::{special_chars, ByteCategory};
 use ratatui::style::Style;
 use crate::config::{
@@ -67,6 +69,82 @@ pub struct SpanDescriptor {
     pub end: usize,
 }
 
+/// Adaptive address column format chosen from available terminal width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddressFormat {
+    /// Full 64-bit start-end range (`0000000000000000-000000000000000f`, 33 inner chars).
+    Range64,
+    /// Single 64-bit row start address (`0000000000000000`, 16 inner chars) for 54..79 col terminals.
+    Single64,
+    /// Compact 32-bit+ row start address (`00000000`, 8 inner chars) for ultra-narrow terminals.
+    Single32,
+}
+
+/// Single-source-of-truth address column layout shared by width math, pane constraints, and formatting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AddressLayout {
+    pub format: AddressFormat,
+    pub inner_width: usize,
+    pub outer_width: usize,
+}
+
+impl AddressLayout {
+    pub const FULL_RANGE_64: Self = Self {
+        format: AddressFormat::Range64,
+        inner_width: crate::config::layout_consts::ADDRESS_INNER_RANGE64,
+        outer_width: crate::config::layout_consts::ADDRESS_INNER_RANGE64
+            + crate::config::layout_consts::ADDRESS_BORDER_OVERHEAD,
+    };
+
+    pub const SINGLE_64: Self = Self {
+        format: AddressFormat::Single64,
+        inner_width: crate::config::layout_consts::ADDRESS_INNER_SINGLE64,
+        outer_width: crate::config::layout_consts::ADDRESS_INNER_SINGLE64
+            + crate::config::layout_consts::ADDRESS_BORDER_OVERHEAD,
+    };
+
+    pub const SINGLE_32: Self = Self {
+        format: AddressFormat::Single32,
+        inner_width: crate::config::layout_consts::ADDRESS_INNER_SINGLE32,
+        outer_width: crate::config::layout_consts::ADDRESS_INNER_SINGLE32
+            + crate::config::layout_consts::ADDRESS_BORDER_OVERHEAD,
+    };
+
+    /// Selects the widest address column layout that preserves readable hex + symbol panes.
+    pub fn for_width(avail_width: usize) -> Self {
+        use crate::config::layout_consts::{ADDRESS_MEDIUM_BREAKPOINT, ADDRESS_WIDE_BREAKPOINT};
+        if avail_width >= ADDRESS_WIDE_BREAKPOINT {
+            Self::FULL_RANGE_64
+        } else if avail_width >= ADDRESS_MEDIUM_BREAKPOINT {
+            Self::SINGLE_64
+        } else {
+            Self::SINGLE_32
+        }
+    }
+
+    /// Formats one row address cell according to this layout.
+    pub fn format_row(self, out: &mut String, abs_start: u64, row_len: usize) {
+        match self.format {
+            AddressFormat::Range64 => {
+                let abs_end = abs_start.saturating_add(row_len as u64).saturating_sub(1);
+                let _ = write!(
+                    out,
+                    "{:016x}{}{:016x}",
+                    abs_start,
+                    crate::config::layout_consts::HEX_SECTION_SEPARATOR,
+                    abs_end
+                );
+            }
+            AddressFormat::Single64 => {
+                let _ = write!(out, "{:016x}", abs_start);
+            }
+            AddressFormat::Single32 => {
+                let _ = write!(out, "{:08x}", abs_start as u32);
+            }
+        }
+    }
+}
+
 /// Abstract interface for pluggable visualizers that format raw viewport bytes
 /// into pre-styled column-based spans and lines in a single pass, producing reciprocal
 /// outputs for human operators (TUI lines) and AI agents (BAML-TOON serialization).
@@ -94,6 +172,14 @@ pub trait ViewTransformer: Send + Sync {
             .map(|p| (p.worst_case_chars_per_row)(cols))
             .collect()
     }
+
+    /// Calculates pane inner widths aware of the available terminal width (for adaptive headers).
+    fn pane_widths_for_width(&self, cols: usize, _total_char_width: usize) -> Vec<usize> {
+        self.pane_widths(cols)
+    }
+
+    /// Configures width-dependent internal formatting (such as adaptive address column widths).
+    fn configure_for_width(&mut self, _total_char_width: usize) {}
 
     /// Given a target file byte offset and column count, returns the exact byte
     /// offset where the containing display row/record starts.
@@ -124,6 +210,20 @@ pub trait ViewTransformer: Send + Sync {
         matches: &[crate::buffered_file::GrepMatch],
         active_match_idx: Option<usize>,
     ) -> crate::Result<()>;
+
+    /// Row-bounded transform variant (used by renderers to avoid scanning unbounded lines).
+    fn transform_bounded(
+        &mut self,
+        bytes: &[u8],
+        cols: usize,
+        _max_rows: usize,
+        start_offset: u64,
+        cursor_offset: u64,
+        matches: &[crate::buffered_file::GrepMatch],
+        active_match_idx: Option<usize>,
+    ) -> crate::Result<()> {
+        self.transform(bytes, cols, start_offset, cursor_offset, matches, active_match_idx)
+    }
 
     /// Returns the total line count generated by the last transform pass.
     fn line_count(&self) -> usize;
@@ -167,6 +267,10 @@ pub trait ViewTransformer: Send + Sync {
 pub struct HexSymbolTransformer {
     /// Ordered active panes (Address, Hex, Symbol) defining column order.
     pub panes: Vec<PaneMetadata>,
+    /// Bytes-per-row sizing strategy (`Pow2`, `Auto`, or `Fixed(n)`).
+    pub width_mode: HexWidthMode,
+    /// Adaptive address column layout matching available terminal width.
+    pub address_layout: AddressLayout,
     /// Number of printable lines populated in the last `transform` pass.
     pub visible_rows: usize,
     /// Persistent flat buffer holding formatted address labels.
@@ -219,6 +323,10 @@ fn get_control_replacement(ch: char) -> &'static str {
         } else {
             special_chars::OTHER
         }
+    } else if crate::buffered_file::is_bidi_or_zero_width(ch)
+        || UnicodeWidthChar::width(ch) == Some(0)
+    {
+        special_chars::OTHER
     } else {
         ""
     }
@@ -262,6 +370,8 @@ impl HexSymbolTransformer {
 
         HexSymbolTransformer {
             panes: vec![address_pane, hex_pane, symbol_pane],
+            width_mode: HexWidthMode::default(),
+            address_layout: AddressLayout::FULL_RANGE_64,
             visible_rows: 0,
             address_buffer: String::new(),
             hex_buffer: String::new(),
@@ -274,6 +384,16 @@ impl HexSymbolTransformer {
             hex_line_span_ranges: Vec::new(),
             str_line_span_ranges: Vec::new(),
         }
+    }
+
+    pub fn with_width_mode(width_mode: HexWidthMode) -> Self {
+        let mut transformer = Self::new();
+        transformer.width_mode = width_mode;
+        transformer
+    }
+
+    pub fn set_width_mode(&mut self, width_mode: HexWidthMode) {
+        self.width_mode = width_mode;
     }
 
     /// Clears all internal persistent buffers and descriptor vectors.
@@ -406,13 +526,8 @@ impl HexSymbolTransformer {
         let row_len = row_end_byte - row_start_byte;
 
         let addr_lo = self.address_buffer.len();
-        let _ = write!(
-            self.address_buffer,
-            "{:016x}{}{:016x}",
-            abs_start,
-            crate::config::layout_consts::HEX_SECTION_SEPARATOR,
-            abs_start.saturating_add(row_len as u64).saturating_sub(1)
-        );
+        self.address_layout
+            .format_row(&mut self.address_buffer, abs_start, row_len);
         let addr_hi = self.address_buffer.len();
 
         let addr_desc_start = self.address_span_descriptors.len();
@@ -523,6 +638,9 @@ impl HexSymbolTransformer {
                         SpanToken::SpecialChar(SpecialCharKind::Other)
                     }
                 }
+                None if UnicodeWidthChar::width(ch) != Some(1) => {
+                    SpanToken::SpecialChar(SpecialCharKind::Other)
+                }
                 None => SpanToken::Byte(cat),
             };
             (hex_tok, str_tok)
@@ -553,7 +671,8 @@ impl HexSymbolTransformer {
         let str_b_start = self.str_esc_buffer.len();
         match get_special_char_replacement(ch) {
             Some(rep) => self.str_esc_buffer.push_str(rep),
-            None => self.str_esc_buffer.push(ch),
+            None if UnicodeWidthChar::width(ch) == Some(1) => self.str_esc_buffer.push(ch),
+            None => self.str_esc_buffer.push_str(special_chars::OTHER),
         }
         let str_b_end = self.str_esc_buffer.len();
 
@@ -652,10 +771,26 @@ impl HexSymbolTransformer {
     }
 }
 
+fn hex_pane_inner_width(cols: usize, step: usize) -> usize {
+    let hex_sections = cols.div_ceil(step);
+    let hex_separators = hex_sections.saturating_sub(1);
+    (cols * crate::config::layout_consts::HEX_BYTE_STR_STRIDE)
+        + cols.saturating_sub(1)
+        + hex_separators
+}
+
+fn hex_data_outer_width(cols: usize, step: usize) -> usize {
+    let hex_outer = hex_pane_inner_width(cols, step) + 1;
+    let symbol_outer = cols + 1;
+    hex_outer + symbol_outer
+}
+
 impl ViewTransformer for HexSymbolTransformer {
     fn clone_box(&self) -> Box<dyn ViewTransformer + 'static> {
         Box::new(HexSymbolTransformer {
             panes: self.panes.clone(),
+            width_mode: self.width_mode,
+            address_layout: self.address_layout,
             visible_rows: 0,
             address_buffer: String::with_capacity(self.address_buffer.capacity()),
             hex_buffer: String::with_capacity(self.hex_buffer.capacity()),
@@ -678,46 +813,71 @@ impl ViewTransformer for HexSymbolTransformer {
         &self.panes
     }
 
+    fn configure_for_width(&mut self, total_char_width: usize) {
+        self.address_layout = AddressLayout::for_width(total_char_width);
+    }
+
     fn calculate_cols(&self, total_char_width: usize) -> usize {
         if total_char_width == 0 {
             return 0;
         }
-        let address_total = crate::config::layout_consts::ADDRESS_WIDTH_CHAR as usize;
-        let available_data_width = total_char_width.saturating_sub(address_total);
-
-        let step = (crate::config::layout_consts::HEX_VIEW_SECTION_WIDTH_BYTES as usize).max(1);
-        let min_bytes = crate::config::layout_consts::MIN_BYTES_PER_LINE.max(step);
-
-        let mut bytes_per_line = min_bytes;
-        let mut candidate = min_bytes;
-
-        while candidate <= crate::config::layout_consts::MAX_CANDIDATE_BYTES_PER_LINE {
-            let hex_sections = candidate.div_ceil(step);
-            let hex_separators = hex_sections.saturating_sub(1);
-            let hex_inner = (candidate * 2) + candidate.saturating_sub(1) + hex_separators;
-            let hex_outer = hex_inner + 1;
-            let symbol_outer = candidate + 1;
-
-            if hex_outer + symbol_outer <= available_data_width {
-                bytes_per_line = candidate;
-                candidate += step;
-            } else {
-                break;
-            }
+        let max_bytes = crate::config::HARD_MAX_HEX_WIDTH;
+        let min_clamp = crate::config::layout_consts::HEX_MIN_BYTES_CLAMP;
+        if let HexWidthMode::Fixed(n) = self.width_mode {
+            return n.clamp(min_clamp, max_bytes);
         }
 
-        bytes_per_line
+        let addr_layout = AddressLayout::for_width(total_char_width);
+        let available = total_char_width.saturating_sub(addr_layout.outer_width);
+        let step = (crate::config::layout_consts::HEX_VIEW_SECTION_WIDTH_BYTES as usize).max(1);
+
+        match self.width_mode {
+            HexWidthMode::Pow2 => {
+                let mut best = min_clamp;
+                let mut candidate = min_clamp;
+                while candidate <= max_bytes {
+                    if hex_data_outer_width(candidate, step) <= available {
+                        best = candidate;
+                    } else {
+                        break;
+                    }
+                    candidate = candidate.saturating_mul(2);
+                }
+                best
+            }
+            HexWidthMode::Auto => {
+                let mut best = min_clamp;
+                let mut candidate = step;
+                while candidate <= max_bytes {
+                    if hex_data_outer_width(candidate, step) <= available {
+                        best = candidate;
+                        candidate += step;
+                    } else {
+                        break;
+                    }
+                }
+                best
+            }
+            HexWidthMode::Fixed(n) => n.clamp(min_clamp, max_bytes),
+        }
     }
 
     fn pane_widths(&self, cols: usize) -> Vec<usize> {
+        let addr_w = self.address_layout.inner_width;
         if cols == 0 {
-            return vec![33, 0, 0];
+            return vec![addr_w, 0, 0];
         }
         let step = (crate::config::layout_consts::HEX_VIEW_SECTION_WIDTH_BYTES as usize).max(1);
-        let hex_sections = cols.div_ceil(step);
-        let hex_separators = hex_sections.saturating_sub(1);
-        let hex_inner = (cols * 2) + cols.saturating_sub(1) + hex_separators;
-        vec![33, hex_inner, cols]
+        vec![addr_w, hex_pane_inner_width(cols, step), cols]
+    }
+
+    fn pane_widths_for_width(&self, cols: usize, total_char_width: usize) -> Vec<usize> {
+        let addr_w = AddressLayout::for_width(total_char_width).inner_width;
+        if cols == 0 {
+            return vec![addr_w, 0, 0];
+        }
+        let step = (crate::config::layout_consts::HEX_VIEW_SECTION_WIDTH_BYTES as usize).max(1);
+        vec![addr_w, hex_pane_inner_width(cols, step), cols]
     }
 
     fn transform(
@@ -752,6 +912,28 @@ impl ViewTransformer for HexSymbolTransformer {
         );
 
         Ok(())
+    }
+
+    fn transform_bounded(
+        &mut self,
+        bytes: &[u8],
+        cols: usize,
+        max_rows: usize,
+        start_offset: u64,
+        cursor_offset: u64,
+        matches: &[crate::buffered_file::GrepMatch],
+        active_match_idx: Option<usize>,
+    ) -> crate::Result<()> {
+        let cap = cols.saturating_mul(max_rows);
+        let bounded = &bytes[..bytes.len().min(cap)];
+        self.transform(
+            bounded,
+            cols,
+            start_offset,
+            cursor_offset,
+            matches,
+            active_match_idx,
+        )
     }
 
     fn line_count(&self) -> usize {
@@ -903,32 +1085,98 @@ impl PlainTextTransformer {
         );
     }
 
-    fn compute_segments(&mut self, bytes: &[u8], cols: usize) {
+    /// Transforms at most `max_lines` wrapped plain-text rows from `bytes` without
+    /// scanning unbounded trailing lines (prevents OOM/latency spikes on newline-dense files).
+    pub fn transform_bounded_lines(
+        &mut self,
+        bytes: &[u8],
+        cols: usize,
+        max_lines: usize,
+        start_offset: u64,
+        cursor_offset: u64,
+        matches: &[crate::buffered_file::GrepMatch],
+        active_match_idx: Option<usize>,
+    ) -> crate::Result<()> {
+        if cols == 0 || max_lines == 0 || bytes.is_empty() {
+            self.clear_all();
+            return Ok(());
+        }
+        self.clear_all();
+        let consumed_end = self.compute_segments_bounded(bytes, cols, Some(max_lines));
+        let visible_rows = self.segments.len();
+        self.visible_rows = visible_rows;
+
+        let slice = &bytes[..consumed_end];
+        self.reserve_plain_text_capacities(slice.len(), cols, visible_rows);
+        self.write_plain_text_baml_header(
+            slice.len(),
+            start_offset,
+            cursor_offset,
+            matches,
+            active_match_idx,
+        );
+        self.process_plain_text_rows(
+            slice,
+            cols,
+            start_offset,
+            cursor_offset,
+            matches,
+            active_match_idx,
+        );
+        Ok(())
+    }
+
+    fn display_width_at_offset(remaining: &[u8]) -> (usize, usize) {
+        let (ch, ch_len) = decode_utf8_char(remaining);
+        let width = if !get_control_replacement(ch).is_empty() {
+            1
+        } else {
+            UnicodeWidthChar::width(ch).unwrap_or(1).max(1)
+        };
+        (ch_len, width)
+    }
+
+    fn compute_segments_bounded(
+        &mut self,
+        bytes: &[u8],
+        cols: usize,
+        max_lines: Option<usize>,
+    ) -> usize {
         let mut segment_start = 0;
-        let mut char_count = 0;
+        let mut col_width = 0;
         let mut just_wrapped = false;
         let mut current_byte_idx = 0;
 
         while current_byte_idx < bytes.len() {
+            if max_lines.is_some_and(|limit| self.segments.len() >= limit) {
+                return current_byte_idx;
+            }
             if bytes[current_byte_idx] == b'\n' {
                 if !just_wrapped {
                     self.segments.push((segment_start, current_byte_idx));
                 }
                 segment_start = current_byte_idx + 1;
-                char_count = 0;
+                col_width = 0;
                 just_wrapped = false;
                 current_byte_idx += 1;
                 continue;
             }
 
-            let ch_len = Self::char_len_at_offset(&bytes[current_byte_idx..]);
-            char_count += 1;
+            let (ch_len, ch_w) = Self::display_width_at_offset(&bytes[current_byte_idx..]);
+            if cols > 0 && col_width > 0 && col_width + ch_w > cols {
+                self.segments.push((segment_start, current_byte_idx));
+                segment_start = current_byte_idx;
+                col_width = 0;
+                just_wrapped = true;
+                continue;
+            }
 
-            if cols > 0 && char_count == cols {
+            col_width += ch_w;
+            if cols > 0 && col_width >= cols {
                 self.segments.push((segment_start, current_byte_idx + ch_len));
                 current_byte_idx += ch_len;
                 segment_start = current_byte_idx;
-                char_count = 0;
+                col_width = 0;
                 just_wrapped = true;
             } else {
                 current_byte_idx += ch_len;
@@ -936,25 +1184,14 @@ impl PlainTextTransformer {
             }
         }
 
-        if segment_start < bytes.len()
-            || (segment_start == bytes.len() && bytes.last().copied() == Some(b'\n'))
+        let under_limit = max_lines.is_none_or(|limit| self.segments.len() < limit);
+        if under_limit
+            && (segment_start < bytes.len()
+                || (segment_start == bytes.len() && bytes.last().copied() == Some(b'\n')))
         {
             self.segments.push((segment_start, bytes.len()));
         }
-    }
-
-    fn char_len_at_offset(remaining: &[u8]) -> usize {
-        let max_len = std::cmp::min(crate::config::HEX_ESCAPE_BYTE_LEN, remaining.len());
-        for len in (1..=max_len).rev() {
-            if let Ok(s) = std::str::from_utf8(&remaining[..len]) {
-                if let Some(c) = s.chars().next() {
-                    if c.len_utf8() == len {
-                        return len;
-                    }
-                }
-            }
-        }
-        1
+        bytes.len()
     }
 
     fn reserve_plain_text_capacities(&mut self, bytes_len: usize, cols: usize, visible_rows: usize) {
@@ -1047,11 +1284,17 @@ impl PlainTextTransformer {
         matches: &[crate::buffered_file::GrepMatch],
         active_match_idx: Option<usize>,
     ) {
+        let mut logical_line: usize = 1;
         for i in 0..self.segments.len() {
             let (s, e) = self.segments[i];
+            let is_wrapped = i > 0 && s > 0 && bytes[s - 1] != b'\n';
+            if i > 0 && !is_wrapped {
+                logical_line += 1;
+            }
             self.process_single_plain_text_row(
                 bytes,
-                i,
+                logical_line,
+                is_wrapped,
                 s,
                 e,
                 start_offset,
@@ -1075,7 +1318,8 @@ impl PlainTextTransformer {
     fn process_single_plain_text_row(
         &mut self,
         bytes: &[u8],
-        i: usize,
+        logical_line: usize,
+        is_wrapped: bool,
         s: usize,
         e: usize,
         start_offset: u64,
@@ -1084,11 +1328,9 @@ impl PlainTextTransformer {
         active_match_idx: Option<usize>,
     ) {
         let line_num_start_byte = self.line_buffer.len();
-        let is_wrapped = i > 0 && s > 0 && bytes[s - 1] != b'\n';
         if is_wrapped {
             let _ = write!(&mut self.line_buffer, "·");
         } else {
-            let logical_line = 1 + bytes[..s].iter().filter(|&&b| b == b'\n').count();
             let _ = write!(&mut self.line_buffer, "{}", logical_line);
         }
         let line_num_end_byte = self.line_buffer.len();
@@ -1265,7 +1507,7 @@ impl ViewTransformer for PlainTextTransformer {
 
         self.clear_all();
 
-        self.compute_segments(bytes, cols);
+        let _ = self.compute_segments_bounded(bytes, cols, None);
         let visible_rows = self.segments.len();
         self.visible_rows = visible_rows;
 
@@ -1274,6 +1516,27 @@ impl ViewTransformer for PlainTextTransformer {
 
         self.process_plain_text_rows(bytes, cols, start_offset, cursor_offset, matches, active_match_idx);
         Ok(())
+    }
+
+    fn transform_bounded(
+        &mut self,
+        bytes: &[u8],
+        cols: usize,
+        max_rows: usize,
+        start_offset: u64,
+        cursor_offset: u64,
+        matches: &[crate::buffered_file::GrepMatch],
+        active_match_idx: Option<usize>,
+    ) -> crate::Result<()> {
+        self.transform_bounded_lines(
+            bytes,
+            cols,
+            max_rows,
+            start_offset,
+            cursor_offset,
+            matches,
+            active_match_idx,
+        )
     }
 
     fn line_count(&self) -> usize {

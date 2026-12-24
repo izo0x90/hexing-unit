@@ -17,31 +17,81 @@ pub mod size {
     pub const GB: u64 = crate::config::BYTES_PER_GB;
     pub const TB: u64 = crate::config::BYTES_PER_TB;
 
-    pub fn parse_size(size_str: &str) -> Option<u64> {
-        let s = size_str.trim().to_uppercase();
-        if s.ends_with("TB") {
-            s.strip_suffix("TB")?
-                .parse::<f64>()
-                .ok()
-                .map(|val| (val * TB as f64) as u64)
-        } else if s.ends_with("GB") {
-            s.strip_suffix("GB")?
-                .parse::<f64>()
-                .ok()
-                .map(|val| (val * GB as f64) as u64)
-        } else if s.ends_with("MB") {
-            s.strip_suffix("MB")?
-                .parse::<f64>()
-                .ok()
-                .map(|val| (val * MB as f64) as u64)
-        } else if s.ends_with("KB") {
-            s.strip_suffix("KB")?
-                .parse::<f64>()
-                .ok()
-                .map(|val| (val * KB as f64) as u64)
-        } else {
-            s.parse::<u64>().ok()
+    /// Parses decimal integers, `0x`/`0X` hex offsets, or human byte sizes
+    /// (`B`, `K`/`KB`/`KiB`, `M`/`MB`/`MiB`, `G`/`GB`/`GiB`, `T`/`TB`/`TiB`)
+    /// using exact checked `u128` integer math (zero floating-point coercion).
+    ///
+    /// Precedence:
+    /// 1. `0x`/`0X` prefix is checked first (strict hex digits only; rejects
+    ///    suffixes like `0x10K`, and parses `0x10B` as `267`).
+    /// 2. Longest unit suffix is matched first (case-insensitive) against an
+    ///    unsigned base-10 integer prefix.
+    /// 3. Rejects empty strings, leading `+`/`-`, NaN/Inf, and `u64` overflow.
+    pub fn parse_offset_or_size(input: &str) -> std::result::Result<u64, String> {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return Err("offset/size cannot be empty".to_string());
         }
+        if trimmed.starts_with('-') || trimmed.starts_with('+') {
+            return Err(format!(
+                "invalid offset/size '{}': must be a non-negative integer, 0x-hex, or size unit",
+                trimmed
+            ));
+        }
+
+        if let Some(hex_body) = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+        {
+            if hex_body.is_empty() || !hex_body.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!("invalid hex offset '{}'", trimmed));
+            }
+            return u64::from_str_radix(hex_body, 16)
+                .map_err(|_| format!("hex offset '{}' overflows u64", trimmed));
+        }
+
+        let upper = trimmed.to_ascii_uppercase();
+        const UNITS: &[(&str, u128)] = &[
+            ("TIB", TB as u128),
+            ("GIB", GB as u128),
+            ("MIB", MB as u128),
+            ("KIB", KB as u128),
+            ("TB", TB as u128),
+            ("GB", GB as u128),
+            ("MB", MB as u128),
+            ("KB", KB as u128),
+            ("T", TB as u128),
+            ("G", GB as u128),
+            ("M", MB as u128),
+            ("K", KB as u128),
+            ("B", 1),
+        ];
+
+        let mut num_str = upper.as_str();
+        let mut multiplier: u128 = 1;
+        for &(suffix, mult) in UNITS {
+            if let Some(prefix) = upper.strip_suffix(suffix) {
+                num_str = prefix.trim_end();
+                multiplier = mult;
+                break;
+            }
+        }
+
+        if num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("invalid offset/size '{}'", trimmed));
+        }
+
+        let base = num_str
+            .parse::<u128>()
+            .map_err(|_| format!("invalid numeric value in '{}'", trimmed))?;
+        let total = base
+            .checked_mul(multiplier)
+            .ok_or_else(|| format!("offset/size '{}' overflows u64", trimmed))?;
+        u64::try_from(total).map_err(|_| format!("offset/size '{}' overflows u64", trimmed))
+    }
+
+    pub fn parse_size(size_str: &str) -> Option<u64> {
+        parse_offset_or_size(size_str).ok()
     }
 
     pub fn format_size(bytes: u64) -> String {
@@ -308,7 +358,7 @@ pub mod special_chars {
     ];
 }
 
-fn is_bidi_or_zero_width(ch: char) -> bool {
+pub fn is_bidi_or_zero_width(ch: char) -> bool {
     matches!(
         ch,
         '\u{00AD}'
@@ -1683,12 +1733,16 @@ mod tests {
     #[test]
     fn test_plain_text_transformer_transform_utf8_boundary_safe() {
         let mut plain = PlainTextTransformer::new();
-        // "Д" is 2 bytes, "🌟" is 4 bytes.
-        // Let's test with a 2-character wrap boundary
+        // "Д" is 2 bytes (display width 1), "🌟" is 4 bytes (display width 2).
+        // At wrap width 2, "Д" (1) + "🌟" (2) = 3 > 2 so they wrap cleanly across 3 lines.
         plain.transform("Д🌟a".as_bytes(), 2, 0);
-        // Should wrap as:
-        // Line 1: "Д🌟" (which is 2 characters)
-        // Line 2: "a"
+        assert_eq!(plain.line_count(), 3);
+        assert_eq!(plain.get_pane_line(1, 0), Some("Д"));
+        assert_eq!(plain.get_pane_line(1, 1), Some("🌟"));
+        assert_eq!(plain.get_pane_line(1, 2), Some("a"));
+
+        // At wrap width 3, "Д🌟" fits exactly in 3 display columns, followed by "a".
+        plain.transform("Д🌟a".as_bytes(), 3, 0);
         assert_eq!(plain.line_count(), 2);
         assert_eq!(plain.get_pane_line(1, 0), Some("Д🌟"));
         assert_eq!(plain.get_pane_line(1, 1), Some("a"));

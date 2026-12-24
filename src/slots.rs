@@ -311,12 +311,19 @@ impl FileSlot {
     /// Ensures this slot holds a live [`ViewTransformer`] (lazily constructing the built-in
     /// transformer matching `self.view_mode` if none is installed).
     pub fn ensure_transformer(&mut self) -> &mut (dyn ViewTransformer + Send + Sync) {
+        self.ensure_transformer_with_width_mode(crate::app_config::HexWidthMode::default())
+    }
+
+    pub fn ensure_transformer_with_width_mode(
+        &mut self,
+        width_mode: crate::app_config::HexWidthMode,
+    ) -> &mut (dyn ViewTransformer + Send + Sync) {
         let mode = self.view_mode;
         let view_id = &mut self.view_id;
         self.transformer
             .get_or_insert_with(|| {
                 let created: Box<dyn ViewTransformer + Send + Sync> = match mode {
-                    ViewMode::Hex => Box::new(HexSymbolTransformer::new()),
+                    ViewMode::Hex => Box::new(HexSymbolTransformer::with_width_mode(width_mode)),
                     ViewMode::PlainText => Box::new(PlainTextTransformer::new()),
                 };
                 *view_id = created.id().to_string();
@@ -328,7 +335,10 @@ impl FileSlot {
     /// Transforms this slot's viewport using its own per-slot `ViewTransformer`
     /// without mutating Focus Slot engine state. Prefers covering `PinnedRegion` bytes.
     pub fn transform_ambient_view(&mut self, cols: usize, rows: usize) -> Result<&str> {
-        let desired = cols.saturating_mul(rows);
+        let eff_cols = cols.clamp(1, crate::config::MAX_MCP_COLS);
+        let max_rows = (crate::config::MAX_MCP_VIEWPORT_BYTES / eff_cols).max(1);
+        let eff_rows = rows.clamp(1, crate::config::MAX_MCP_ROWS.min(max_rows));
+        let desired = eff_cols.saturating_mul(eff_rows).min(crate::config::MAX_MCP_VIEWPORT_BYTES);
         let cur_start = self.view.viewport_start_offset();
         let cur_end = cur_start.saturating_add(desired as u64);
         if let Some(backing) = self.view.backing_mut() {
@@ -337,14 +347,16 @@ impl FileSlot {
                 self.view.invalidate_read_window();
             }
         }
+        let file_len = self.file_size();
+        self.cursor_offset = if file_len == 0 { 0 } else { self.cursor_offset.min(file_len.saturating_sub(1)) };
         if self.view.view_size() != desired
             || self.view.needs_viewport_resync()
             || self.cursor_offset < cur_start
             || self.cursor_offset >= cur_end
         {
             let cursor = self.cursor_offset;
-            let aligned = self.ensure_transformer().align_to_row_start(cursor, cols);
-            self.sync_viewport_to(aligned, cols, rows)?;
+            let aligned = self.ensure_transformer().align_to_row_start(cursor, eff_cols);
+            self.sync_viewport_to(aligned, eff_cols, eff_rows)?;
         }
         let _ = self.ensure_transformer();
         let start_offset = self.view.viewport_start_offset();
@@ -358,9 +370,10 @@ impl FileSlot {
             self.view.active_bytes()
         };
         if let Some(transformer) = self.transformer.as_deref_mut() {
-            transformer.transform(
+            transformer.transform_bounded(
                 bytes,
-                cols,
+                eff_cols,
+                eff_rows,
                 start_offset,
                 self.cursor_offset,
                 &self.grep_state.matches,
@@ -431,6 +444,7 @@ pub struct SlotManager {
     pub(crate) max_open_slots: usize,
     pub(crate) max_memory_bytes: u64,
     pub(crate) auto_budget: bool,
+    pub(crate) hex_width_mode: crate::app_config::HexWidthMode,
 }
 
 pub(crate) fn sanitize_memory_budget(raw: u64) -> u64 {
@@ -453,6 +467,7 @@ impl SlotManager {
             max_open_slots: max_open_slots.max(1),
             max_memory_bytes: sanitize_memory_budget(max_memory_bytes),
             auto_budget: false,
+            hex_width_mode: crate::app_config::HexWidthMode::default(),
         }
     }
 
@@ -732,7 +747,7 @@ impl SlotManager {
         focus: bool,
     ) -> Result<OpenSlotResult> {
         let slot_id = self.slots[idx].id;
-        let _ = self.slots[idx].check_freshness();
+        let _ = self.slots[idx].check_freshness()?;
         let evicted_slots = if !config.mode.matches_kind(self.slots[idx].backing_kind()) {
             self.reopen_slot_backing_in_place(slot_id, config, focus)?
         } else {
@@ -865,7 +880,7 @@ impl SlotManager {
             cursor_offset: initial_cursor,
             view_mode: ViewMode::Hex,
             view_id: TRANSFORMER_ID_HEX_SYMBOL.to_string(),
-            transformer: Some(Box::new(HexSymbolTransformer::new())),
+            transformer: Some(Box::new(HexSymbolTransformer::with_width_mode(self.hex_width_mode))),
             grep_state: GrepSearchState::default(),
             pinned_regions: Vec::new(),
             last_used_seq: seq,
@@ -972,8 +987,17 @@ impl SlotManager {
         actual_len: usize,
     ) -> Result<(Vec<u8>, FileFingerprint)> {
         let backing = slot.view.backing().ok_or(Error::NoFileDataLoaded)?;
+        let handle = slot.read_handle();
         let mut raw = crate::os_io::try_alloc_zeroed_vec(actual_len)?;
-        let read_n = backing.read_chunk_at(offset, &mut raw)?;
+        let mut read_n = 0usize;
+        while read_n < actual_len {
+            let end = (read_n + crate::config::CLI_STREAM_CHUNK_BYTES).min(actual_len);
+            let got = handle.read_at_guarded(offset.saturating_add(read_n as u64), &mut raw[read_n..end])?;
+            if got == 0 {
+                break;
+            }
+            read_n += got;
+        }
         if read_n == 0 {
             return Err(Error::InvalidOperation(format!(
                 "pin_region read 0 bytes at offset {} (file truncated concurrently)",

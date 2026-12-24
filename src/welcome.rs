@@ -449,7 +449,13 @@ impl WelcomeComponent {
         }
     }
 
-    pub fn render(&mut self, frame: &mut Frame, theme: &Theme, bindings: &KeyBindings) {
+    pub fn render(
+        &mut self,
+        frame: &mut Frame,
+        theme: &Theme,
+        bindings: &KeyBindings,
+        show_welcome_hints: bool,
+    ) {
         let area = frame.area();
         let buf = frame.buffer_mut();
 
@@ -477,7 +483,7 @@ impl WelcomeComponent {
         }
         .render(area, buf);
 
-        self.render_guide_footer(frame, bindings, area);
+        self.render_guide_footer(frame, bindings, area, show_welcome_hints);
     }
 
     fn render_logo_grid(
@@ -544,11 +550,27 @@ impl WelcomeComponent {
         }
     }
 
-    fn render_guide_footer(&self, frame: &mut Frame, bindings: &KeyBindings, area: Rect) {
+    fn render_guide_footer(
+        &self,
+        frame: &mut Frame,
+        bindings: &KeyBindings,
+        area: Rect,
+        show_welcome_hints: bool,
+    ) {
+        if !show_welcome_hints {
+            return;
+        }
         let guide_y = area.bottom().saturating_sub(1);
+        let open_key = bindings.get_shortcut_string(AppAction::ToggleFuzzyFinder);
+        let help_key = bindings.get_shortcut_string(AppAction::ShowHelpModal);
         let quit_key = bindings.get_shortcut_string(AppAction::Quit);
-        let quit_desc = AppAction::Quit.description();
-        let guide_text = format!(" [{}] {} ", quit_key, quit_desc);
+        let guide_text = format!(
+            " [{}] Open File  [{}] Help  [{}] {} ",
+            open_key,
+            help_key,
+            quit_key,
+            AppAction::Quit.description()
+        );
 
         if guide_y < area.bottom() {
             let x_pos = area.x + (area.width.saturating_sub(guide_text.len() as u16) / 2);

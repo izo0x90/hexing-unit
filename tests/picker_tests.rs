@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use hexing_unit::backing::BackingKind;
 use hexing_unit::buffered_file::HexSymbolTransformer;
-use hexing_unit::config::{AppAction, Config, InputMode, PickerConfig, Theme, ViewMode};
+use hexing_unit::config::{AppAction, TuiRuntimeConfig, InputMode, PickerConfig, Theme, ViewMode};
 use hexing_unit::cross_slot::CrossSlotMatch;
 use hexing_unit::engine::FileEngine;
 use hexing_unit::picker::{PickerComponent, PickerItem};
@@ -302,7 +302,7 @@ fn test_view_switcher_picker_modal() {
     let mut engine = FileEngine::new(std::env::temp_dir(), 1024);
     engine.open_file(&path).unwrap();
 
-    let config = Config::default();
+    let config = TuiRuntimeConfig::default();
     let mut app = UIApp::new(engine, config, Rect::new(0, 0, 80, 24));
 
     let available = app.plugin_manager.available_views();
@@ -452,7 +452,7 @@ fn test_ui_jump_to_slot_offset_staging_and_cross_mode_switch() {
         )
         .unwrap();
 
-    let mut app = UIApp::new(engine, Config::default(), Rect::new(0, 0, 100, 24));
+    let mut app = UIApp::new(engine, TuiRuntimeConfig::default(), Rect::new(0, 0, 100, 24));
     assert_eq!(app.engine.slots.focus_id(), Some(SlotId(1)));
     assert_eq!(app.engine.view_mode, ViewMode::Hex);
 
