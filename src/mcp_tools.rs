@@ -4,7 +4,9 @@
 use std::path::PathBuf;
 
 use crate::app_config::WorkspaceConfig;
-use crate::config::{CLI_ASCII_PRINTABLE_MAX, CLI_ASCII_PRINTABLE_MIN};
+use crate::config::{
+    CLI_ASCII_PRINTABLE_MAX, CLI_ASCII_PRINTABLE_MIN,
+};
 use crate::mcp::{sanitize_plugin_id, McpError, McpServer};
 use crate::mcp_schemas::{
     format_mcp_tool_result, format_mcp_value_result, is_core_tool_name, parse_optional_bool,
@@ -14,7 +16,7 @@ use crate::mcp_toon::{
     encode_dto_toon, EmptyFileInfoDto, OriginDto, PinDto, ReadBytesDto, SlotInfoDto,
     WorkspaceFileRowDto, WorkspaceFilesDto,
 };
-use crate::plugin::{PluginToolArgs, PluginToolSpec};
+use crate::plugin::{PluginSlicePolicy, PluginToolArgs, PluginToolSpec};
 use crate::toon::encode_hex_lower;
 use crate::workspace_walk::{fuzzy_filter_entries, WorkspaceWalker};
 
@@ -306,13 +308,27 @@ impl McpServer {
             .ok_or_else(|| McpError::UnknownTool(tool_name.to_string()))?;
 
         let slot_id = parse_optional_slot_id(&args)?;
-        let explicit_offset = parse_optional_offset_or_size(&args, "offset")?;
-        let explicit_len = parse_optional_offset_or_size(&args, "length")?;
-        let tool_args =
+        let explicit_offset = if crate::plugin_tools::plugin_declares_property(&spec, "offset") {
+            None
+        } else {
+            parse_optional_offset_or_size(&args, "offset")?
+        };
+        let explicit_len = if crate::plugin_tools::plugin_declares_property(&spec, "length") {
+            None
+        } else {
+            parse_optional_offset_or_size(&args, "length")?
+        };
+        let raw_tool_args =
             PluginToolArgs::from_json_value(&args).map_err(McpError::InvalidArgs)?;
+        let validated_args = crate::plugin_tools::validate_plugin_tool_args(&spec, &raw_tool_args)
+            .map_err(McpError::InvalidArgs)?;
 
-        let (bytes_owned, effective_offset) =
-            self.read_bytes_for_plugin_tool(slot_id, explicit_offset, explicit_len)?;
+        let (bytes_owned, effective_offset) = self.read_bytes_for_plugin_tool(
+            slot_id,
+            explicit_offset,
+            explicit_len,
+            spec.slice_policy,
+        )?;
 
         let output = self
             .plugin_manager
@@ -321,7 +337,7 @@ impl McpServer {
                 &spec.tool_name,
                 &bytes_owned,
                 effective_offset,
-                &tool_args,
+                &validated_args,
             )
             .map_err(McpError::ExecutionFailed)?;
 
@@ -334,35 +350,58 @@ impl McpServer {
         }
     }
 
+    fn read_file_head_for_plugin_tool(
+        &mut self,
+        slot_id: Option<crate::slots::SlotId>,
+        default_len: usize,
+        ceiling: usize,
+    ) -> Result<(Vec<u8>, u64), McpError> {
+        let slice = self
+            .engine
+            .read_slot_slice(slot_id, 0, default_len, ceiling)
+            .map_err(|e| McpError::ExecutionFailed(e.to_string()))?;
+        Ok((slice.bytes, slice.offset))
+    }
+
     fn read_bytes_for_plugin_tool(
         &mut self,
         slot_id: Option<crate::slots::SlotId>,
         explicit_offset: Option<u64>,
         explicit_len: Option<u64>,
+        policy: PluginSlicePolicy,
     ) -> Result<(Vec<u8>, u64), McpError> {
+        let (policy_default_len, ceiling) =
+            crate::plugin_tools::resolve_plugin_slice_bounds(self.mcp_config.max_read_bytes, policy);
         if explicit_offset.is_some() || explicit_len.is_some() {
             let offset = explicit_offset.unwrap_or(0);
-            let max_len = self.mcp_config.max_read_bytes;
+            let default_len = match policy {
+                PluginSlicePolicy::Viewport => self.mcp_config.default_read_bytes.min(ceiling),
+                PluginSlicePolicy::FileHead => policy_default_len,
+            };
             let len = match explicit_len {
                 Some(v) => usize::try_from(v).map_err(|_| {
                     McpError::InvalidArgs(format!(
-                        "Parameter 'length' {} exceeds maximum {}",
-                        v, max_len
+                        "Parameter 'length' {} exceeds slice limit {}",
+                        v, ceiling
                     ))
                 })?,
-                None => self.mcp_config.default_read_bytes,
+                None => default_len,
             };
-            if len > max_len {
+            if len > ceiling {
                 return Err(McpError::InvalidArgs(format!(
-                    "Requested length {} exceeds max_read_bytes limit {}",
-                    len, max_len
+                    "Requested length {} exceeds plugin slice limit {}",
+                    len, ceiling
                 )));
             }
             let slice = self
                 .engine
-                .read_slot_slice(slot_id, offset, len, max_len)
+                .read_slot_slice(slot_id, offset, len, ceiling)
                 .map_err(|e| McpError::ExecutionFailed(e.to_string()))?;
             return Ok((slice.bytes, slice.offset));
+        }
+
+        if policy == PluginSlicePolicy::FileHead {
+            return self.read_file_head_for_plugin_tool(slot_id, policy_default_len, ceiling);
         }
 
         let cols = self.mcp_config.default_viewport_cols.max(1);

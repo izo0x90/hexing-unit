@@ -328,6 +328,7 @@ mod tests {
             description: "Decode ELF headers".to_string(),
             human_hint: Some("Use on ELF binaries".to_string()),
             agent_hint: Some("Call at offset 0".to_string()),
+            slice_policy: crate::plugin::PluginSlicePolicy::Viewport,
             required_args: vec!["section".to_string()],
             plugin_input_schema: serde_json::json!({"type": "object"}),
             mcp_input_schema: serde_json::json!({"type": "object"}),

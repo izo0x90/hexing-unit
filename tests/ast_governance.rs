@@ -299,6 +299,13 @@ impl<'ast, 'a> Visit<'ast> for ASTGovernanceVisitor<'a> {
         self.in_const_context = prev_const;
     }
 
+    fn visit_item_const(&mut self, i: &'ast syn::ItemConst) {
+        let prev_const = self.in_const_context;
+        self.in_const_context = true;
+        visit::visit_item_const(self, i);
+        self.in_const_context = prev_const;
+    }
+
     fn visit_item_fn(&mut self, i: &'ast syn::ItemFn) {
         if Self::is_test_item(&i.attrs) || self.in_test_context {
             return;
@@ -617,10 +624,16 @@ impl<'ast, 'a> Visit<'ast> for ASTGovernanceVisitor<'a> {
 
 #[test]
 fn test_ast_codebase_governance() {
-    let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let manifest_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let scan_roots = [
+        manifest_root.join("src"),
+        manifest_root.join("crates"),
+        manifest_root.join("plugins"),
+    ];
     let mut all_violations = Vec::new();
 
-    for entry in WalkDir::new(&src_dir).into_iter().filter_map(|e| e.ok()) {
+    for root in scan_roots.iter().filter(|p| p.exists()) {
+      for entry in WalkDir::new(root).into_iter().filter_map(|e| e.ok()) {
         let path = entry.path();
         if path.extension().map(|s| s == "rs").unwrap_or(false) {
             let rel_path = path
@@ -681,6 +694,7 @@ fn test_ast_codebase_governance() {
             visitor.visit_file(&syn_file);
             all_violations.extend(visitor.violations);
         }
+      }
     }
 
     if !all_violations.is_empty() {

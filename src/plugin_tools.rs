@@ -3,7 +3,18 @@
 //! Parsed once from C-ABI plugin metadata and shared identically across CLI (`plugins`/`plugin`),
 //! `--agent-help`, and MCP (`tools/list` / `tools/call`).
 
+use std::borrow::Cow;
 use std::path::PathBuf;
+
+use crate::abi::{
+    FFIPaneMetadata, FFIPaneWidthKind, FFIPluginManifest, FFIPluginVTable, HEXING_ABI_VERSION,
+};
+use crate::config::{
+    DEFAULT_CLI_PLUGIN_SLICE_BYTES, DEFAULT_MCP_MAX_READ_BYTES, HARD_MAX_MCP_READ_BYTES, PaneKind,
+    PaneMetadata, PaneWidth,
+};
+
+const VTABLE_FN_SLOT_COUNT: usize = 12;
 
 /// Strongly-typed JSON object argument map passed to C-ABI plugin tool invocations.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -56,6 +67,28 @@ impl PluginToolArgs {
     }
 }
 
+/// Default byte-slice policy used by MCP when a plugin tool is invoked without explicit
+/// `offset` or `length` arguments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PluginSlicePolicy {
+    /// Pass the slot's active viewport bytes around the current cursor (default).
+    #[default]
+    Viewport,
+    /// Read a bounded file-head slice `[0, min(file_size, plugin_slice_ceiling))` for full
+    /// header/section/entropy/strings analysis without requiring explicit `offset`/`length`.
+    FileHead,
+}
+
+impl PluginSlicePolicy {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "viewport" => Some(Self::Viewport),
+            "file_head" => Some(Self::FileHead),
+            _ => None,
+        }
+    }
+}
+
 /// Unified plugin tool specification parsed once from a plugin's C-ABI JSON metadata.
 /// Drives CLI `plugins`/`plugin`, `--agent-help`, and MCP `tools/list` + `tools/call`.
 #[derive(Debug, Clone)]
@@ -66,8 +99,9 @@ pub struct PluginToolSpec {
     pub description: String,
     pub human_hint: Option<String>,
     pub agent_hint: Option<String>,
+    pub slice_policy: PluginSlicePolicy,
     pub required_args: Vec<String>,
-    /// Plugin's own JSON Schema `inputSchema` (stripped of non-standard `human_hint`/`agent_hint`).
+    /// Plugin's own JSON Schema `inputSchema` (stripped of non-standard host hints).
     pub plugin_input_schema: serde_json::Value,
     /// Host-exported MCP `inputSchema` with optional `slot_id`/`offset`/`length` merged
     /// (without colliding with plugin-defined parameters).
@@ -86,6 +120,7 @@ fn strip_hint_fields(schema: &mut serde_json::Value) {
     };
     obj.remove("human_hint");
     obj.remove("agent_hint");
+    obj.remove("slice_policy");
     let Some(props) = obj.get_mut("properties").and_then(|v| v.as_object_mut()) else {
         return;
     };
@@ -157,6 +192,11 @@ fn parse_single_tool_spec(
         .get("agent_hint")
         .and_then(|v| v.as_str())
         .map(ToString::to_string);
+    let slice_policy = obj
+        .get("slice_policy")
+        .and_then(|v| v.as_str())
+        .and_then(PluginSlicePolicy::parse)
+        .unwrap_or_default();
 
     let mut plugin_input_schema = obj
         .get("inputSchema")
@@ -183,6 +223,7 @@ fn parse_single_tool_spec(
         description,
         human_hint,
         agent_hint,
+        slice_policy,
         required_args,
         plugin_input_schema,
         mcp_input_schema,
@@ -217,6 +258,87 @@ pub fn parse_plugin_tool_specs(
         .collect()
 }
 
+fn json_value_to_i128(v: &serde_json::Value) -> Option<i128> {
+    v.as_i64()
+        .map(i128::from)
+        .or_else(|| v.as_u64().map(i128::from))
+}
+
+fn check_numeric_bounds(
+    tool_name: &str,
+    key: &str,
+    val: &serde_json::Value,
+    schema: &serde_json::Value,
+) -> Result<(), String> {
+    if let Some(min_node) = schema.get("minimum") {
+        let too_small = match (json_value_to_i128(val), json_value_to_i128(min_node)) {
+            (Some(v), Some(m)) => v < m,
+            _ => match (val.as_f64(), min_node.as_f64()) {
+                (Some(v), Some(m)) => v.partial_cmp(&m).is_none_or(std::cmp::Ordering::is_lt),
+                _ => false,
+            },
+        };
+        if too_small {
+            return Err(format!(
+                "tool '{}' argument '{}' ({}) must be >= {}",
+                tool_name, key, val, min_node
+            ));
+        }
+    }
+    if let Some(max_node) = schema.get("maximum") {
+        let too_large = match (json_value_to_i128(val), json_value_to_i128(max_node)) {
+            (Some(v), Some(m)) => v > m,
+            _ => match (val.as_f64(), max_node.as_f64()) {
+                (Some(v), Some(m)) => v.partial_cmp(&m).is_none_or(std::cmp::Ordering::is_gt),
+                _ => false,
+            },
+        };
+        if too_large {
+            return Err(format!(
+                "tool '{}' argument '{}' ({}) must be <= {}",
+                tool_name, key, val, max_node
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_single_property(
+    tool_name: &str,
+    key: &str,
+    val: &serde_json::Value,
+    schema: &serde_json::Value,
+) -> Result<(), String> {
+    if let Some(type_val) = schema.get("type") {
+        let type_ok = match type_val {
+            serde_json::Value::String(ty) => check_json_schema_type(ty, val),
+            serde_json::Value::Array(tys) => tys
+                .iter()
+                .filter_map(|v| v.as_str())
+                .any(|ty| check_json_schema_type(ty, val)),
+            _ => false,
+        };
+        if !type_ok {
+            return Err(format!(
+                "tool '{}' argument '{}' failed JSON Schema type check ({})",
+                tool_name, key, type_val
+            ));
+        }
+    }
+    if let Some(allowed) = schema.get("enum").and_then(|v| v.as_array())
+        && !allowed.iter().any(|candidate| candidate == val)
+    {
+        return Err(format!(
+            "tool '{}' argument '{}' must be one of {:?}",
+            tool_name, key, allowed
+        ));
+    }
+    if val.is_number() {
+        check_numeric_bounds(tool_name, key, val, schema)?;
+    }
+    Ok(())
+}
+
 fn check_json_schema_type(expected_ty: &str, val: &serde_json::Value) -> bool {
     match expected_ty {
         "string" => val.is_string(),
@@ -226,7 +348,7 @@ fn check_json_schema_type(expected_ty: &str, val: &serde_json::Value) -> bool {
         "array" => val.is_array(),
         "object" => val.is_object(),
         "null" => val.is_null(),
-        _ => true,
+        _ => false,
     }
 }
 
@@ -251,19 +373,10 @@ fn validate_properties(
         }
     }
     for (key, val) in clean_map {
-        let Some(expected_ty) = props
-            .get(key)
-            .and_then(|s| s.get("type"))
-            .and_then(|v| v.as_str())
-        else {
+        let Some(prop_schema) = props.get(key) else {
             continue;
         };
-        if !check_json_schema_type(expected_ty, val) {
-            return Err(format!(
-                "tool '{}' argument '{}' must have type '{}'",
-                spec.tool_name, key, expected_ty
-            ));
-        }
+        validate_single_property(&spec.tool_name, key, val, prop_schema)?;
     }
     Ok(())
 }
@@ -302,9 +415,8 @@ pub fn validate_plugin_tool_args(
         }
     }
 
-    if let Some(props) = plugin_props {
-        validate_properties(spec, &clean_map, props)?;
-    }
+    let empty_props = serde_json::Map::new();
+    validate_properties(spec, &clean_map, plugin_props.unwrap_or(&empty_props))?;
 
     Ok(PluginToolArgs::from_map(clean_map))
 }
@@ -353,6 +465,234 @@ pub fn validate_mcp_tool_schema(raw_schema: &str) -> crate::Result<()> {
                 "Plugin tool schema entry missing non-empty string 'name'".into(),
             ));
         }
+        if let Some(policy_val) = entry.get("slice_policy") {
+            let valid_policy = policy_val
+                .as_str()
+                .and_then(PluginSlicePolicy::parse)
+                .is_some();
+            if !valid_policy {
+                return Err(crate::Error::InvalidOperation(format!(
+                    "Invalid plugin tool slice_policy {}: expected 'viewport' or 'file_head'",
+                    policy_val
+                )));
+            }
+        }
+        let nested_schema = entry.get("inputSchema").or_else(|| entry.get("input_schema"));
+        if nested_schema.and_then(|v| v.get("slice_policy")).is_some() {
+            return Err(crate::Error::InvalidOperation(
+                "Plugin tool 'slice_policy' must be declared on the tool entry, not inside inputSchema".into(),
+            ));
+        }
     }
     Ok(())
+}
+
+/// Canonical Single Source of Truth for plugin tool `(default_len, ceiling)` bounds across
+/// CLI (`plugin`, `dump --view`) and MCP (`Viewport`, `FileHead`).
+///
+/// Strictly honors explicit operator caps lower than `DEFAULT_MCP_MAX_READ_BYTES` while
+/// allowing default `FileHead` / CLI triage tools to inspect up to `1 MiB` by default and
+/// clamping all ceilings to `HARD_MAX_MCP_READ_BYTES` (16 MiB).
+pub fn resolve_plugin_slice_bounds(
+    configured_max_read_bytes: usize,
+    policy: PluginSlicePolicy,
+) -> (usize, usize) {
+    let clamped_cfg = configured_max_read_bytes.clamp(1, HARD_MAX_MCP_READ_BYTES);
+    match policy {
+        PluginSlicePolicy::Viewport => (clamped_cfg, clamped_cfg),
+        PluginSlicePolicy::FileHead => {
+            let ceiling = if clamped_cfg < DEFAULT_MCP_MAX_READ_BYTES {
+                clamped_cfg
+            } else {
+                clamped_cfg
+                    .max(DEFAULT_CLI_PLUGIN_SLICE_BYTES)
+                    .min(HARD_MAX_MCP_READ_BYTES)
+            };
+            let default_len = DEFAULT_CLI_PLUGIN_SLICE_BYTES.min(ceiling);
+            (default_len, ceiling)
+        }
+    }
+}
+
+/// Returns `true` when `spec` declares `key` as a plugin-native property in `inputSchema`.
+pub fn plugin_declares_property(spec: &PluginToolSpec, key: &str) -> bool {
+    spec.plugin_input_schema
+        .get("properties")
+        .and_then(|v| v.as_object())
+        .is_some_and(|props| props.contains_key(key))
+}
+
+/// Returns `true` when `spec` declares `key` with JSON Schema type strictly `"string"`.
+pub fn plugin_property_is_strict_string(spec: &PluginToolSpec, key: &str) -> bool {
+    spec.plugin_input_schema
+        .get("properties")
+        .and_then(|v| v.as_object())
+        .and_then(|props| props.get(key))
+        .and_then(|prop| prop.get("type"))
+        .and_then(|ty| ty.as_str())
+        == Some("string")
+}
+
+pub(crate) fn compute_plugin_pane_widths(panes: &[PaneMetadata], total_char_width: usize) -> Vec<usize> {
+    if panes.is_empty() {
+        return Vec::new();
+    }
+    let avail = total_char_width.saturating_sub(panes.len().saturating_add(1));
+    if avail == 0 {
+        return vec![0; panes.len()];
+    }
+    let (fixed_sum, prop_count, prop_weight_sum) = summarize_pane_weights(panes);
+    let prop_reserve = if avail >= panes.len() { prop_count } else { 0 };
+    let fixed_budget = avail.saturating_sub(prop_reserve);
+    let mut widths = Vec::with_capacity(panes.len());
+    let mut fixed_used = 0usize;
+    for pane in panes {
+        match pane.suggested_width {
+            PaneWidth::Fixed(w) => {
+                let scaled = if fixed_sum > fixed_budget && fixed_sum > 0 {
+                    w.saturating_mul(fixed_budget) / fixed_sum
+                } else {
+                    w
+                };
+                fixed_used = fixed_used.saturating_add(scaled);
+                widths.push(scaled);
+            }
+            PaneWidth::Proportional(_) => widths.push(0),
+        }
+    }
+    distribute_proportional_widths(panes, &mut widths, avail.saturating_sub(fixed_used), prop_weight_sum);
+    widths
+}
+
+fn summarize_pane_weights(panes: &[PaneMetadata]) -> (usize, usize, usize) {
+    let mut fixed_sum = 0usize;
+    let mut prop_count = 0usize;
+    let mut prop_weight_sum = 0usize;
+    for pane in panes {
+        match pane.suggested_width {
+            PaneWidth::Fixed(w) => fixed_sum = fixed_sum.saturating_add(w),
+            PaneWidth::Proportional(w) => {
+                prop_count = prop_count.saturating_add(1);
+                prop_weight_sum = prop_weight_sum.saturating_add((w as usize).max(1));
+            }
+        }
+    }
+    (fixed_sum, prop_count, prop_weight_sum)
+}
+
+fn distribute_proportional_widths(
+    panes: &[PaneMetadata],
+    widths: &mut [usize],
+    remaining: usize,
+    prop_weight_sum: usize,
+) {
+    let mut prop_used = 0usize;
+    let mut last_prop_idx = None;
+    for (idx, pane) in panes.iter().enumerate() {
+        if let PaneWidth::Proportional(w) = pane.suggested_width {
+            let share = remaining.saturating_mul((w as usize).max(1)) / prop_weight_sum.max(1);
+            widths[idx] = share;
+            prop_used = prop_used.saturating_add(share);
+            last_prop_idx = Some(idx);
+        }
+    }
+    if let Some(idx) = last_prop_idx {
+        widths[idx] = widths[idx].saturating_add(remaining.saturating_sub(prop_used));
+    }
+}
+
+pub(crate) unsafe fn validate_and_read_vtable(raw_ptr: *const FFIPluginVTable) -> crate::Result<FFIPluginVTable> {
+    if raw_ptr.is_null() || !raw_ptr.is_aligned() {
+        return Err(crate::Error::InvalidOperation(
+            "Null or misaligned VTable pointer".into(),
+        ));
+    }
+    let abi_version = unsafe { *(raw_ptr as *const u32) };
+    if abi_version != HEXING_ABI_VERSION {
+        return Err(crate::Error::InvalidOperation(format!(
+            "ABI version mismatch: expected {}, got {}",
+            HEXING_ABI_VERSION, abi_version
+        )));
+    }
+    let fn_words = raw_ptr.cast::<usize>();
+    for slot_idx in 1..=VTABLE_FN_SLOT_COUNT {
+        let word = unsafe { *fn_words.add(slot_idx) };
+        if word == 0 {
+            return Err(crate::Error::InvalidOperation(format!(
+                "VTable function pointer slot {} is NULL",
+                slot_idx
+            )));
+        }
+    }
+    Ok(unsafe { *raw_ptr })
+}
+
+pub(crate) unsafe fn extract_manifest_metadata(
+    manifest: &FFIPluginManifest,
+) -> crate::Result<(String, String, String, String)> {
+    let id = unsafe { manifest.plugin_id.as_str() }
+        .map_err(|_| crate::Error::InvalidOperation("Invalid UTF-8 plugin_id".into()))?
+        .trim()
+        .to_string();
+    if id.is_empty() {
+        return Err(crate::Error::InvalidOperation("Empty plugin_id in manifest".into()));
+    }
+    let name = unsafe { manifest.plugin_name.as_str() }
+        .map_err(|_| crate::Error::InvalidOperation("Invalid UTF-8 plugin_name".into()))?
+        .to_string();
+    let description = unsafe { manifest.plugin_description.as_str() }
+        .map_err(|_| crate::Error::InvalidOperation("Invalid UTF-8 plugin_description".into()))?
+        .to_string();
+    let schema = unsafe { manifest.mcp_tool_json_schema.as_str() }
+        .unwrap_or("{}")
+        .to_string();
+    validate_mcp_tool_schema(&schema)?;
+    Ok((id, name, description, schema))
+}
+
+pub(crate) unsafe fn extract_manifest_panes(manifest: &FFIPluginManifest) -> crate::Result<Vec<PaneMetadata>> {
+    if manifest.panes_len > crate::config::TOON_MAX_VIEWPORT_PANES as u64 {
+        return Err(crate::Error::InvalidOperation(format!(
+            "Plugin manifest pane count {} exceeds cap {}",
+            manifest.panes_len,
+            crate::config::TOON_MAX_VIEWPORT_PANES
+        )));
+    }
+    let ffi_panes = unsafe {
+        hexing_plugin_sdk::ownership::ffi_raw_slice(manifest.panes_ptr, manifest.panes_len)
+    }
+    .map_err(|_| crate::Error::InvalidOperation("Invalid or misaligned manifest panes slice".into()))?;
+    let mut panes = Vec::with_capacity(ffi_panes.len());
+    for p in ffi_panes {
+        if let Some(pm) = unsafe { ffi_pane_to_pane_metadata(p) } {
+            panes.push(pm);
+        }
+    }
+    Ok(panes)
+}
+
+pub(crate) unsafe fn ffi_pane_to_pane_metadata(p: &FFIPaneMetadata) -> Option<PaneMetadata> {
+    let id_str = unsafe { p.id.as_str() }.ok()?;
+    let header_str = unsafe { p.header.as_str() }.ok()?;
+    let width = if p.width_kind == FFIPaneWidthKind::FIXED || p.width_kind == FFIPaneWidthKind::Fixed {
+        let clamped = usize::try_from(p.width_value)
+            .unwrap_or(u16::MAX as usize)
+            .min(u16::MAX as usize);
+        PaneWidth::Fixed(clamped)
+    } else {
+        let clamped = u16::try_from(p.width_value).unwrap_or(u16::MAX);
+        PaneWidth::Proportional(clamped)
+    };
+    let kind = if p.kind == 0 {
+        PaneKind::Header
+    } else {
+        PaneKind::Content
+    };
+    Some(PaneMetadata {
+        id: Cow::Owned(id_str.to_string()),
+        header: Cow::Owned(header_str.to_string()),
+        suggested_width: width,
+        kind,
+        worst_case_chars_per_row: |cols| cols * crate::config::layout_consts::WORST_CASE_CHARS_PER_ROW_MULT,
+    })
 }

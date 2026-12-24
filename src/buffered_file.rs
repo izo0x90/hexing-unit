@@ -17,78 +17,7 @@ pub mod size {
     pub const GB: u64 = crate::config::BYTES_PER_GB;
     pub const TB: u64 = crate::config::BYTES_PER_TB;
 
-    /// Parses decimal integers, `0x`/`0X` hex offsets, or human byte sizes
-    /// (`B`, `K`/`KB`/`KiB`, `M`/`MB`/`MiB`, `G`/`GB`/`GiB`, `T`/`TB`/`TiB`)
-    /// using exact checked `u128` integer math (zero floating-point coercion).
-    ///
-    /// Precedence:
-    /// 1. `0x`/`0X` prefix is checked first (strict hex digits only; rejects
-    ///    suffixes like `0x10K`, and parses `0x10B` as `267`).
-    /// 2. Longest unit suffix is matched first (case-insensitive) against an
-    ///    unsigned base-10 integer prefix.
-    /// 3. Rejects empty strings, leading `+`/`-`, NaN/Inf, and `u64` overflow.
-    pub fn parse_offset_or_size(input: &str) -> std::result::Result<u64, String> {
-        let trimmed = input.trim();
-        if trimmed.is_empty() {
-            return Err("offset/size cannot be empty".to_string());
-        }
-        if trimmed.starts_with('-') || trimmed.starts_with('+') {
-            return Err(format!(
-                "invalid offset/size '{}': must be a non-negative integer, 0x-hex, or size unit",
-                trimmed
-            ));
-        }
-
-        if let Some(hex_body) = trimmed
-            .strip_prefix("0x")
-            .or_else(|| trimmed.strip_prefix("0X"))
-        {
-            if hex_body.is_empty() || !hex_body.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(format!("invalid hex offset '{}'", trimmed));
-            }
-            return u64::from_str_radix(hex_body, 16)
-                .map_err(|_| format!("hex offset '{}' overflows u64", trimmed));
-        }
-
-        let upper = trimmed.to_ascii_uppercase();
-        const UNITS: &[(&str, u128)] = &[
-            ("TIB", TB as u128),
-            ("GIB", GB as u128),
-            ("MIB", MB as u128),
-            ("KIB", KB as u128),
-            ("TB", TB as u128),
-            ("GB", GB as u128),
-            ("MB", MB as u128),
-            ("KB", KB as u128),
-            ("T", TB as u128),
-            ("G", GB as u128),
-            ("M", MB as u128),
-            ("K", KB as u128),
-            ("B", 1),
-        ];
-
-        let mut num_str = upper.as_str();
-        let mut multiplier: u128 = 1;
-        for &(suffix, mult) in UNITS {
-            if let Some(prefix) = upper.strip_suffix(suffix) {
-                num_str = prefix.trim_end();
-                multiplier = mult;
-                break;
-            }
-        }
-
-        if num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(format!("invalid offset/size '{}'", trimmed));
-        }
-
-        let base = num_str
-            .parse::<u128>()
-            .map_err(|_| format!("invalid numeric value in '{}'", trimmed))?;
-        let total = base
-            .checked_mul(multiplier)
-            .ok_or_else(|| format!("offset/size '{}' overflows u64", trimmed))?;
-        u64::try_from(total).map_err(|_| format!("offset/size '{}' overflows u64", trimmed))
-    }
+    pub use hexing_plugin_sdk::text::parse_offset_or_size;
 
     pub fn parse_size(size_str: &str) -> Option<u64> {
         parse_offset_or_size(size_str).ok()
@@ -358,16 +287,7 @@ pub mod special_chars {
     ];
 }
 
-pub fn is_bidi_or_zero_width(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{00AD}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
+pub use hexing_plugin_sdk::text::is_bidi_or_zero_width;
 
 pub fn get_special_char_replacement(ch: char) -> Option<&'static str> {
     match ch {

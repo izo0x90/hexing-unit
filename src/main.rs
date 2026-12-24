@@ -379,11 +379,15 @@ fn dispatch_subcommand(
         Command::Diff(diff_args) => run_diff_command(&diff_args, backing_config, &mut writer),
         Command::Plugin(pt_args) => {
             emit_plugin_warnings(plugin_warnings);
+            let (_, plugin_ceiling) = hexing_unit::plugin_tools::resolve_plugin_slice_bounds(
+                app_config.mcp.max_read_bytes,
+                hexing_unit::plugin_tools::PluginSlicePolicy::FileHead,
+            );
             run_plugin_tool_command(
                 &pt_args,
                 backing_config,
                 plugin_manager,
-                app_config.mcp.max_read_bytes,
+                plugin_ceiling,
                 &mut writer,
             )
         }

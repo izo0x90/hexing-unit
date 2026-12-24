@@ -221,6 +221,10 @@ pub struct PluginToolArgs {
     /// Raw JSON object of tool arguments (merged before --arg overrides)
     #[arg(long = "args-json", value_name = "JSON")]
     pub args_json: Option<String>,
+
+    /// Output format: human (pretty JSON, default), toon (Pure-TOON v4.4), or json (compact)
+    #[arg(short = 'f', long = "format", value_enum, default_value_t = OutputFormat::Human)]
+    pub format: OutputFormat,
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -832,7 +836,10 @@ pub fn run_plugins_command(
     Ok(0)
 }
 
-fn parse_cli_tool_args(args: &PluginToolArgs) -> Result<ToolArgsMap, CliError> {
+fn parse_cli_tool_args(
+    args: &PluginToolArgs,
+    spec: Option<&crate::plugin_tools::PluginToolSpec>,
+) -> Result<ToolArgsMap, CliError> {
     let mut map = match args.args_json.as_deref() {
         Some(raw) => {
             let val: serde_json::Value = serde_json::from_str(raw)
@@ -858,9 +865,16 @@ fn parse_cli_tool_args(args: &PluginToolArgs) -> Result<ToolArgsMap, CliError> {
                 pair
             )));
         }
-        let parsed_val = serde_json::from_str::<serde_json::Value>(v)
-            .unwrap_or_else(|_| serde_json::Value::String(v.to_string()));
-        map.insert(k.trim().to_string(), parsed_val);
+        let key = k.trim();
+        let strict_string = spec
+            .is_some_and(|sp| crate::plugin_tools::plugin_property_is_strict_string(sp, key));
+        let parsed_val = if strict_string {
+            serde_json::Value::String(v.to_string())
+        } else {
+            serde_json::from_str::<serde_json::Value>(v)
+                .unwrap_or_else(|_| serde_json::Value::String(v.to_string()))
+        };
+        map.insert(key.to_string(), parsed_val);
     }
 
     Ok(ToolArgsMap::from_map(map))
@@ -890,7 +904,11 @@ pub fn run_plugin_tool_command(
         None => DEFAULT_CLI_PLUGIN_SLICE_BYTES.min(ceiling),
     };
 
-    let tool_args = parse_cli_tool_args(args)?;
+    let matched_spec = plugin_manager.all_plugin_tool_specs().into_iter().find(|sp| {
+        (sp.plugin_id == args.plugin_or_view || sp.view_id == args.plugin_or_view)
+            && sp.tool_name == args.tool
+    });
+    let tool_args = parse_cli_tool_args(args, matched_spec.as_ref())?;
     let backing = FileBacking::open(&args.file, backing_config)?;
     let handle = backing.read_handle();
     let slice_len = handle
@@ -909,12 +927,41 @@ pub fn run_plugin_tool_command(
         )
         .map_err(CliError::runtime)?;
 
-    out.write_all(result.as_bytes())?;
-    if !result.ends_with('\n') {
-        out.write_all(b"\n")?;
-    }
+    write_plugin_tool_output(&result, args.format, out)?;
     out.flush()?;
     Ok(0)
+}
+
+fn write_plugin_tool_output(
+    raw: &str,
+    format: OutputFormat,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    let parsed_json = serde_json::from_str::<serde_json::Value>(raw).ok();
+    match (format, parsed_json) {
+        (OutputFormat::Human, Some(val)) => {
+            let pretty = serde_json::to_string_pretty(&val)
+                .map_err(|e| CliError::runtime(e.to_string()))?;
+            out.write_all(pretty.as_bytes())?;
+            out.write_all(b"\n")?;
+        }
+        (OutputFormat::Toon, Some(val)) => {
+            let mut buf = String::with_capacity(raw.len());
+            let mut w = ToonWriter::new(&mut buf);
+            w.write_json_value(&val);
+            out.write_all(buf.as_bytes())?;
+            if !buf.ends_with('\n') {
+                out.write_all(b"\n")?;
+            }
+        }
+        _ => {
+            out.write_all(raw.as_bytes())?;
+            if !raw.ends_with('\n') {
+                out.write_all(b"\n")?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Executes `hexing-unit config <init|path|show>`.

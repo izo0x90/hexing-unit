@@ -605,7 +605,7 @@ pub fn compute_pane_constraints_for_width(
             } else {
                 1
             };
-            let total_w = (inner_w + border_overhead).min(u16::MAX as usize) as u16;
+            let total_w = inner_w.saturating_add(border_overhead).min(u16::MAX as usize) as u16;
             if idx == panes.len() - 1 {
                 Constraint::Min(total_w)
             } else {

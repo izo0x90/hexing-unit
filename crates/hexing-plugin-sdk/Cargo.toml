@@ -1,0 +1,7 @@
+[package]
+name = "hexing-plugin-sdk"
+version = "0.1.0"
+edition = "2024"
+description = "Canonical C-ABI contract, panic-safe FFI trampolines, and text helpers for hexing-unit plugins."
+
+[dependencies]

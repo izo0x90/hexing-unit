@@ -52,17 +52,17 @@ Build the **best human + agentic reverse engineering tool out there**, anchored 
   - Live PTY TUI E2E (`70x20`, `80x24`, `130x32` with VT100 capture): Welcome hints, `Ctrl+p` showing `.bin` files, real measured idle CPU `~0%` (was `17.0%`), 1 GiB sparse RSS, `?` scrollable Help, calm multi-row `which-key` + `Esc` cancel, `:` Goto, `g/` match-index sync, `m`/`gm` pins, `gd`/`]d`/`[d` diffs, `gS` cross-slot search, `v` view switch, wide emoji/CJK/Bidi safety.
   - Live CLI E2E: `dump` (`toon`/`hex`/`raw`/`text`), `search` (`text`/`hex`/`--literal`/`-i`/`--all-slots`), `diff`, `config init` -> edit override -> `config show`, `--agent-help`, exit codes `0/1/2`.
   - Fresh Blind Agent MCP Fluency Audit (`self` subagent, `Model: "inherit"`, zero source access) against live `--mcp` binary verifying all 10 pre-Track-4 findings are resolved.
-- **Commit SHA:** *(landed in Stage 1 Track 4 milestone commit)*
+- **Commit SHA:** `519528f`
 
-### [ ] Stage 2A: `crates/hexing-plugin-sdk` + Plugin #1 (`plugin.file_inspector`)
+### [x] Stage 2A: `crates/hexing-plugin-sdk` + Plugin #1 (`plugin.file_inspector`)
 - **Goal:** Establish clean Cargo workspace plugin SDK (`HEXING_ABI_VERSION`, panic-safe FFI wrappers, persistent zero-UB scratch buffers) and ship the "front door" RE triage plugin.
 - **Capabilities:**
-  - Magic/MIME detection + `goblin` container parsing (ELF32/64, PE32/32+, Mach-O 32/64, archives) + pure-Rust signatures (ZIP, PNG, PDF, WASM, Gzip, SQLite, Tar).
-  - VA <-> file-offset mapping, sections/segments, entry point, imports/exports/symbols.
-  - Sliding-window Shannon entropy profile + crypto-constant detection (AES S-box, SHA-256/MD5 IVs, CRC32, ChaCha20).
-  - Multi-encoding strings summary (ASCII, UTF-16LE, UTF-16BE) with offsets & section tags.
-  - Full 3-modality E2E: compiled `.so` loaded via `--plugin-dir` in TUI (`v`), CLI (`plugins`, `plugin`), and MCP (always-visible `tools/list`, `tools/call`, `set_view_mode`).
-- **Commit SHA:** *(pending)*
+  - Magic/MIME detection + `goblin` container parsing (ELF32/64, PE32/32+, Mach-O 32/64 + Universal Fat, bounded Unix `ar` archives) + pure-Rust signatures (ZIP, PNG, PDF, WASM, Gzip, SQLite, Tar).
+  - VA <-> file-offset mapping, sections/segments, entry point, imports/exports/symbols, phased parsing with truncated-prefix fallback and OOM/DoS header caps.
+  - Single-pass sliding-window Shannon entropy profile + XOR-masked bitmask-filtered crypto-constant detection (AES S-box, SHA-256/SHA-1/MD5 IVs, CRC32 anchored at +4, ChaCha20).
+  - Multi-encoding strings summary (ASCII, UTF-16LE, UTF-16BE) with offsets, VA/section tags, O(K log K) shadow suppression, and adjacent ASCII/UTF-16 preservation.
+  - Full 3-modality E2E: compiled release `.so` verified live via `--plugin-dir` in TUI PTY (`v` -> 3 non-collapsed panes + row scroll), CLI (`plugins`, `plugin`, `dump --view`), and MCP (`tools/list`, `FileHead` tools, `set_view_mode`, `read_viewport`).
+- **Commit SHA:** *(Stage 2A milestone commit)*
 
 ### [ ] Stage 2B: Plugin #2 (`plugin.disassembler`)
 - **Goal:** Multi-arch demand-driven sliding-window disassembler (x86/x64, ARM32, ARM64/AArch64, RISC-V, MIPS via Capstone).
@@ -108,3 +108,4 @@ Build the **best human + agentic reverse engineering tool out there**, anchored 
 
 ## 5. Checkpoint & Decision Log
 - `2026-12-24`: Locked master runbook & anti-decay checkpoint gate; upgraded Plugin #2 from `plugin.sqlite` to `plugin.disassembler` and added Plugin #3 `plugin.struct_lens` (subsuming SQLite and other formats as declarative templates).
+- `2026-12-24`: Completed Stage 2A (`crates/hexing-plugin-sdk` + `plugins/file_inspector` + host ABI/schema/slice-policy/narrow-terminal hardening) through all 6 Staff Engineering Gate steps including 3-auditor adversarial plan review, 3-auditor adversarial code audit & full remediation, and live 3-modality release `.so` E2E verification.
