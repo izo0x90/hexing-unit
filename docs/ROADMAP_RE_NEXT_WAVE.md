@@ -71,16 +71,16 @@ Build the **best human + agentic reverse engineering tool out there**, anchored 
   - 4-pane TUI & Pure-TOON MCP viewport: `Address | Bytes | Mnemonic | Operands/Target` with resolved relative branch/call targets.
   - Callable 3-modality tools: `disasm_at(offset, arch, count)`, `find_prologues`, `basic_blocks` (local CFG summary).
   - Full 3-modality E2E on real compiled ELF/x86_64 + synthetic ARM64/RISC-V byte blobs.
-- **Commit SHA:** *(Stage 2B milestone commit)*
+- **Commit SHA:** `ec4d507`
 
-### [ ] Stage 2C: Plugin #3 (`plugin.struct_lens`)
+### [x] Stage 2C: Plugin #3 (`plugin.struct_lens`)
 - **Goal:** Live declarative binary struct / template engine ("Agent-Iterative 010 Editor / ImHex").
 - **Capabilities:**
   - Declarative schema (JSON/TOML): `u8..u64`/`i8..i64` LE/BE, `f32`/`f64`, fixed & length-prefixed arrays, `cstr`/UTF-16 strings, bitflags, enums, nested structs, relative offset jumps.
   - Multi-pane TUI & Pure-TOON MCP view: `Field | Offset | Type | Raw | Value`, plus MCP/CLI `apply_schema` / `list_templates` tools for iterative agent schema refinement.
   - Embedded starter templates: SQLite 100-byte header + B-tree page header, PNG chunk, ZIP local file header, ELF64 header, PE DOS/COFF header.
   - Full 3-modality E2E proving agent iterative schema hypothesis & refinement loop.
-- **Commit SHA:** *(pending)*
+- **Commit SHA:** *(Stage 2C milestone commit)*
 
 ### [ ] Stage 3A: Masked Hex Wildcard Search + Match Context Chunking
 - **Goal:** Upgrade core SIMD streaming search & agent context ergonomics.
@@ -110,3 +110,4 @@ Build the **best human + agentic reverse engineering tool out there**, anchored 
 - `2026-12-24`: Locked master runbook & anti-decay checkpoint gate; upgraded Plugin #2 from `plugin.sqlite` to `plugin.disassembler` and added Plugin #3 `plugin.struct_lens` (subsuming SQLite and other formats as declarative templates).
 - `2026-12-24`: Completed Stage 2A (`crates/hexing-plugin-sdk` + `plugins/file_inspector` + host ABI/schema/slice-policy/narrow-terminal hardening) through all 6 Staff Engineering Gate steps including 3-auditor adversarial plan review, 3-auditor adversarial code audit & full remediation, and live 3-modality release `.so` E2E verification.
 - `2026-12-25`: Completed Stage 2B (`plugins/disassembler` + host `PluginSlicePolicy::CursorSlice` + CLI/MCP/TUI parity & hardening) through all 6 Staff Engineering Gate steps including 3-auditor adversarial plan review, 3-auditor adversarial code audit & full remediation, and live 3-modality release `.so` E2E verification on `/bin/ls`.
+- `2026-12-25`: Completed Stage 2C (`plugins/struct_lens` declarative binary struct & template engine: JSON/TOML dual parser, O(V+E) validator, bounded evaluator, 8 starter templates, 5-pane viewport + live raw scalar probe, zero-file MCP tools) through all 6 Staff Engineering Gate steps including 3-auditor adversarial plan review, 3-auditor adversarial code audit & full remediation, and live 3-modality release `.so` E2E verification on `/bin/ls`.

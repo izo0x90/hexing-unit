@@ -947,6 +947,17 @@ name = "hexing-plugin-sdk"
 version = "0.1.0"
 
 [[package]]
+name = "hexing-plugin-struct-lens"
+version = "0.1.0"
+dependencies = [
+ "hexing-plugin-sdk",
+ "serde",
+ "serde_json",
+ "toml",
+ "toon-format",
+]
+
+[[package]]
 name = "hexing_unit"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,17 @@
+[package]
+name = "hexing-plugin-struct-lens"
+version = "0.1.0"
+edition = "2024"
+description = "Live declarative binary struct and template engine C-ABI plugin for hexing-unit (JSON/TOML schemas, enums, bitflags, conditionals, dynamic jumps, embedded RE templates)."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+hexing-plugin-sdk = { path = "../../crates/hexing-plugin-sdk" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+toml = "0.8"
+
+[dev-dependencies]
+toon-format = "0.7"
