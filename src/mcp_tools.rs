@@ -363,6 +363,36 @@ impl McpServer {
         Ok((slice.bytes, slice.offset))
     }
 
+    fn read_bounded_plugin_slice(
+        &mut self,
+        slot_id: Option<crate::slots::SlotId>,
+        offset: u64,
+        explicit_len: Option<u64>,
+        default_len: usize,
+        ceiling: usize,
+    ) -> Result<(Vec<u8>, u64), McpError> {
+        let len = match explicit_len {
+            Some(v) => usize::try_from(v).map_err(|_| {
+                McpError::InvalidArgs(format!(
+                    "Parameter 'length' {} exceeds slice limit {}",
+                    v, ceiling
+                ))
+            })?,
+            None => default_len,
+        };
+        if len > ceiling {
+            return Err(McpError::InvalidArgs(format!(
+                "Requested length {} exceeds plugin slice limit {}",
+                len, ceiling
+            )));
+        }
+        let slice = self
+            .engine
+            .read_slot_slice(slot_id, offset, len, ceiling)
+            .map_err(|e| McpError::ExecutionFailed(e.to_string()))?;
+        Ok((slice.bytes, slice.offset))
+    }
+
     fn read_bytes_for_plugin_tool(
         &mut self,
         slot_id: Option<crate::slots::SlotId>,
@@ -372,32 +402,29 @@ impl McpServer {
     ) -> Result<(Vec<u8>, u64), McpError> {
         let (policy_default_len, ceiling) =
             crate::plugin_tools::resolve_plugin_slice_bounds(self.mcp_config.max_read_bytes, policy);
+        if policy == PluginSlicePolicy::CursorSlice {
+            let offset = match explicit_offset {
+                Some(off) => off,
+                None => self
+                    .engine
+                    .resolve_slot_cursor_offset(slot_id)
+                    .map_err(|e| McpError::ExecutionFailed(e.to_string()))?,
+            };
+            return self.read_bounded_plugin_slice(
+                slot_id,
+                offset,
+                explicit_len,
+                policy_default_len,
+                ceiling,
+            );
+        }
         if explicit_offset.is_some() || explicit_len.is_some() {
             let offset = explicit_offset.unwrap_or(0);
             let default_len = match policy {
                 PluginSlicePolicy::Viewport => self.mcp_config.default_read_bytes.min(ceiling),
-                PluginSlicePolicy::FileHead => policy_default_len,
+                PluginSlicePolicy::FileHead | PluginSlicePolicy::CursorSlice => policy_default_len,
             };
-            let len = match explicit_len {
-                Some(v) => usize::try_from(v).map_err(|_| {
-                    McpError::InvalidArgs(format!(
-                        "Parameter 'length' {} exceeds slice limit {}",
-                        v, ceiling
-                    ))
-                })?,
-                None => default_len,
-            };
-            if len > ceiling {
-                return Err(McpError::InvalidArgs(format!(
-                    "Requested length {} exceeds plugin slice limit {}",
-                    len, ceiling
-                )));
-            }
-            let slice = self
-                .engine
-                .read_slot_slice(slot_id, offset, len, ceiling)
-                .map_err(|e| McpError::ExecutionFailed(e.to_string()))?;
-            return Ok((slice.bytes, slice.offset));
+            return self.read_bounded_plugin_slice(slot_id, offset, explicit_len, default_len, ceiling);
         }
 
         if policy == PluginSlicePolicy::FileHead {

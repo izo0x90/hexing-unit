@@ -373,21 +373,17 @@ fn dispatch_subcommand(
         }
         Command::Dump(d_args) => {
             emit_plugin_warnings(plugin_warnings);
-            run_dump_command(&d_args, backing_config, plugin_manager, &mut writer)
+            run_dump_command(&d_args, backing_config, plugin_manager, app_config.mcp.max_read_bytes, &mut writer)
         }
         Command::Search(s_args) => run_search_command(&s_args, backing_config, &mut writer),
         Command::Diff(diff_args) => run_diff_command(&diff_args, backing_config, &mut writer),
         Command::Plugin(pt_args) => {
             emit_plugin_warnings(plugin_warnings);
-            let (_, plugin_ceiling) = hexing_unit::plugin_tools::resolve_plugin_slice_bounds(
-                app_config.mcp.max_read_bytes,
-                hexing_unit::plugin_tools::PluginSlicePolicy::FileHead,
-            );
             run_plugin_tool_command(
                 &pt_args,
                 backing_config,
                 plugin_manager,
-                plugin_ceiling,
+                app_config.mcp.max_read_bytes,
                 &mut writer,
             )
         }
@@ -431,7 +427,7 @@ fn run_default_mode(
         };
         let stdout = std::io::stdout();
         let mut writer = BufWriter::new(stdout.lock());
-        return run_dump_command(&dump_args, &backing_config, &plugin_manager, &mut writer);
+        return run_dump_command(&dump_args, &backing_config, &plugin_manager, app_config.mcp.max_read_bytes, &mut writer);
     }
     let mut tui_config = TuiRuntimeConfig::from_app_config(app_config)?;
     apply_picker_cli_overrides(&args, &mut tui_config)?;

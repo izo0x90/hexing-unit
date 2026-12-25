@@ -1,0 +1,14 @@
+[package]
+name = "hexing-plugin-disassembler"
+version = "0.1.0"
+edition = "2024"
+description = "Multi-architecture Capstone 0.14 disassembler, prologue scanner, and local basic-block CFG plugin for hexing-unit."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+hexing-plugin-sdk = { path = "../../crates/hexing-plugin-sdk" }
+capstone = { version = "0.14", default-features = false, features = ["full", "std", "arch_x86", "arch_arm", "arch_arm64", "arch_riscv", "arch_mips"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }

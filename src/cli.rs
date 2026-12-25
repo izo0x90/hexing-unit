@@ -22,7 +22,7 @@ use crate::config::{
     CLI_ADDR_HEX_DIGITS_32, CLI_ADDR_HEX_DIGITS_64, CLI_ASCII_PRINTABLE_MAX,
     CLI_ASCII_PRINTABLE_MIN, CLI_HEADER_INIT_CAP, CLI_HEX_CELL_STRIDE, CLI_OUTPUT_INIT_CAP,
     CLI_STREAM_CHUNK_BYTES, CLI_TOON_ROW_MULT, CLI_TOON_ROW_OVERHEAD,
-    DEFAULT_CLI_PLUGIN_SLICE_BYTES, HARD_MAX_HEX_WIDTH, HARD_MAX_MCP_READ_BYTES,
+    HARD_MAX_HEX_WIDTH, HARD_MAX_MCP_READ_BYTES,
     TRANSFORMER_ID_HEX_SYMBOL, TRANSFORMER_ID_PLAIN_TEXT,
 };
 use crate::plugin::{PluginLoadWarning, PluginManager, PluginToolArgs as ToolArgsMap, PluginToolSpec};
@@ -312,6 +312,7 @@ pub fn run_dump_command(
     args: &DumpArgs,
     backing_config: &BackingConfig,
     plugin_manager: &PluginManager,
+    configured_max_read_bytes: usize,
     out: &mut impl Write,
 ) -> Result<u8, CliError> {
     if args.width == 0 || args.width > HARD_MAX_HEX_WIDTH {
@@ -345,6 +346,7 @@ pub fn run_dump_command(
             offset,
             requested_len,
             plugin_manager,
+            configured_max_read_bytes,
             out,
         );
     }
@@ -638,6 +640,7 @@ fn run_dump_plugin_view(
     offset: u64,
     requested_len: Option<u64>,
     plugin_manager: &PluginManager,
+    configured_max_read_bytes: usize,
     out: &mut impl Write,
 ) -> Result<u8, CliError> {
     let mut transformer = plugin_manager.create_transformer(view_id).map_err(|e| {
@@ -646,19 +649,22 @@ fn run_dump_plugin_view(
             view_id, e
         ))
     })?;
+    let (default_len, ceiling) = crate::plugin_tools::resolve_plugin_slice_bounds(
+        configured_max_read_bytes,
+        crate::plugin_tools::PluginSlicePolicy::FileHead,
+    );
     let available = file_size.saturating_sub(offset);
-    let max_len = HARD_MAX_MCP_READ_BYTES as u64;
     let slice_len = match requested_len {
         Some(req) => {
-            if req > max_len {
+            if req > ceiling as u64 {
                 return Err(CliError::usage(format!(
                     "plugin view --length {} exceeds ceiling {} bytes",
-                    req, HARD_MAX_MCP_READ_BYTES
+                    req, ceiling
                 )));
             }
             req.min(available) as usize
         }
-        None => available.min(DEFAULT_CLI_PLUGIN_SLICE_BYTES as u64) as usize,
+        None => available.min(default_len as u64) as usize,
     };
 
     let data = read_bounded_slice(handle, offset, slice_len)?;
@@ -877,6 +883,19 @@ fn parse_cli_tool_args(
         map.insert(key.to_string(), parsed_val);
     }
 
+    if let Some(sp) = spec {
+        for routing_key in ["offset", "length", "slot_id"] {
+            if map.contains_key(routing_key)
+                && !crate::plugin_tools::plugin_declares_property(sp, routing_key)
+            {
+                return Err(CliError::usage(format!(
+                    "CLI plugin argument '{}' is a host routing option; use --offset / --length flags instead",
+                    routing_key
+                )));
+            }
+        }
+    }
+
     Ok(ToolArgsMap::from_map(map))
 }
 
@@ -885,11 +904,20 @@ pub fn run_plugin_tool_command(
     args: &PluginToolArgs,
     backing_config: &BackingConfig,
     plugin_manager: &PluginManager,
-    max_slice_bytes: usize,
+    configured_max_read_bytes: usize,
     out: &mut impl Write,
 ) -> Result<u8, CliError> {
     let offset = parse_cli_offset("--offset", &args.offset)?;
-    let ceiling = max_slice_bytes.clamp(1, HARD_MAX_MCP_READ_BYTES);
+    let matched_spec = plugin_manager.all_plugin_tool_specs().into_iter().find(|sp| {
+        (sp.plugin_id == args.plugin_or_view || sp.view_id == args.plugin_or_view)
+            && sp.tool_name == args.tool
+    });
+    let policy = matched_spec
+        .as_ref()
+        .map(|sp| sp.slice_policy)
+        .unwrap_or(crate::plugin_tools::PluginSlicePolicy::FileHead);
+    let (default_len, ceiling) =
+        crate::plugin_tools::resolve_plugin_slice_bounds(configured_max_read_bytes, policy);
     let requested_len = match args.length.as_deref() {
         Some(raw) => {
             let parsed = parse_cli_offset("--length", raw)?;
@@ -901,13 +929,8 @@ pub fn run_plugin_tool_command(
             }
             parsed as usize
         }
-        None => DEFAULT_CLI_PLUGIN_SLICE_BYTES.min(ceiling),
+        None => default_len,
     };
-
-    let matched_spec = plugin_manager.all_plugin_tool_specs().into_iter().find(|sp| {
-        (sp.plugin_id == args.plugin_or_view || sp.view_id == args.plugin_or_view)
-            && sp.tool_name == args.tool
-    });
     let tool_args = parse_cli_tool_args(args, matched_spec.as_ref())?;
     let backing = FileBacking::open(&args.file, backing_config)?;
     let handle = backing.read_handle();

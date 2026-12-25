@@ -62,16 +62,16 @@ Build the **best human + agentic reverse engineering tool out there**, anchored 
   - Single-pass sliding-window Shannon entropy profile + XOR-masked bitmask-filtered crypto-constant detection (AES S-box, SHA-256/SHA-1/MD5 IVs, CRC32 anchored at +4, ChaCha20).
   - Multi-encoding strings summary (ASCII, UTF-16LE, UTF-16BE) with offsets, VA/section tags, O(K log K) shadow suppression, and adjacent ASCII/UTF-16 preservation.
   - Full 3-modality E2E: compiled release `.so` verified live via `--plugin-dir` in TUI PTY (`v` -> 3 non-collapsed panes + row scroll), CLI (`plugins`, `plugin`, `dump --view`), and MCP (`tools/list`, `FileHead` tools, `set_view_mode`, `read_viewport`).
-- **Commit SHA:** *(Stage 2A milestone commit)*
+- **Commit SHA:** `5bfb366`
 
-### [ ] Stage 2B: Plugin #2 (`plugin.disassembler`)
+### [x] Stage 2B: Plugin #2 (`plugin.disassembler`)
 - **Goal:** Multi-arch demand-driven sliding-window disassembler (x86/x64, ARM32, ARM64/AArch64, RISC-V, MIPS via Capstone).
 - **Capabilities:**
   - Auto-detect arch from container headers (ELF/PE/Mach-O) or explicit arch override for raw firmware/shellcode.
   - 4-pane TUI & Pure-TOON MCP viewport: `Address | Bytes | Mnemonic | Operands/Target` with resolved relative branch/call targets.
   - Callable 3-modality tools: `disasm_at(offset, arch, count)`, `find_prologues`, `basic_blocks` (local CFG summary).
   - Full 3-modality E2E on real compiled ELF/x86_64 + synthetic ARM64/RISC-V byte blobs.
-- **Commit SHA:** *(pending)*
+- **Commit SHA:** *(Stage 2B milestone commit)*
 
 ### [ ] Stage 2C: Plugin #3 (`plugin.struct_lens`)
 - **Goal:** Live declarative binary struct / template engine ("Agent-Iterative 010 Editor / ImHex").
@@ -109,3 +109,4 @@ Build the **best human + agentic reverse engineering tool out there**, anchored 
 ## 5. Checkpoint & Decision Log
 - `2026-12-24`: Locked master runbook & anti-decay checkpoint gate; upgraded Plugin #2 from `plugin.sqlite` to `plugin.disassembler` and added Plugin #3 `plugin.struct_lens` (subsuming SQLite and other formats as declarative templates).
 - `2026-12-24`: Completed Stage 2A (`crates/hexing-plugin-sdk` + `plugins/file_inspector` + host ABI/schema/slice-policy/narrow-terminal hardening) through all 6 Staff Engineering Gate steps including 3-auditor adversarial plan review, 3-auditor adversarial code audit & full remediation, and live 3-modality release `.so` E2E verification.
+- `2026-12-25`: Completed Stage 2B (`plugins/disassembler` + host `PluginSlicePolicy::CursorSlice` + CLI/MCP/TUI parity & hardening) through all 6 Staff Engineering Gate steps including 3-auditor adversarial plan review, 3-auditor adversarial code audit & full remediation, and live 3-modality release `.so` E2E verification on `/bin/ls`.

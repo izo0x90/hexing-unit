@@ -444,6 +444,33 @@ impl FileEngine {
         })
     }
 
+    /// Resolves, freshness-checks, and clamps the target slot's exact `cursor_offset`
+    /// before performing a `PluginSlicePolicy::CursorSlice` read.
+    pub fn resolve_slot_cursor_offset(&mut self, slot_id: Option<SlotId>) -> Result<u64> {
+        let is_focus = slot_id.is_none() || slot_id == self.slots.focus_id();
+        if is_focus {
+            self.sync_focus_slot_metadata();
+        }
+        let slot = self.slots.resolve_target_mut(slot_id)?;
+        let _ = slot.check_freshness();
+        let file_len = slot.file_size();
+        let raw_cursor = if is_focus {
+            self.cursor_offset
+        } else {
+            slot.cursor_offset
+        };
+        let cursor = if file_len == 0 {
+            0
+        } else {
+            raw_cursor.min(file_len.saturating_sub(1))
+        };
+        slot.cursor_offset = cursor;
+        if is_focus {
+            self.cursor_offset = cursor;
+        }
+        Ok(cursor)
+    }
+
     /// Resolves and clamps the cursor & aligned viewport start for an agent render request.
     fn resolve_slot_agent_window(
         &mut self,

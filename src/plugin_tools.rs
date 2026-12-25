@@ -77,6 +77,10 @@ pub enum PluginSlicePolicy {
     /// Read a bounded file-head slice `[0, min(file_size, plugin_slice_ceiling))` for full
     /// header/section/entropy/strings analysis without requiring explicit `offset`/`length`.
     FileHead,
+    /// Read a bounded byte slice anchored strictly at the target slot's `cursor_offset`
+    /// (`slice.offset == cursor_offset`), preventing viewport-start misalignment on
+    /// instruction or struct decoders.
+    CursorSlice,
 }
 
 impl PluginSlicePolicy {
@@ -84,6 +88,7 @@ impl PluginSlicePolicy {
         match raw {
             "viewport" => Some(Self::Viewport),
             "file_head" => Some(Self::FileHead),
+            "cursor_slice" => Some(Self::CursorSlice),
             _ => None,
         }
     }
@@ -472,7 +477,7 @@ pub fn validate_mcp_tool_schema(raw_schema: &str) -> crate::Result<()> {
                 .is_some();
             if !valid_policy {
                 return Err(crate::Error::InvalidOperation(format!(
-                    "Invalid plugin tool slice_policy {}: expected 'viewport' or 'file_head'",
+                    "Invalid plugin tool slice_policy {}: expected 'viewport', 'file_head', or 'cursor_slice'",
                     policy_val
                 )));
             }
@@ -500,13 +505,12 @@ pub fn resolve_plugin_slice_bounds(
     let clamped_cfg = configured_max_read_bytes.clamp(1, HARD_MAX_MCP_READ_BYTES);
     match policy {
         PluginSlicePolicy::Viewport => (clamped_cfg, clamped_cfg),
+        PluginSlicePolicy::CursorSlice => (DEFAULT_MCP_MAX_READ_BYTES.min(clamped_cfg), clamped_cfg),
         PluginSlicePolicy::FileHead => {
-            let ceiling = if clamped_cfg < DEFAULT_MCP_MAX_READ_BYTES {
-                clamped_cfg
+            let ceiling = if clamped_cfg == DEFAULT_MCP_MAX_READ_BYTES {
+                DEFAULT_CLI_PLUGIN_SLICE_BYTES.min(HARD_MAX_MCP_READ_BYTES)
             } else {
                 clamped_cfg
-                    .max(DEFAULT_CLI_PLUGIN_SLICE_BYTES)
-                    .min(HARD_MAX_MCP_READ_BYTES)
             };
             let default_len = DEFAULT_CLI_PLUGIN_SLICE_BYTES.min(ceiling);
             (default_len, ceiling)
