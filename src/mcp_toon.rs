@@ -139,6 +139,18 @@ pub struct OriginDto {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct SlotSearchHistoryRowDto {
+    pub seq: u64,
+    pub query: String,
+    pub mode: String,
+    pub direction: String,
+    pub match_count: usize,
+    pub next_offset: Option<u64>,
+    pub stop_reason: String,
+    pub done: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct EmptyFileInfoDto {
     pub file_open: bool,
     pub slot_id: Option<String>,
@@ -159,6 +171,8 @@ pub struct EmptyFileInfoDto {
     pub viewport_end: Option<u64>,
     pub buffer_capacity: usize,
     pub status: String,
+    pub search_history_total: usize,
+    pub search_history: Vec<SlotSearchHistoryRowDto>,
 }
 
 impl ToonEncode for EmptyFileInfoDto {
@@ -182,6 +196,8 @@ impl ToonEncode for EmptyFileInfoDto {
         w.write_field_null("viewport_end");
         w.write_field_u64("buffer_capacity", self.buffer_capacity as u64);
         w.write_field_str("status", &self.status);
+        w.write_field_u64("search_history_total", 0);
+        w.write_empty_array_field("search_history");
     }
 }
 
@@ -206,6 +222,8 @@ pub struct SlotInfoDto {
     pub viewport_end: u64,
     pub buffer_capacity: usize,
     pub status: String,
+    pub search_history_total: usize,
+    pub search_history: Vec<SlotSearchHistoryRowDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub origin: Option<OriginDto>,
 }
@@ -231,6 +249,46 @@ fn write_pins_table(w: &mut ToonWriter<'_>, pins: &[PinDto]) {
     }
 }
 
+fn write_slot_search_history_table(w: &mut ToonWriter<'_>, rows: &[SlotSearchHistoryRowDto]) {
+    if rows.is_empty() {
+        w.write_empty_array_field("search_history");
+        return;
+    }
+    w.write_table_header(
+        "search_history",
+        rows.len(),
+        &[
+            "seq",
+            "query",
+            "mode",
+            "direction",
+            "match_count",
+            "next_offset",
+            "stop_reason",
+            "done",
+        ],
+    );
+    for row in rows {
+        w.push_raw("  ");
+        w.write_u64(row.seq);
+        w.push_char('\t');
+        w.write_cell_str(&row.query);
+        w.push_char('\t');
+        w.write_cell_str(&row.mode);
+        w.push_char('\t');
+        w.write_cell_str(&row.direction);
+        w.push_char('\t');
+        w.write_u64(row.match_count as u64);
+        w.push_char('\t');
+        w.write_cell_opt_u64(row.next_offset);
+        w.push_char('\t');
+        w.write_cell_str(&row.stop_reason);
+        w.push_char('\t');
+        w.write_cell_bool(row.done);
+        w.push_char('\n');
+    }
+}
+
 impl ToonEncode for SlotInfoDto {
     fn encode_toon(&self, w: &mut ToonWriter<'_>) {
         w.write_field_bool("file_open", self.file_open);
@@ -252,6 +310,8 @@ impl ToonEncode for SlotInfoDto {
         w.write_field_u64("viewport_end", self.viewport_end);
         w.write_field_u64("buffer_capacity", self.buffer_capacity as u64);
         w.write_field_str("status", &self.status);
+        w.write_field_u64("search_history_total", self.search_history_total as u64);
+        write_slot_search_history_table(w, &self.search_history);
         if let Some(origin) = &self.origin {
             w.begin_object_field("origin");
             w.write_field_str("producer", &origin.producer);
@@ -431,6 +491,12 @@ pub struct SearchMatchRowDto {
     pub offset: u64,
     pub length: u64,
     pub end: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ctx_start: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ctx_hex: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ctx_ascii: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -447,6 +513,8 @@ pub struct StreamSearchDto {
     pub done: bool,
     pub match_count: usize,
     pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_bytes: Option<usize>,
     pub matches: Vec<SearchMatchRowDto>,
 }
 
@@ -464,11 +532,23 @@ impl ToonEncode for StreamSearchDto {
         w.write_field_bool("done", self.done);
         w.write_field_u64("match_count", self.match_count as u64);
         w.write_field_bool("truncated", self.truncated);
+        let with_ctx = self.context_bytes.is_some_and(|cb| cb > 0);
+        if let Some(cb) = self.context_bytes.filter(|&n| n > 0) {
+            w.write_field_u64("context_bytes", cb as u64);
+        }
         if self.matches.is_empty() {
             w.write_empty_array_field("matches");
             return;
         }
-        w.write_table_header("matches", self.matches.len(), &["offset", "length", "end"]);
+        if with_ctx {
+            w.write_table_header(
+                "matches",
+                self.matches.len(),
+                &["offset", "length", "end", "ctx_start", "ctx_hex", "ctx_ascii"],
+            );
+        } else {
+            w.write_table_header("matches", self.matches.len(), &["offset", "length", "end"]);
+        }
         for m in &self.matches {
             w.push_raw("  ");
             w.write_u64(m.offset);
@@ -476,6 +556,14 @@ impl ToonEncode for StreamSearchDto {
             w.write_u64(m.length);
             w.push_char('\t');
             w.write_u64(m.end);
+            if with_ctx {
+                w.push_char('\t');
+                w.write_cell_opt_u64(m.ctx_start);
+                w.push_char('\t');
+                w.write_cell_str(m.ctx_hex.as_deref().unwrap_or(""));
+                w.push_char('\t');
+                w.write_cell_str(m.ctx_ascii.as_deref().unwrap_or(""));
+            }
             w.push_char('\n');
         }
     }
@@ -487,6 +575,12 @@ pub struct CrossSlotMatchRowDto {
     pub offset: u64,
     pub length: u64,
     pub end: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ctx_start: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ctx_hex: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ctx_ascii: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -505,7 +599,48 @@ pub struct CrossSlotSearchDto {
     pub done: bool,
     pub match_count: usize,
     pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_bytes: Option<usize>,
     pub matches: Vec<CrossSlotMatchRowDto>,
+}
+
+fn write_cross_slot_matches_table(
+    w: &mut ToonWriter<'_>,
+    with_ctx: bool,
+    matches: &[CrossSlotMatchRowDto],
+) {
+    if matches.is_empty() {
+        w.write_empty_array_field("matches");
+        return;
+    }
+    if with_ctx {
+        w.write_table_header(
+            "matches",
+            matches.len(),
+            &["slot_id", "offset", "length", "end", "ctx_start", "ctx_hex", "ctx_ascii"],
+        );
+    } else {
+        w.write_table_header("matches", matches.len(), &["slot_id", "offset", "length", "end"]);
+    }
+    for m in matches {
+        w.push_raw("  ");
+        w.write_cell_str(&m.slot_id);
+        w.push_char('\t');
+        w.write_u64(m.offset);
+        w.push_char('\t');
+        w.write_u64(m.length);
+        w.push_char('\t');
+        w.write_u64(m.end);
+        if with_ctx {
+            w.push_char('\t');
+            w.write_cell_opt_u64(m.ctx_start);
+            w.push_char('\t');
+            w.write_cell_str(m.ctx_hex.as_deref().unwrap_or(""));
+            w.push_char('\t');
+            w.write_cell_str(m.ctx_ascii.as_deref().unwrap_or(""));
+        }
+        w.push_char('\n');
+    }
 }
 
 impl ToonEncode for CrossSlotSearchDto {
@@ -524,26 +659,11 @@ impl ToonEncode for CrossSlotSearchDto {
         w.write_field_bool("done", self.done);
         w.write_field_u64("match_count", self.match_count as u64);
         w.write_field_bool("truncated", self.truncated);
-        if self.matches.is_empty() {
-            w.write_empty_array_field("matches");
-            return;
+        let with_ctx = self.context_bytes.is_some_and(|cb| cb > 0);
+        if let Some(cb) = self.context_bytes.filter(|&n| n > 0) {
+            w.write_field_u64("context_bytes", cb as u64);
         }
-        w.write_table_header(
-            "matches",
-            self.matches.len(),
-            &["slot_id", "offset", "length", "end"],
-        );
-        for m in &self.matches {
-            w.push_raw("  ");
-            w.write_cell_str(&m.slot_id);
-            w.push_char('\t');
-            w.write_u64(m.offset);
-            w.push_char('\t');
-            w.write_u64(m.length);
-            w.push_char('\t');
-            w.write_u64(m.end);
-            w.push_char('\n');
-        }
+        write_cross_slot_matches_table(w, with_ctx, &self.matches);
     }
 }
 
@@ -646,6 +766,129 @@ impl ToonEncode for ReadBytesDto {
         w.write_field_bool("stale", self.stale);
         w.write_field_str("hex", &self.hex);
         w.write_field_str("ascii", &self.ascii);
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ReadContextDto {
+    pub slot_id: String,
+    pub anchor_offset: u64,
+    pub window_start: u64,
+    pub window_end: u64,
+    pub length: usize,
+    pub before_len: usize,
+    pub after_len: usize,
+    pub file_size: u64,
+    pub bof: bool,
+    pub eof: bool,
+    pub stale: bool,
+    pub before_hex: String,
+    pub before_ascii: String,
+    pub after_hex: String,
+    pub after_ascii: String,
+}
+
+impl ToonEncode for ReadContextDto {
+    fn encode_toon(&self, w: &mut ToonWriter<'_>) {
+        w.write_field_str("slot_id", &self.slot_id);
+        w.write_field_u64("anchor_offset", self.anchor_offset);
+        w.write_field_u64("window_start", self.window_start);
+        w.write_field_u64("window_end", self.window_end);
+        w.write_field_u64("length", self.length as u64);
+        w.write_field_u64("before_len", self.before_len as u64);
+        w.write_field_u64("after_len", self.after_len as u64);
+        w.write_field_u64("file_size", self.file_size);
+        w.write_field_bool("bof", self.bof);
+        w.write_field_bool("eof", self.eof);
+        w.write_field_bool("stale", self.stale);
+        w.write_field_str("before_hex", &self.before_hex);
+        w.write_field_str("before_ascii", &self.before_ascii);
+        w.write_field_str("after_hex", &self.after_hex);
+        w.write_field_str("after_ascii", &self.after_ascii);
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchHistoryRowDto {
+    pub seq: u64,
+    pub query: String,
+    pub mode: String,
+    pub direction: String,
+    pub start_offset: u64,
+    pub next_offset: Option<u64>,
+    pub match_count: usize,
+    pub first_match_offset: Option<u64>,
+    pub last_match_offset: Option<u64>,
+    pub bytes_scanned: u64,
+    pub stop_reason: String,
+    pub done: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchHistoryDto {
+    pub slot_id: String,
+    pub total: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cleared_count: Option<usize>,
+    pub entries: Vec<SearchHistoryRowDto>,
+}
+
+impl ToonEncode for SearchHistoryDto {
+    fn encode_toon(&self, w: &mut ToonWriter<'_>) {
+        w.write_field_str("slot_id", &self.slot_id);
+        w.write_field_u64("total", self.total as u64);
+        if let Some(cleared) = self.cleared_count {
+            w.write_field_u64("cleared_count", cleared as u64);
+        }
+        if self.entries.is_empty() {
+            w.write_empty_array_field("entries");
+            return;
+        }
+        w.write_table_header(
+            "entries",
+            self.entries.len(),
+            &[
+                "seq",
+                "query",
+                "mode",
+                "direction",
+                "start_offset",
+                "next_offset",
+                "match_count",
+                "first_match_offset",
+                "last_match_offset",
+                "bytes_scanned",
+                "stop_reason",
+                "done",
+            ],
+        );
+        for e in &self.entries {
+            w.push_raw("  ");
+            w.write_u64(e.seq);
+            w.push_char('\t');
+            w.write_cell_str(&e.query);
+            w.push_char('\t');
+            w.write_cell_str(&e.mode);
+            w.push_char('\t');
+            w.write_cell_str(&e.direction);
+            w.push_char('\t');
+            w.write_u64(e.start_offset);
+            w.push_char('\t');
+            w.write_cell_opt_u64(e.next_offset);
+            w.push_char('\t');
+            w.write_u64(e.match_count as u64);
+            w.push_char('\t');
+            w.write_cell_opt_u64(e.first_match_offset);
+            w.push_char('\t');
+            w.write_cell_opt_u64(e.last_match_offset);
+            w.push_char('\t');
+            w.write_u64(e.bytes_scanned);
+            w.push_char('\t');
+            w.write_cell_str(&e.stop_reason);
+            w.push_char('\t');
+            w.write_cell_bool(e.done);
+            w.push_char('\n');
+        }
     }
 }
 

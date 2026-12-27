@@ -88,7 +88,7 @@ pub enum AppSignal {
     JumpToOffset(u64),
     JumpToBufferTop,
     JumpToBufferBottom,
-    StartSearch { query: String, offset: u64 },
+    StartSearch { query: String, offset: u64, record_history: bool },
     FocusSlot(crate::slots::SlotId),
     JumpToSlotOffset(crate::slots::SlotId, u64),
     CycleSlot(bool),
@@ -155,8 +155,8 @@ impl std::fmt::Debug for AppSignal {
             }
             AppSignal::JumpToBufferTop => write!(f, "JumpToBufferTop"),
             AppSignal::JumpToBufferBottom => write!(f, "JumpToBufferBottom"),
-            AppSignal::StartSearch { query, offset } => {
-                write!(f, "StartSearch('{}', {})", query, offset)
+            AppSignal::StartSearch { query, offset, record_history } => {
+                write!(f, "StartSearch('{}', {}, hist={})", query, offset, record_history)
             }
             AppSignal::FocusSlot(id) => write!(f, "FocusSlot({})", id),
             AppSignal::JumpToSlotOffset(id, offset) => {
@@ -561,6 +561,8 @@ pub struct UIApp {
     pub footer_state: FooterState,
     pub pending_signal: Option<AppSignal>,
     pub search_input: String,
+    pub search_history_cursor: Option<usize>,
+    pub search_history_draft: String,
     pub input_mode: InputMode,
     pub pending_reload_action: Option<AppAction>,
     event_signals: Vec<AppSignal>,
@@ -723,6 +725,8 @@ impl UIApp {
             footer_state: FooterState::Normal,
             pending_signal: None,
             search_input: String::new(),
+            search_history_cursor: None,
+            search_history_draft: String::new(),
             input_mode: InputMode::Normal,
             pending_reload_action: None,
             event_signals: Vec::new(),
@@ -835,6 +839,7 @@ impl UIApp {
     /// Synchronizes the base UI layer and local cursor with the newly focused slot
     /// (or returns to `WelcomeComponent` when the final open slot is closed).
     pub fn sync_active_slot_layer(&mut self) {
+        self.close_search_prompt_on_slot_change();
         if self.engine.active_view().is_none() {
             self.replace_base_layer(AppLayer::Welcome(WelcomeComponent::new()));
             return;
@@ -908,31 +913,20 @@ impl UIApp {
                 self.engine.set_status(EngineStatus::Loading { target_offset: file_len });
                 Some(AppSignal::JumpToBufferBottom)
             }
-            AppSignal::StartSearch { query, offset } => {
+            AppSignal::StartSearch { query, offset, record_history } => {
                 self.cancel_and_join_search();
                 self.engine.set_status(EngineStatus::Loading { target_offset: *offset });
-                Some(AppSignal::StartSearch { query: query.clone(), offset: *offset })
+                Some(AppSignal::StartSearch {
+                    query: query.clone(),
+                    offset: *offset,
+                    record_history: *record_history,
+                })
             }
             AppSignal::LoadMoreGrepMatches(forward) => {
-                let active_cursor_offset = self.engine.cursor_offset;
-                let load_offset = if *forward {
-                    self.engine
-                        .grep_state
-                        .matches
-                        .last()
-                        .map(|m| m.end)
-                        .unwrap_or(active_cursor_offset)
-                } else {
-                    self.engine
-                        .grep_state
-                        .matches
-                        .first()
-                        .map(|m| m.start)
-                        .unwrap_or(active_cursor_offset)
-                };
+                let load_offset = self.grep_load_more_offset(*forward);
                 let query = self.engine.grep_state.query.clone();
                 self.engine.set_status(EngineStatus::Loading { target_offset: load_offset });
-                Some(AppSignal::StartSearch { query, offset: load_offset })
+                Some(AppSignal::StartSearch { query, offset: load_offset, record_history: false })
             }
             _ => None,
         }
@@ -1042,14 +1036,23 @@ impl UIApp {
         }
     }
 
-    fn spawn_background_search(&mut self, query_str: String, load_offset: u64) {
-        if let Err(e) = self.engine.start_search(
+    fn spawn_background_search(
+        &mut self,
+        query_str: String,
+        load_offset: u64,
+        record_history: bool,
+    ) {
+        if let Err(e) = self.engine.start_search_with_history(
             query_str,
             load_offset,
             self.config.picker.match_limit,
             self.config.picker.search_chunk_size,
+            record_history,
         ) {
-            self.engine.grep_state.error = Some(e.to_string());
+            let msg = e.to_string();
+            self.engine.grep_state.error = Some(msg.clone());
+            self.engine.set_status(EngineStatus::ErrorBanner(msg));
+            self.footer_state = FooterState::Normal;
         } else {
             self.footer_state = FooterState::BackgroundSearch;
         }
@@ -1125,8 +1128,8 @@ impl UIApp {
                 self.engine.set_status(EngineStatus::Ready);
                 self.footer_state = FooterState::Normal;
             }
-            AppSignal::StartSearch { query, offset } => {
-                self.spawn_background_search(query, offset);
+            AppSignal::StartSearch { query, offset, record_history } => {
+                self.spawn_background_search(query, offset, record_history);
             }
             _ => self.handle_signal(signal, cols, rows)?,
         }
@@ -1181,17 +1184,16 @@ impl UIApp {
     }
 
     fn process_polled_search_results(&mut self) {
-        if self.engine.poll_search_results() {
+        if self.engine.poll_search_results() && self.footer_state != FooterState::SearchPrompt {
             self.footer_state = FooterState::Normal;
             let active_idx = self.engine.grep_state.active_match_index;
-            let m_opt = active_idx.and_then(|idx| self.engine.grep_state.matches.get(idx));
-            if let Some(m) = m_opt {
+            if let Some(m) = active_idx.and_then(|idx| self.engine.grep_state.matches.get(idx)) {
                 let target_offset = m.start;
-                let (cols, rows) = if let Some(ref layout) = self.cached_layout {
-                    (layout.cols, layout.rows)
-                } else {
-                    (layout_consts::DEFAULT_LAYOUT_COLS, layout_consts::DEFAULT_LAYOUT_ROWS)
-                };
+                let (cols, rows) = self
+                    .cached_layout
+                    .as_ref()
+                    .map(|l| (l.cols, l.rows))
+                    .unwrap_or((layout_consts::DEFAULT_LAYOUT_COLS, layout_consts::DEFAULT_LAYOUT_ROWS));
                 let _ = self.handle_signal(AppSignal::JumpToOffset(target_offset), cols, rows);
             }
         }
@@ -1366,37 +1368,39 @@ impl UIApp {
         }
         match action {
             AppAction::TypeChar(c) => {
+                self.reset_search_prompt_history();
                 self.search_input.push(*c);
                 self.engine.is_dirty = true;
-                true
             }
             AppAction::Backspace => {
+                self.reset_search_prompt_history();
                 self.search_input.pop();
                 self.engine.is_dirty = true;
-                true
             }
+            AppAction::MoveCursorUp => self.cycle_search_prompt_history(true),
+            AppAction::MoveCursorDown => self.cycle_search_prompt_history(false),
             AppAction::CancelSearch | AppAction::DismissFinder => {
+                self.reset_search_prompt_history();
                 self.footer_state = FooterState::Normal;
                 self.input_mode = InputMode::Normal;
                 self.engine.is_dirty = true;
-                true
             }
             AppAction::ConfirmSelection => {
+                self.reset_search_prompt_history();
                 self.footer_state = FooterState::Normal;
                 self.input_mode = InputMode::Normal;
                 self.engine.is_dirty = true;
-
                 if !self.search_input.is_empty() {
                     let active_cursor_offset = self.engine.cursor_offset;
                     let query = self.search_input.clone();
                     self.engine.set_status(EngineStatus::Loading { target_offset: active_cursor_offset });
                     self.footer_state = FooterState::LoadingBlock;
-                    self.pending_signal = Some(AppSignal::StartSearch { query, offset: active_cursor_offset });
+                    self.pending_signal = Some(AppSignal::StartSearch { query, offset: active_cursor_offset, record_history: true });
                 }
-                true
             }
-            _ => false,
+            _ => {}
         }
+        true
     }
 
     fn handle_next_prev_match(&mut self, action: &AppAction, signals: &mut Vec<AppSignal>) {
@@ -1433,7 +1437,7 @@ impl UIApp {
 
         if should_trigger_load {
             let query = self.engine.grep_state.query.clone();
-            signals.push(AppSignal::StartSearch { query, offset: load_offset });
+            signals.push(AppSignal::StartSearch { query, offset: load_offset, record_history: false });
         } else {
             self.engine.grep_state.active_match_index = Some(next_idx);
             let target_offset = self.engine.grep_state.matches[next_idx].start;
@@ -1489,20 +1493,8 @@ impl UIApp {
                 picker.update_preview(cols);
                 picker
             }),
-            AppAction::Search => {
-                self.footer_state = FooterState::SearchPrompt;
-                self.search_input.clear();
-                self.input_mode = InputMode::Insert;
-                self.engine.is_dirty = true;
-            }
-            AppAction::CancelSearch => {
-                self.engine.cancel_and_join_search();
-                self.engine.grep_state.matches.clear();
-                self.engine.grep_state.active_match_index = None;
-                self.engine.grep_state.query.clear();
-                self.footer_state = FooterState::Normal;
-                self.engine.is_dirty = true;
-            }
+            AppAction::Search => self.open_search_prompt(),
+            AppAction::CancelSearch => self.clear_active_search(),
             AppAction::NextMatch | AppAction::PrevMatch => self.handle_next_prev_match(action, signals),
             AppAction::NextSlot => signals.push(AppSignal::CycleSlot(true)),
             AppAction::PrevSlot => signals.push(AppSignal::CycleSlot(false)),
@@ -1808,7 +1800,10 @@ impl UIApp {
             }
             return Ok(true);
         }
-        if self.active_modal.is_open() {
+        if self.active_modal.is_open()
+            || self.footer_state == FooterState::SearchPrompt
+            || self.footer_state == FooterState::CancelSearchPrompt
+        {
             return Ok(false);
         }
 
@@ -2332,10 +2327,15 @@ mod tests {
         let (tx, rx_mock) = std::sync::mpsc::channel();
         tx.send(Ok(crate::search::GrepSearchResult {
             query: "error".to_string(),
+            is_hex: false,
+            start_offset: 0,
             matches,
             active_match_index: None,
             has_more_forward,
             has_more_backward,
+            bytes_scanned: 30,
+            stop_reason: crate::search_stream::SearchStopReason::Eof,
+            done: true,
         }))
         .unwrap();
         app.engine.grep_receiver = Some(rx_mock);

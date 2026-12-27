@@ -1,5 +1,5 @@
-//! Cross-slot streaming search, binary comparison (`compare_slots`), and derived-slot
-//! orchestration on [`FileEngine`].
+//! Cross-slot streaming search, binary comparison (`compare_slots`), match context
+//! chunking, per-slot search history, and derived-slot orchestration on [`FileEngine`].
 
 use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
@@ -10,10 +10,69 @@ use crate::config::MAX_CROSS_SLOT_TARGETS;
 use crate::cross_slot::{CrossSlotSearchResult, CrossSlotTarget, SearchScope};
 use crate::diff_stream::{DiffBudget, StreamDiffResult};
 use crate::engine::{CompareState, EngineSignal, FileEngine, SlotSliceRead};
-use crate::search::SearchQueryOptions;
+use crate::search::{GrepSearchResult, GrepSearchState, QueryMode, SearchQueryOptions};
+use crate::search_context::{
+    compute_match_context_window, read_handle_slice_into, split_context_read,
+    validate_read_context_bounds, ContextReadResult, MatchContext, SearchHistoryEntry,
+};
 use crate::search_stream::{SearchBudget, SearchDirection, StreamSearchResult};
 use crate::slots::{OpenSlotResult, SlotId, SlotOrigin};
 use crate::{Error, Result};
+
+fn query_mode_label(opts: SearchQueryOptions, is_hex: bool) -> &'static str {
+    match opts.mode {
+        QueryMode::Hex => "hex",
+        QueryMode::Text => "text",
+        QueryMode::Auto => {
+            if is_hex {
+                "hex"
+            } else {
+                "text"
+            }
+        }
+    }
+}
+
+fn entry_from_stream_result(
+    query: &str,
+    mode: &str,
+    result: &StreamSearchResult,
+) -> SearchHistoryEntry {
+    SearchHistoryEntry {
+        seq: 0,
+        query: query.to_string(),
+        mode: mode.to_string(),
+        direction: result.direction,
+        start_offset: result.start_offset,
+        next_offset: result.next_offset,
+        match_count: result.matches.len(),
+        first_match_offset: result.matches.first().map(|m| m.start),
+        last_match_offset: result.matches.last().map(|m| m.start),
+        bytes_scanned: result.bytes_scanned,
+        stop_reason: result.stop_reason,
+        done: result.done,
+    }
+}
+
+fn entry_from_grep_result(result: &GrepSearchResult) -> SearchHistoryEntry {
+    SearchHistoryEntry {
+        seq: 0,
+        query: result.query.clone(),
+        mode: if result.is_hex { "hex" } else { "text" }.to_string(),
+        direction: SearchDirection::Forward,
+        start_offset: result.start_offset,
+        next_offset: result
+            .has_more_forward
+            .then(|| result.matches.last().map(|m| m.end))
+            .flatten(),
+        match_count: result.matches.len(),
+        first_match_offset: result.matches.first().map(|m| m.start),
+        last_match_offset: result.matches.last().map(|m| m.start),
+        bytes_scanned: result.bytes_scanned,
+        stop_reason: result.stop_reason,
+        done: result.done,
+    }
+}
 
 impl FileEngine {
     /// Registers an in-memory derived stream as a first-class slot (Lego Stud 4),
@@ -49,8 +108,82 @@ impl FileEngine {
         Ok(result)
     }
 
+    /// Resolves the live [`GrepSearchState`] for a Focus or Ambient slot (accounting for
+    /// `FileEngine`'s live Focus mirror so Focus Slot history is never read as empty).
+    pub(crate) fn slot_grep_state_ref(
+        &self,
+        slot_id: Option<SlotId>,
+    ) -> Result<(SlotId, &GrepSearchState)> {
+        let slot = self.slots.resolve_target(slot_id)?;
+        let resolved_id = slot.id;
+        if Some(resolved_id) == self.slots.focus_id() {
+            Ok((resolved_id, &self.grep_state))
+        } else {
+            Ok((resolved_id, &slot.grep_state))
+        }
+    }
+
+    /// Mutable Focus/Ambient-safe accessor for a slot's live [`GrepSearchState`].
+    pub(crate) fn slot_grep_state_mut(
+        &mut self,
+        slot_id: Option<SlotId>,
+    ) -> Result<(SlotId, &mut GrepSearchState)> {
+        let resolved_id = self.slots.resolve_target(slot_id)?.id;
+        if Some(resolved_id) == self.slots.focus_id() {
+            Ok((resolved_id, &mut self.grep_state))
+        } else {
+            let slot = self.slots.resolve_target_mut(Some(resolved_id))?;
+            Ok((resolved_id, &mut slot.grep_state))
+        }
+    }
+
+    /// Records a [`SearchHistoryEntry`] on `slot_id` (routing Focus Slot to `self.grep_state`).
+    pub fn record_slot_search_history(&mut self, slot_id: SlotId, entry: SearchHistoryEntry) {
+        if let Ok((_, gs)) = self.slot_grep_state_mut(Some(slot_id)) {
+            gs.history.record(entry);
+        }
+    }
+
+    pub(crate) fn record_grep_result_for_focus(&mut self, result: &GrepSearchResult) {
+        if result.query.is_empty() {
+            return;
+        }
+        self.grep_state
+            .history
+            .record(entry_from_grep_result(result));
+    }
+
+    pub(crate) fn record_grep_result_for_slot(
+        &mut self,
+        slot_id: SlotId,
+        result: &GrepSearchResult,
+    ) {
+        if result.query.is_empty() {
+            return;
+        }
+        self.record_slot_search_history(slot_id, entry_from_grep_result(result));
+    }
+
+    /// Returns `(resolved_slot_id, total_entries, recent_entries)` for `slot_id`.
+    pub fn slot_search_history(
+        &self,
+        slot_id: Option<SlotId>,
+        limit: usize,
+    ) -> Result<(SlotId, usize, Vec<SearchHistoryEntry>)> {
+        let (resolved_id, gs) = self.slot_grep_state_ref(slot_id)?;
+        Ok((resolved_id, gs.history.len(), gs.history.recent(limit)))
+    }
+
+    /// Clears all search history entries on `slot_id` and returns `(resolved_slot_id, cleared)`.
+    pub fn clear_slot_search_history(&mut self, slot_id: Option<SlotId>) -> Result<(SlotId, usize)> {
+        let (resolved_id, gs) = self.slot_grep_state_mut(slot_id)?;
+        let cleared = gs.history.clear();
+        Ok((resolved_id, cleared))
+    }
+
     /// Runs a resumable directional streaming SIMD search over the Focus Slot or an
-    /// Ambient Slot, storing discovered matches on that slot.
+    /// Ambient Slot, storing discovered matches and search history on that slot.
+    #[allow(clippy::too_many_arguments)]
     pub fn stream_search_slot(
         &mut self,
         slot_id: Option<SlotId>,
@@ -76,6 +209,7 @@ impl FileEngine {
     }
 
     /// Range-clamped variant of [`Self::stream_search_slot`] supporting optional `range_bound`.
+    #[allow(clippy::too_many_arguments)]
     pub fn stream_search_slot_range(
         &mut self,
         slot_id: Option<SlotId>,
@@ -88,6 +222,7 @@ impl FileEngine {
         cancel_token: &Arc<AtomicBool>,
         on_progress: Option<&mut dyn FnMut(u64, u64)>,
     ) -> Result<StreamSearchResult> {
+        let query_opts = query_mode.into();
         let targets_focus = slot_id.is_none() || slot_id == self.slots.focus_id();
         if targets_focus {
             self.cancel_and_join_search();
@@ -96,7 +231,12 @@ impl FileEngine {
         let (resolved_id, file_path, mut read_handle, file_len) = {
             let slot = self.slots.resolve_target_mut(slot_id)?;
             let _ = slot.check_freshness();
-            (slot.id, slot.path.clone(), slot.read_handle(), slot.file_size())
+            (
+                slot.id,
+                slot.path.clone(),
+                slot.read_handle(),
+                slot.file_size(),
+            )
         };
         if Some(resolved_id) == focus_id {
             self.clamp_focus_cursor_to_len(file_len);
@@ -106,7 +246,7 @@ impl FileEngine {
             &mut read_handle,
             &file_path,
             query,
-            query_mode,
+            query_opts,
             start_offset,
             range_bound,
             direction,
@@ -115,7 +255,8 @@ impl FileEngine {
             on_progress,
         )?;
 
-        self.store_slot_stream_matches(resolved_id, query, direction, &result);
+        let mode_label = query_mode_label(query_opts, result.is_hex);
+        self.store_slot_stream_matches(resolved_id, query, mode_label, direction, &result);
         Ok(result)
     }
 
@@ -123,6 +264,7 @@ impl FileEngine {
         &mut self,
         resolved_id: SlotId,
         query: &str,
+        mode_label: &str,
         direction: SearchDirection,
         result: &StreamSearchResult,
     ) {
@@ -135,22 +277,21 @@ impl FileEngine {
         };
         let more_fwd = direction == SearchDirection::Forward && !result.done;
         let more_bwd = direction == SearchDirection::Backward && !result.done;
-        let target_state = if Some(resolved_id) == self.slots.focus_id() {
+        let is_focus = Some(resolved_id) == self.slots.focus_id();
+        if is_focus {
             self.is_dirty = true;
-            Some(&mut self.grep_state)
-        } else {
-            self.slots
-                .resolve_target_mut(Some(resolved_id))
-                .ok()
-                .map(|s| &mut s.grep_state)
-        };
-        if let Some(gs) = target_state {
+        }
+        if let Ok((_, gs)) = self.slot_grep_state_mut(Some(resolved_id)) {
             gs.query = query.to_string();
             gs.matches = result.matches.clone();
             gs.active_match_index = active_idx;
             gs.has_more_forward = more_fwd;
             gs.has_more_backward = more_bwd;
             gs.error = None;
+            if !query.is_empty() {
+                gs.history
+                    .record(entry_from_stream_result(query, mode_label, result));
+            }
         }
     }
 
@@ -209,7 +350,12 @@ impl FileEngine {
             let (slot_id, path, handle, file_size) = {
                 let slot = self.slots.resolve_target_mut(Some(id))?;
                 let _ = slot.check_freshness();
-                (slot.id, slot.path.clone(), slot.read_handle(), slot.file_size())
+                (
+                    slot.id,
+                    slot.path.clone(),
+                    slot.read_handle(),
+                    slot.file_size(),
+                )
             };
             if Some(id) == focus_id {
                 self.clamp_focus_cursor_to_len(file_size);
@@ -233,8 +379,9 @@ impl FileEngine {
         }
     }
 
-    /// Runs a resumable multi-slot streaming search over `scope` without mutating
-    /// Focus Slot selection or overwriting the Focus Slot's `grep_state`.
+    /// Runs a resumable multi-slot streaming search over `scope`, recording per-slot search
+    /// history on every scanned slot without overwriting the Focus Slot's active `grep_state.matches`.
+    #[allow(clippy::too_many_arguments)]
     pub fn stream_search_slots(
         &mut self,
         scope: SearchScope,
@@ -247,18 +394,42 @@ impl FileEngine {
         cancel_token: &Arc<AtomicBool>,
         on_progress: Option<&mut dyn FnMut(u64, u64)>,
     ) -> Result<CrossSlotSearchResult> {
+        let query_opts = query_mode.into();
         let targets = self.prepare_cross_slot_targets(&scope)?;
-        crate::cross_slot::stream_search_slots(
+        let result = crate::cross_slot::stream_search_slots(
             &targets,
             query,
-            query_mode,
+            query_opts,
             resume_slot_id,
             start_offset,
             direction,
             budget,
             cancel_token,
             on_progress,
-        )
+        )?;
+        if !query.is_empty() {
+            let mode_label = query_mode_label(query_opts, result.is_hex);
+            for stat in &result.slot_stats {
+                self.record_slot_search_history(
+                    stat.slot_id,
+                    SearchHistoryEntry {
+                        seq: 0,
+                        query: query.to_string(),
+                        mode: mode_label.to_string(),
+                        direction: result.direction,
+                        start_offset: stat.start_offset,
+                        next_offset: stat.next_offset,
+                        match_count: stat.match_count,
+                        first_match_offset: stat.first_match_offset,
+                        last_match_offset: stat.last_match_offset,
+                        bytes_scanned: stat.bytes_scanned,
+                        stop_reason: stat.stop_reason,
+                        done: stat.done,
+                    },
+                );
+            }
+        }
+        Ok(result)
     }
 
     /// Probes freshness on `slot_a` and `slot_b` and clones lock-free read handles for diffing.
@@ -294,6 +465,7 @@ impl FileEngine {
 
     /// Runs a resumable streaming binary comparison across two open slots (or two regions
     /// of the same slot when `slot_a == slot_b`) and caches discovered runs in `compare_state`.
+    #[allow(clippy::too_many_arguments)]
     pub fn compare_slots(
         &mut self,
         slot_a: SlotId,
@@ -375,11 +547,6 @@ impl FileEngine {
     }
 
     /// Reads a bounded raw byte slice from a slot without SIGBUS or integer overflow.
-    ///
-    /// - Rejects `length > max_read_bytes` prior to allocation.
-    /// - Uses `slot.find_pinned_slice` fast path when a covering pin exists.
-    /// - Computes clamped length via `file_size.saturating_sub(offset).min(length as u64)`.
-    /// - Reads through `BackingReadHandle::read_at_guarded` in bounded chunks and propagates `slot.stale`.
     pub fn read_slot_slice(
         &mut self,
         slot_id: Option<SlotId>,
@@ -412,7 +579,7 @@ impl FileEngine {
         }
 
         let clamped_len = file_size.saturating_sub(offset).min(length as u64) as usize;
-        if let Some(pinned) = slot.find_pinned_slice(offset, clamped_len) {
+        if let Some(pinned) = slot.find_fresh_pinned_slice(offset, clamped_len) {
             let bytes = pinned.to_vec();
             let eof = offset.saturating_add(bytes.len() as u64) >= file_size;
             return Ok(SlotSliceRead {
@@ -431,8 +598,8 @@ impl FileEngine {
             stale = stale || slot.stale;
         }
         let updated_size = slot.file_size();
-        let eof = offset.saturating_add(bytes.len() as u64) >= updated_size
-            || bytes.len() < clamped_len;
+        let eof =
+            offset.saturating_add(bytes.len() as u64) >= updated_size || bytes.len() < clamped_len;
 
         Ok(SlotSliceRead {
             slot_id: resolved_id,
@@ -444,8 +611,109 @@ impl FileEngine {
         })
     }
 
+    /// Reads a bounded context window `[anchor - before, anchor + after)` around `offset`
+    /// (defaulting to the target slot's live clamped cursor), using fresh pins + guarded reads.
+    pub fn read_slot_context(
+        &mut self,
+        slot_id: Option<SlotId>,
+        offset: Option<u64>,
+        before_bytes: u64,
+        after_bytes: u64,
+        max_read_bytes: usize,
+    ) -> Result<ContextReadResult> {
+        let (before, after) =
+            validate_read_context_bounds(before_bytes, after_bytes, max_read_bytes)?;
+        let anchor_offset = match offset {
+            Some(off) => off,
+            None => self.resolve_slot_cursor_offset(slot_id)?,
+        };
+        let (resolved_id, file_size, stale) = {
+            let slot = self.slots.resolve_target_mut(slot_id)?;
+            let _ = slot.check_freshness();
+            (slot.id, slot.file_size(), slot.stale)
+        };
+        if anchor_offset > file_size {
+            return Ok(ContextReadResult {
+                slot_id: Some(resolved_id),
+                anchor_offset,
+                window_start: anchor_offset,
+                window_end: anchor_offset,
+                before_bytes: Vec::new(),
+                after_bytes: Vec::new(),
+                file_size,
+                bof: false,
+                eof: true,
+                stale,
+            });
+        }
+        let window_start = anchor_offset.saturating_sub(before as u64);
+        let desired_end = anchor_offset
+            .saturating_add(after as u64)
+            .min(file_size);
+        let desired_len = desired_end.saturating_sub(window_start) as usize;
+        let read = self.read_slot_slice(
+            Some(resolved_id),
+            window_start,
+            desired_len,
+            max_read_bytes,
+        )?;
+        split_context_read(
+            Some(resolved_id),
+            anchor_offset,
+            window_start,
+            desired_len,
+            read.bytes,
+            read.file_size,
+            stale || read.stale,
+        )
+    }
+
+    /// Batch-reads bounded match contexts for one slot with a single freshness probe,
+    /// fresh `PinnedRegion` fast-path lookup, single handle clone, and one reusable scratch buffer.
+    pub fn read_match_contexts(
+        &mut self,
+        slot_id: SlotId,
+        ranges: &[(u64, u64)],
+        context_bytes: usize,
+    ) -> Result<Vec<MatchContext>> {
+        if ranges.is_empty() || context_bytes == 0 {
+            return Ok(Vec::new());
+        }
+        let slot = self.slots.resolve_target_mut(Some(slot_id))?;
+        let _ = slot.check_freshness();
+        let file_size = slot.file_size();
+        let handle = slot.read_handle();
+        let mut scratch = Vec::new();
+        let mut out = Vec::with_capacity(ranges.len());
+        for &(m_start, m_end) in ranges {
+            let (ctx_start, desired) =
+                compute_match_context_window(m_start, m_end, context_bytes);
+            let clamped = file_size.saturating_sub(ctx_start).min(desired as u64) as usize;
+            if clamped == 0 {
+                out.push(MatchContext {
+                    ctx_start,
+                    bytes: Vec::new(),
+                });
+                continue;
+            }
+            if let Some(pinned) = slot.find_fresh_pinned_slice(ctx_start, clamped) {
+                out.push(MatchContext {
+                    ctx_start,
+                    bytes: pinned.to_vec(),
+                });
+                continue;
+            }
+            let got = read_handle_slice_into(&handle, ctx_start, desired, &mut scratch)?;
+            out.push(MatchContext {
+                ctx_start,
+                bytes: scratch[..got].to_vec(),
+            });
+        }
+        Ok(out)
+    }
+
     /// Resolves, freshness-checks, and clamps the target slot's exact `cursor_offset`
-    /// before performing a `PluginSlicePolicy::CursorSlice` read.
+    /// before performing a `PluginSlicePolicy::CursorSlice` or `read_context` read.
     pub fn resolve_slot_cursor_offset(&mut self, slot_id: Option<SlotId>) -> Result<u64> {
         let is_focus = slot_id.is_none() || slot_id == self.slots.focus_id();
         if is_focus {
@@ -499,7 +767,8 @@ impl FileEngine {
             if is_focus {
                 self.transformer.align_to_row_start(cursor, eff_cols)
             } else {
-                slot.ensure_transformer_with_width_mode(self.hex_width_mode).align_to_row_start(cursor, eff_cols)
+                slot.ensure_transformer_with_width_mode(self.hex_width_mode)
+                    .align_to_row_start(cursor, eff_cols)
             }
         } else {
             cur_start
@@ -581,22 +850,6 @@ fn read_guarded_chunked(
     clamped_len: usize,
 ) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
-    buf.try_reserve_exact(clamped_len).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::OutOfMemory,
-            format!("failed to allocate {} bytes for slot slice read", clamped_len),
-        )
-    })?;
-    buf.resize(clamped_len, 0);
-    let mut n = 0usize;
-    while n < clamped_len {
-        let chunk_end = (n + crate::config::CLI_STREAM_CHUNK_BYTES).min(clamped_len);
-        let got = handle.read_at_guarded(offset.saturating_add(n as u64), &mut buf[n..chunk_end])?;
-        if got == 0 {
-            break;
-        }
-        n += got;
-    }
-    buf.truncate(n);
+    let _ = read_handle_slice_into(handle, offset, clamped_len, &mut buf)?;
     Ok(buf)
 }

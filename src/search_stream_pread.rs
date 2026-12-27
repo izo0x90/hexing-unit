@@ -273,6 +273,42 @@ fn step_pread_forward(
     Ok(stop)
 }
 
+fn compute_pread_backward_window(
+    old_cursor: u64,
+    eff_min: u64,
+    file_len: u64,
+    bwd_read_cap: Option<u64>,
+    rem: u64,
+    buf_len: usize,
+    budget: SearchBudget,
+) -> (u64, u64, usize) {
+    let end_limit = bwd_read_cap.map_or(file_len, |cap| file_len.min(cap).max(old_cursor));
+    let avail = old_cursor.saturating_sub(eff_min);
+    let actual_overlap = end_limit
+        .saturating_sub(old_cursor)
+        .min(budget.overlap_bytes as u64) as usize;
+    let max_step = buf_len
+        .saturating_sub(actual_overlap)
+        .saturating_sub(1)
+        .max(1) as u64;
+    let step = (budget.chunk_bytes as u64)
+        .min(rem)
+        .min(avail)
+        .min(max_step)
+        .max(1);
+    let chunk_start = old_cursor.saturating_sub(step).max(eff_min);
+    let ctx_start = chunk_start.saturating_sub(1);
+    let read_end = if old_cursor >= end_limit {
+        end_limit
+    } else {
+        old_cursor
+            .saturating_add(budget.overlap_bytes as u64)
+            .min(end_limit)
+    };
+    let want_len = (read_end.saturating_sub(ctx_start) as usize).min(buf_len);
+    (chunk_start, ctx_start, want_len)
+}
+
 fn step_pread_backward(
     handle: &mut BackingReadHandle,
     carry: &mut CarryWindow<'_>,
@@ -290,31 +326,15 @@ fn step_pread_backward(
     }
 
     let old_cursor = state.cursor;
-    let avail = old_cursor.saturating_sub(eff_min);
-    let actual_overlap = file_len
-        .saturating_sub(old_cursor)
-        .min(ctx.budget.overlap_bytes as u64) as usize;
-    let max_step = carry
-        .buf
-        .len()
-        .saturating_sub(actual_overlap)
-        .saturating_sub(1)
-        .max(1) as u64;
-    let step = (ctx.budget.chunk_bytes as u64)
-        .min(rem)
-        .min(avail)
-        .min(max_step)
-        .max(1);
-    let chunk_start = old_cursor.saturating_sub(step).max(eff_min);
-    let ctx_start = chunk_start.saturating_sub(1);
-    let read_end = if old_cursor >= file_len {
-        file_len
-    } else {
-        old_cursor
-            .saturating_add(ctx.budget.overlap_bytes as u64)
-            .min(file_len)
-    };
-    let want_len = (read_end.saturating_sub(ctx_start) as usize).min(carry.buf.len());
+    let (chunk_start, ctx_start, want_len) = compute_pread_backward_window(
+        old_cursor,
+        eff_min,
+        file_len,
+        state.bwd_read_cap,
+        rem,
+        carry.buf.len(),
+        ctx.budget,
+    );
     let valid_len = handle.read_at(ctx_start, &mut carry.buf[..want_len])?;
     let actual_end = ctx_start.saturating_add(valid_len as u64);
 

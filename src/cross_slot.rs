@@ -1,6 +1,6 @@
 //! Multi-slot resumable streaming search orchestrator over open [`crate::slots::FileSlot`] handles.
 //!
-//! Compiles the query regex once, reuses a single lazy [`SearchScratch`] buffer across
+//! Compiles the query matcher once, reuses a single lazy [`SearchScratch`] buffer across
 //! `PagedPread` slots, enforces a single global `(max_matches, max_scan_bytes, timeout_ms)`
 //! budget without `0 == unlimited` wraparound, and emits cumulative monotonic progress.
 
@@ -8,9 +8,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use regex::bytes::Regex;
-
 use crate::backing::{BackingReadHandle, ByteRange};
+use crate::hex_pattern::CompiledSearchMatcher;
 use crate::search::{GrepMatch, ParsedSearchQuery, SearchQueryOptions};
 use crate::search_stream::{
     stream_search_compiled_range, SearchBudget, SearchDirection, SearchScratch, SearchStopReason,
@@ -55,10 +54,25 @@ pub struct CrossSlotMatch {
     pub matched: GrepMatch,
 }
 
+/// Per-slot scan telemetry recorded during multi-slot search for accurate per-slot history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrossSlotScanStat {
+    pub slot_id: SlotId,
+    pub start_offset: u64,
+    pub next_offset: Option<u64>,
+    pub match_count: usize,
+    pub first_match_offset: Option<u64>,
+    pub last_match_offset: Option<u64>,
+    pub bytes_scanned: u64,
+    pub stop_reason: SearchStopReason,
+    pub done: bool,
+}
+
 /// Resumable multi-slot search result serialized to TOON v4.4 or surfaced in the TUI picker.
 #[derive(Debug, Clone)]
 pub struct CrossSlotSearchResult {
     pub matches: Vec<CrossSlotMatch>,
+    pub slot_stats: Vec<CrossSlotScanStat>,
     pub slots_scanned: Vec<SlotId>,
     pub slots_completed: Vec<SlotId>,
     pub slots_remaining: Vec<SlotId>,
@@ -68,6 +82,7 @@ pub struct CrossSlotSearchResult {
     pub done: bool,
     pub bytes_scanned: u64,
     pub direction: SearchDirection,
+    pub is_hex: bool,
 }
 
 fn target_bounds(target: &CrossSlotTarget) -> (u64, u64) {
@@ -142,6 +157,7 @@ fn check_pre_slot_stop(
 fn empty_cross_slot_result(
     targets: &[CrossSlotTarget],
     direction: SearchDirection,
+    is_hex: bool,
 ) -> CrossSlotSearchResult {
     let end_stop = match direction {
         SearchDirection::Forward => SearchStopReason::Eof,
@@ -149,6 +165,7 @@ fn empty_cross_slot_result(
     };
     CrossSlotSearchResult {
         matches: Vec::new(),
+        slot_stats: Vec::new(),
         slots_scanned: Vec::new(),
         slots_completed: targets.iter().map(|t| t.slot_id).collect(),
         slots_remaining: Vec::new(),
@@ -158,11 +175,13 @@ fn empty_cross_slot_result(
         done: true,
         bytes_scanned: 0,
         direction,
+        is_hex,
     }
 }
 
 struct MultiSlotState {
     matches: Vec<CrossSlotMatch>,
+    slot_stats: Vec<CrossSlotScanStat>,
     slots_scanned: Vec<SlotId>,
     slots_completed: Vec<SlotId>,
     bytes_scanned: u64,
@@ -180,12 +199,13 @@ impl MultiSlotState {
         budget: SearchBudget,
     ) -> Self {
         let deadline = if budget.timeout_ms > 0 {
-            Some(Instant::now() + Duration::from_millis(budget.timeout_ms))
+            Instant::now().checked_add(Duration::from_millis(budget.timeout_ms))
         } else {
             None
         };
         Self {
             matches: Vec::new(),
+            slot_stats: Vec::new(),
             slots_scanned: Vec::new(),
             slots_completed: targets[..resume_idx].iter().map(|t| t.slot_id).collect(),
             bytes_scanned: 0,
@@ -202,9 +222,11 @@ impl MultiSlotState {
         next_offset: u64,
         stop_reason: SearchStopReason,
         direction: SearchDirection,
+        is_hex: bool,
     ) -> CrossSlotSearchResult {
         CrossSlotSearchResult {
             matches: self.matches,
+            slot_stats: self.slot_stats,
             slots_scanned: self.slots_scanned,
             slots_completed: self.slots_completed,
             slots_remaining: remaining.iter().map(|t| t.slot_id).collect(),
@@ -214,16 +236,18 @@ impl MultiSlotState {
             done: false,
             bytes_scanned: self.bytes_scanned,
             direction,
+            is_hex,
         }
     }
 
-    fn into_done(self, direction: SearchDirection) -> CrossSlotSearchResult {
+    fn into_done(self, direction: SearchDirection, is_hex: bool) -> CrossSlotSearchResult {
         let stop_reason = match direction {
             SearchDirection::Forward => SearchStopReason::Eof,
             SearchDirection::Backward => SearchStopReason::Bof,
         };
         CrossSlotSearchResult {
             matches: self.matches,
+            slot_stats: self.slot_stats,
             slots_scanned: self.slots_scanned,
             slots_completed: self.slots_completed,
             slots_remaining: Vec::new(),
@@ -233,6 +257,7 @@ impl MultiSlotState {
             done: true,
             bytes_scanned: self.bytes_scanned,
             direction,
+            is_hex,
         }
     }
 }
@@ -240,7 +265,7 @@ impl MultiSlotState {
 #[allow(clippy::too_many_arguments)]
 fn scan_one_target(
     target: &CrossSlotTarget,
-    regex: &Regex,
+    matcher: &CompiledSearchMatcher,
     slot_start: u64,
     direction: SearchDirection,
     budget: SearchBudget,
@@ -284,7 +309,7 @@ fn scan_one_target(
     stream_search_compiled_range(
         &mut local_handle,
         &target.path,
-        regex,
+        matcher,
         slot_start,
         range_bound,
         direction,
@@ -311,7 +336,25 @@ fn resolve_resume_idx(
     }
 }
 
-fn record_target_result(state: &mut MultiSlotState, slot_id: SlotId, res: StreamSearchResult) -> bool {
+fn record_target_result(
+    state: &mut MultiSlotState,
+    slot_id: SlotId,
+    res: StreamSearchResult,
+) -> bool {
+    let first_match_offset = res.matches.first().map(|m| m.start);
+    let last_match_offset = res.matches.last().map(|m| m.start);
+    let match_count = res.matches.len();
+    state.slot_stats.push(CrossSlotScanStat {
+        slot_id,
+        start_offset: res.start_offset,
+        next_offset: res.next_offset,
+        match_count,
+        first_match_offset,
+        last_match_offset,
+        bytes_scanned: res.bytes_scanned,
+        stop_reason: res.stop_reason,
+        done: res.done,
+    });
     state.bytes_scanned = state.bytes_scanned.saturating_add(res.bytes_scanned);
     state.slots_scanned.push(slot_id);
     for matched in res.matches {
@@ -342,19 +385,19 @@ pub fn stream_search_slots(
     mut on_progress: Option<&mut dyn FnMut(u64, u64)>,
 ) -> Result<CrossSlotSearchResult> {
     let parsed = ParsedSearchQuery::parse_with_options(query_str, query_opts.into())?;
+    let is_hex = parsed.is_hex;
     if targets.is_empty() {
-        return Ok(empty_cross_slot_result(targets, direction));
+        return Ok(empty_cross_slot_result(targets, direction, is_hex));
     }
     let resume_idx = resolve_resume_idx(targets, resume_slot_id)?;
-    let Some(regex) = parsed.regex else {
-        return Ok(empty_cross_slot_result(targets, direction));
+    let Some(matcher) = parsed.matcher else {
+        return Ok(empty_cross_slot_result(targets, direction, is_hex));
     };
 
     let mut state = MultiSlotState::new(targets, resume_idx, start_offset, direction, budget);
     for idx in resume_idx..targets.len() {
         let target = &targets[idx];
-        let slot_start =
-            slot_start_offset(idx, resume_idx, target, start_offset, direction);
+        let slot_start = slot_start_offset(idx, resume_idx, target, start_offset, direction);
         if let Some(reason) = check_pre_slot_stop(
             state.matches.len(),
             state.bytes_scanned,
@@ -362,15 +405,36 @@ pub fn stream_search_slots(
             state.deadline,
             cancel_token,
         ) {
-            return Ok(state.into_stopped(&targets[idx..], target.slot_id, slot_start, reason, direction));
+            return Ok(state.into_stopped(
+                &targets[idx..],
+                target.slot_id,
+                slot_start,
+                reason,
+                direction,
+                is_hex,
+            ));
         }
         let res = scan_one_target(
-            target, &regex, slot_start, direction, budget, cancel_token, &mut state, &mut on_progress,
+            target,
+            &matcher,
+            slot_start,
+            direction,
+            budget,
+            cancel_token,
+            &mut state,
+            &mut on_progress,
         )?;
         let (next_off, reason) = (res.next_offset.unwrap_or(slot_start), res.stop_reason);
         if !record_target_result(&mut state, target.slot_id, res) {
-            return Ok(state.into_stopped(&targets[idx..], target.slot_id, next_off, reason, direction));
+            return Ok(state.into_stopped(
+                &targets[idx..],
+                target.slot_id,
+                next_off,
+                reason,
+                direction,
+                is_hex,
+            ));
         }
     }
-    Ok(state.into_done(direction))
+    Ok(state.into_done(direction, is_hex))
 }

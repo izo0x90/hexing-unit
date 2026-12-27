@@ -9,8 +9,9 @@ use hexing_unit::backing::{BackingConfig, BackingMode};
 use hexing_unit::buffered_file::size::parse_offset_or_size;
 use hexing_unit::capabilities::{render_agent_help, render_cli_human_footer};
 use hexing_unit::cli::{
-    run_config_command, run_diff_command, run_dump_command, run_plugin_tool_command,
-    run_plugins_command, run_search_command, CliError, ConfigSubcommand, DiffArgs, DumpArgs,
+    run_config_command, run_context_command, run_diff_command, run_dump_command,
+    run_plugin_tool_command, run_plugins_command, run_search_command, CliError, ConfigSubcommand,
+    ContextArgs, DiffArgs, DumpArgs,
     OutputFormat, PluginToolArgs, PluginsArgs, SearchArgs,
 };
 use hexing_unit::config::{
@@ -24,7 +25,9 @@ use hexing_unit::ui;
 enum Command {
     /// Stream bounded hex, plain-text, or plugin view output of a file
     Dump(DumpArgs),
-    /// Search one or more files using regex, literal (-F), or hex byte patterns (--hex)
+    /// Read a bounded context window [offset-before, offset+after) around an anchor offset
+    Context(ContextArgs),
+    /// Search one or more files using regex, literal (-F), or masked hex patterns (--hex) with optional context (-C)
     Search(SearchArgs),
     /// SIMD-accelerated streaming binary diff between two files
     Diff(DiffArgs),
@@ -374,6 +377,9 @@ fn dispatch_subcommand(
         Command::Dump(d_args) => {
             emit_plugin_warnings(plugin_warnings);
             run_dump_command(&d_args, backing_config, plugin_manager, app_config.mcp.max_read_bytes, &mut writer)
+        }
+        Command::Context(c_args) => {
+            run_context_command(&c_args, backing_config, app_config.mcp.max_read_bytes, &mut writer)
         }
         Command::Search(s_args) => run_search_command(&s_args, backing_config, &mut writer),
         Command::Diff(diff_args) => run_diff_command(&diff_args, backing_config, &mut writer),

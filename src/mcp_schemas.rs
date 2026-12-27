@@ -15,30 +15,97 @@ use crate::cross_slot::SearchScope;
 use crate::diff_stream::DiffBudget;
 use crate::mcp::McpError;
 use crate::search::{ParsedSearchQuery, QueryMode, SearchQueryOptions};
+use crate::search_context::{
+    DEFAULT_READ_CONTEXT_AFTER, DEFAULT_READ_CONTEXT_BEFORE, MAX_SEARCH_CONTEXT_BYTES,
+    MAX_SEARCH_CONTEXT_MATCH_BYTES, MAX_SEARCH_HISTORY_PER_SLOT,
+};
 use crate::search_stream::{SearchBudget, SearchDirection};
 use crate::slots::{PinId, SlotId};
 
 const TOON_SECTION_OVERHEAD: usize = 32;
 
+pub(crate) fn core_tool_allowed_keys(name: &str) -> Option<&'static [&'static str]> {
+    match name {
+        "read_viewport" => Some(&["slot_id", "cols", "rows"]),
+        "read_bytes" => Some(&["slot_id", "offset", "length"]),
+        "read_context" => Some(&["slot_id", "offset", "before_bytes", "after_bytes"]),
+        "list_available_views" => Some(&[]),
+        "set_view_mode" => Some(&["view_id", "slot_id"]),
+        "navigate_offset" => Some(&["offset", "slot_id", "cols", "rows", "include_viewport"]),
+        "open_file" => Some(&["path", "offset", "backing", "preload", "focus", "view_id"]),
+        "slot_info" | "file_info" => Some(&["slot_id"]),
+        "list_workspace_files" => Some(&[
+            "path",
+            "query",
+            "include_hidden",
+            "respect_gitignore",
+            "sniff_binary",
+            "max_entries",
+            "max_depth",
+        ]),
+        "search" => Some(&[
+            "query",
+            "mode",
+            "literal",
+            "case_insensitive",
+            "from_cursor",
+            "scope",
+            "slot_id",
+            "slot_ids",
+            "resume_slot_id",
+            "start_offset",
+            "end_offset",
+            "direction",
+            "max_matches",
+            "max_scan_bytes",
+            "timeout_ms",
+            "context_bytes",
+        ]),
+        "search_history" => Some(&["slot_id", "limit", "clear"]),
+        "list_slots" => Some(&[]),
+        "close_slot" => Some(&["slot_id"]),
+        "pin_region" => Some(&["slot_id", "offset", "len", "label"]),
+        "unpin_region" => Some(&["slot_id", "pin_id"]),
+        "compare_slots" => Some(&[
+            "slot_a",
+            "slot_b",
+            "offset_a",
+            "offset_b",
+            "len_a",
+            "len_b",
+            "max_diffs",
+            "max_scan_bytes",
+            "timeout_ms",
+            "preview_bytes",
+        ]),
+        _ => None,
+    }
+}
+
 pub(crate) fn is_core_tool_name(name: &str) -> bool {
-    matches!(
-        name,
-        "read_viewport"
-            | "list_available_views"
-            | "set_view_mode"
-            | "navigate_offset"
-            | "open_file"
-            | "file_info"
-            | "slot_info"
-            | "list_workspace_files"
-            | "read_bytes"
-            | "search"
-            | "list_slots"
-            | "close_slot"
-            | "pin_region"
-            | "unpin_region"
-            | "compare_slots"
-    )
+    core_tool_allowed_keys(name).is_some()
+}
+
+pub(crate) fn validate_core_tool_args(
+    tool_name: &str,
+    args: &serde_json::Value,
+) -> Result<(), McpError> {
+    let Some(obj) = args.as_object() else {
+        return Err(McpError::InvalidArgs(
+            "Parameter 'arguments' must be a JSON object".to_string(),
+        ));
+    };
+    if let Some(allowed) = core_tool_allowed_keys(tool_name) {
+        for key in obj.keys() {
+            if !allowed.contains(&key.as_str()) {
+                return Err(McpError::InvalidArgs(format!(
+                    "Unknown parameter '{}' for tool '{}'",
+                    key, tool_name
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn slot_id_schema_prop() -> serde_json::Value {
@@ -266,6 +333,39 @@ fn read_bytes_schema(slot_prop: &serde_json::Value) -> serde_json::Value {
     })
 }
 
+fn read_context_schema(slot_prop: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "name": "read_context",
+        "description": "Reads bounded before/after raw byte context around an anchor offset (or current cursor) as split lowercase hex and printable ASCII previews.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "slot_id": slot_prop.clone(),
+                "offset": { "type": ["integer", "string"], "description": "Anchor byte offset (integer, 0xHEX, or unit string; defaults to target slot cursor_offset)" },
+                "before_bytes": { "type": ["integer", "string"], "default": DEFAULT_READ_CONTEXT_BEFORE, "description": "Bytes to read immediately before offset (default 64; before_bytes + after_bytes <= mcp.max_read_bytes)" },
+                "after_bytes": { "type": ["integer", "string"], "default": DEFAULT_READ_CONTEXT_AFTER, "description": "Bytes to read starting at offset (default 64; before_bytes + after_bytes <= mcp.max_read_bytes)" }
+            },
+            "additionalProperties": false
+        }
+    })
+}
+
+fn search_history_schema(slot_prop: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "name": "search_history",
+        "description": "Inspects or clears the per-slot stateful search history ring buffer (newest first, up to 32 entries per slot).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "slot_id": slot_prop.clone(),
+                "limit": { "type": "integer", "minimum": 1, "maximum": MAX_SEARCH_HISTORY_PER_SLOT, "default": MAX_SEARCH_HISTORY_PER_SLOT, "description": "Maximum recent entries to return (1..=32, default 32)" },
+                "clear": { "type": "boolean", "default": false, "description": "If true, clears the slot's search history and returns cleared_count" }
+            },
+            "additionalProperties": false
+        }
+    })
+}
+
 pub(crate) fn core_navigation_tool_schemas() -> Vec<serde_json::Value> {
     let slot_prop = slot_id_schema_prop();
     vec![
@@ -283,6 +383,7 @@ pub(crate) fn core_navigation_tool_schemas() -> Vec<serde_json::Value> {
             }
         }),
         read_bytes_schema(&slot_prop),
+        read_context_schema(&slot_prop),
         serde_json::json!({
             "name": "list_available_views",
             "description": "Lists all registered built-in and dynamic C-ABI plugin views, returning their unique view_id strings, names, and descriptions.",
@@ -341,7 +442,7 @@ fn open_file_and_info_schemas(slot_prop: &serde_json::Value) -> Vec<serde_json::
         }),
         serde_json::json!({
             "name": "slot_info",
-            "description": "Returns metadata for the Focus Slot (or specified slot_id): path, size, backing, staleness, RAM usage, pins, view_id, cursor, and status.",
+            "description": "Returns metadata for the Focus Slot (or specified slot_id): path, size, backing, staleness, RAM usage, pins, view_id, cursor, status, and recent search history.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "slot_id": slot_prop.clone() },
@@ -384,11 +485,11 @@ fn search_tool_schema(slot_prop: &serde_json::Value) -> serde_json::Value {
         "inputSchema": {
             "type": "object",
             "properties": {
-                "query": { "type": "string", "description": "Search pattern (regex/literal text for mode='text', hex bytes for mode='hex')" },
+                "query": { "type": "string", "description": "Search pattern (regex/literal text for mode='text', or exact/masked hex bytes like '48 8B ?? 4? C3' for mode='hex')" },
                 "mode": { "type": "string", "enum": ["text", "hex"], "description": "Search interpretation mode: 'text' or 'hex'" },
                 "literal": { "type": "boolean", "default": false, "description": "Treat text query as an exact literal string (disables regex syntax; invalid with mode='hex')" },
                 "case_insensitive": { "type": "boolean", "default": false, "description": "Case-insensitive ASCII/UTF-8 matching for text queries (invalid with mode='hex')" },
-                "from_cursor": { "type": "boolean", "default": false, "description": "For single-slot search without start_offset: start from the slot's current cursor instead of 0/EOF" },
+                "from_cursor": { "type": "boolean", "default": false, "description": "For single-slot search (mutually exclusive with start_offset): start from the slot's current cursor instead of 0/EOF (compatible with end_offset)" },
                 "scope": { "type": "string", "enum": ["slot", "slots", "all_slots"], "default": "slot", "description": "Target scope: 'slot' (single slot, default), 'slots' (explicit slot_ids), or 'all_slots' (all open slots in ascending slot_id order)" },
                 "slot_id": slot_prop.clone(),
                 "slot_ids": {
@@ -404,7 +505,8 @@ fn search_tool_schema(slot_prop: &serde_json::Value) -> serde_json::Value {
                 "direction": { "type": "string", "enum": ["forward", "backward"], "default": "forward", "description": "Scan direction from start_offset: 'forward' (default) or 'backward'" },
                 "max_matches": { "type": "integer", "minimum": 1, "maximum": MAX_MCP_SEARCH_MATCHES, "default": DEFAULT_MCP_SEARCH_MAX_MATCHES, "description": "Maximum matches to return per slice (capped at 50)" },
                 "max_scan_bytes": { "type": "integer", "minimum": 0, "default": DEFAULT_MCP_SEARCH_MAX_SCAN_BYTES, "description": "Byte budget per slice (default 256 MiB; 0 = unlimited). Resume from next_offset (and next_slot_id for multi-slot) when done=false." },
-                "timeout_ms": { "type": "integer", "minimum": 0, "default": DEFAULT_MCP_SEARCH_TIMEOUT_MS, "description": "Wall-clock time budget in milliseconds per slice (default 5000ms; 0 = unlimited)." }
+                "timeout_ms": { "type": "integer", "minimum": 0, "default": DEFAULT_MCP_SEARCH_TIMEOUT_MS, "description": "Wall-clock time budget in milliseconds per slice (default 5000ms; 0 = unlimited)." },
+                "context_bytes": { "type": "integer", "minimum": 0, "maximum": MAX_SEARCH_CONTEXT_BYTES, "default": 0, "description": format!("Optional raw byte context captured before and after each match (0..={}; adds ctx_start/ctx_hex/ctx_ascii columns; inline match span capped at {}B)", MAX_SEARCH_CONTEXT_BYTES, MAX_SEARCH_CONTEXT_MATCH_BYTES) }
             },
             "required": ["query", "mode"],
             "additionalProperties": false
@@ -416,6 +518,7 @@ pub(crate) fn core_session_tool_schemas() -> Vec<serde_json::Value> {
     let slot_prop = slot_id_schema_prop();
     let mut schemas = open_file_and_info_schemas(&slot_prop);
     schemas.push(search_tool_schema(&slot_prop));
+    schemas.push(search_history_schema(&slot_prop));
     schemas
 }
 
@@ -541,6 +644,7 @@ pub(crate) struct ParsedSearchToolArgs {
     pub start_offset: Option<u64>,
     pub end_offset: Option<u64>,
     pub budget: SearchBudget,
+    pub context_bytes: usize,
 }
 
 fn resolve_search_scope(
@@ -595,12 +699,23 @@ fn resolve_search_scope(
 fn validate_search_bounds(
     scope: &SearchScope,
     direction: SearchDirection,
+    from_cursor: bool,
     resume_slot_id: Option<SlotId>,
     start_offset: Option<u64>,
     end_offset: Option<u64>,
 ) -> Result<(), McpError> {
     let is_multi = !matches!(scope, SearchScope::FocusSlot);
+    if from_cursor && start_offset.is_some() {
+        return Err(McpError::InvalidArgs(
+            "Parameters 'from_cursor' and 'start_offset' are mutually exclusive".to_string(),
+        ));
+    }
     if is_multi {
+        if from_cursor {
+            return Err(McpError::InvalidArgs(
+                "Parameter 'from_cursor' is only supported for single-slot search".to_string(),
+            ));
+        }
         if end_offset.is_some() {
             return Err(McpError::InvalidArgs(
                 "Parameter 'end_offset' is only supported for single-slot search".to_string(),
@@ -706,8 +821,18 @@ pub(crate) fn parse_search_tool_args(
     let resume_slot_id = parse_optional_slot_id_key(args, "resume_slot_id")?;
     let start_offset = parse_optional_offset_or_size(args, "start_offset")?;
     let end_offset = parse_optional_offset_or_size(args, "end_offset")?;
-    validate_search_bounds(&scope, direction, resume_slot_id, start_offset, end_offset)?;
+    validate_search_bounds(&scope, direction, from_cursor, resume_slot_id, start_offset, end_offset)?;
     let budget = parse_search_budget(args, mcp_config)?;
+    let context_bytes = match parse_optional_u64(args, "context_bytes")? {
+        Some(v) if v <= MAX_SEARCH_CONTEXT_BYTES as u64 => v as usize,
+        Some(_) => {
+            return Err(McpError::InvalidArgs(format!(
+                "Parameter 'context_bytes' must be between 0 and {}",
+                MAX_SEARCH_CONTEXT_BYTES
+            )));
+        }
+        None => 0,
+    };
 
     Ok(ParsedSearchToolArgs {
         query: query.to_string(),
@@ -721,6 +846,7 @@ pub(crate) fn parse_search_tool_args(
         start_offset,
         end_offset,
         budget,
+        context_bytes,
     })
 }
 

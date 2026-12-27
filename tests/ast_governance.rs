@@ -600,6 +600,8 @@ impl<'ast, 'a> Visit<'ast> for ASTGovernanceVisitor<'a> {
                     | "diff_stream.rs"
                     | "engine.rs"
                     | "engine_cross_slot.rs"
+                    | "hex_pattern.rs"
+                    | "search_context.rs"
             )
         );
         if is_core_headless

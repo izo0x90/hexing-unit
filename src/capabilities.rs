@@ -45,7 +45,7 @@ const CORE_CAPABILITIES: &[CapabilityMeta] = &[
         tui_action: Some(AppAction::ToggleViewMode),
         summary: "Render bounded hex, plain-text, or plugin view of a file slice",
         human_hint: "Stream hex or text slices cleanly to stdout (`-o 0x100 -l 256`)",
-        agent_hint: "Prefer `read_bytes` for raw bytes/strings; use `read_viewport` for formatted panes/plugin views",
+        agent_hint: "Prefer `read_bytes`/`read_context` for raw bytes; use `read_viewport` for formatted panes/plugin views",
     },
     CapabilityMeta {
         id: "read_bytes",
@@ -54,16 +54,34 @@ const CORE_CAPABILITIES: &[CapabilityMeta] = &[
         tui_action: None,
         summary: "Read bounded raw bytes as lowercase hex and printable ASCII preview",
         human_hint: "Use `hexing-unit dump <file> -o 0x0 -l 64 --format toon`",
-        agent_hint: "Fastest token-efficient way to inspect exact headers, structs, or match context",
+        agent_hint: "Fastest token-efficient way to inspect exact headers or structs",
+    },
+    CapabilityMeta {
+        id: "read_context",
+        cli_command: Some("hexing-unit context <file> -o <OFFSET> [-B N] [-A N] [--format human|toon|json]"),
+        mcp_tool: Some("read_context"),
+        tui_action: None,
+        summary: "Read a bounded before/after byte context window around an anchor offset (or slot cursor)",
+        human_hint: "Use `hexing-unit context <file> -o 0x100 -B 64 -A 64` to inspect bytes surrounding an offset",
+        agent_hint: "Call `read_context` (omitting `offset` reads around the slot cursor) for clean before/after hex+ASCII windows",
     },
     CapabilityMeta {
         id: "search",
-        cli_command: Some("hexing-unit search <pattern> <file...> [--hex|--literal] [-i] [--offset N] [--length N] [--max-matches N]"),
+        cli_command: Some("hexing-unit search <pattern> <file...> [--hex|--literal] [-i] [-C N] [--offset N] [--length N] [--max-matches N]"),
         mcp_tool: Some("search"),
         tui_action: Some(AppAction::Search),
-        summary: "Stream-search single or multiple files with regex, literal, or hex byte patterns",
-        human_hint: "Exit 0 = match found, 1 = no matches, 2 = error; supports `--hex '4d 5a'` and `-F/--literal`",
-        agent_hint: "Single-slot `search` starts at offset 0 (or EOF backwards) unless `from_cursor: true`; pass `slot_ids` or `scope: \"all_slots\"` for multi-slot search",
+        summary: "Stream-search single or multiple files with regex, literal, or masked-wildcard hex patterns + optional match context",
+        human_hint: "Exit 0 = match found, 1 = no matches, 2 = error; supports `--hex '48 8b ?? 4? c3'`, `-C 16` context, and `-F/--literal`",
+        agent_hint: "Supports masked hex (`??`, `?`, `4?`, `?5`, `0x4?`, `\\x48\\x??`) and `context_bytes` (0..=512); starts at 0/EOF unless `from_cursor: true`",
+    },
+    CapabilityMeta {
+        id: "search_history",
+        cli_command: None,
+        mcp_tool: Some("search_history"),
+        tui_action: Some(AppAction::Search),
+        summary: "Inspect or clear per-slot stateful search history (queries, counts, resume cursors)",
+        human_hint: "Press `/` in TUI and use Up/Down or Ctrl-P/Ctrl-N to recall previous queries for the active slot",
+        agent_hint: "Call `search_history` (or check `slot_info` preview) to recall prior searches and `next_offset` resume cursors without re-scanning",
     },
     CapabilityMeta {
         id: "cross_slot_search",
@@ -72,7 +90,7 @@ const CORE_CAPABILITIES: &[CapabilityMeta] = &[
         tui_action: Some(AppAction::CrossSlotSearch),
         summary: "Search across all open slots concurrently with unified result offsets",
         human_hint: "Pass multiple files to `hexing-unit search` or press `gS` in TUI",
-        agent_hint: "Pass `slot_ids` array or `scope: \"all_slots\"` to `search`",
+        agent_hint: "Pass `slot_ids` array or `scope: \"all_slots\"` to `search` (with optional `context_bytes`)",
     },
     CapabilityMeta {
         id: "diff",
@@ -97,9 +115,9 @@ const CORE_CAPABILITIES: &[CapabilityMeta] = &[
         cli_command: None,
         mcp_tool: Some("slot_info"),
         tui_action: None,
-        summary: "Inspect metadata for one open slot (size, cursor, view, backing, freshness, pins)",
+        summary: "Inspect metadata for one open slot (size, cursor, view, backing, freshness, pins, recent search history)",
         human_hint: "Status bar displays active slot path, size, cursor offset, and view mode",
-        agent_hint: "Call `slot_info` (or `file_info` / `list_slots`) to check `stale`, `file_size`, `cursor_offset`, and `pins`",
+        agent_hint: "Call `slot_info` (or `file_info` / `list_slots`) to check `stale`, `file_size`, `cursor_offset`, `pins`, and `search_history`",
     },
     CapabilityMeta {
         id: "navigate_goto",
@@ -166,14 +184,15 @@ pub fn core_capabilities() -> &'static [CapabilityMeta] {
 pub fn render_cli_human_footer() -> String {
     let mut out = String::with_capacity(CLI_FOOTER_INIT_CAP);
     out.push_str("QUICK EXAMPLES:\n");
-    out.push_str("  hexing-unit file.bin                      Open interactive TUI viewer\n");
-    out.push_str("  hexing-unit dump file.bin -o 0x0 -l 256   Stream hex dump to stdout\n");
-    out.push_str("  hexing-unit search --hex '7f 45 4c 46' a  Search binary pattern (exit 0=hit, 1=miss, 2=err)\n");
-    out.push_str("  hexing-unit diff a.bin b.bin              Stream binary diff (exit 0=equal, 1=diff, 2=err)\n");
-    out.push_str("  hexing-unit plugins                       List built-in views and loaded plugins\n");
-    out.push_str("  hexing-unit config init                   Export editable default config.toml\n");
-    out.push_str("  hexing-unit --mcp                         Start Pure-TOON v4.4 MCP server on stdio\n");
-    out.push_str("  hexing-unit --agent-help                  Emit compact TOON reference for AI agents\n");
+    out.push_str("  hexing-unit file.bin                              Open interactive TUI viewer\n");
+    out.push_str("  hexing-unit dump file.bin -o 0x0 -l 256           Stream hex dump to stdout\n");
+    out.push_str("  hexing-unit context file.bin -o 0x100 -B 64 -A 64 Read before/after context around offset\n");
+    out.push_str("  hexing-unit search --hex '48 8b ?? 4? c3' -C 16 a Search masked hex + context (0=hit, 1=miss)\n");
+    out.push_str("  hexing-unit diff a.bin b.bin                      Stream binary diff (exit 0=equal, 1=diff)\n");
+    out.push_str("  hexing-unit plugins                               List built-in views and loaded plugins\n");
+    out.push_str("  hexing-unit config init                           Export editable default config.toml\n");
+    out.push_str("  hexing-unit --mcp                                 Start Pure-TOON v4.4 MCP server on stdio\n");
+    out.push_str("  hexing-unit --agent-help                          Emit compact TOON reference for AI agents\n");
     out
 }
 
@@ -200,6 +219,10 @@ fn write_capabilities_table(w: &mut ToonWriter<'_>) {
 }
 
 fn write_plugin_tools_table(w: &mut ToonWriter<'_>, plugin_specs: &[PluginToolSpec]) {
+    if plugin_specs.is_empty() {
+        w.write_empty_array_field("plugin_tools");
+        return;
+    }
     w.write_table_header(
         "plugin_tools",
         plugin_specs.len(),
@@ -248,7 +271,7 @@ pub fn render_agent_help(plugin_specs: &[PluginToolSpec]) -> String {
         );
         w.write_field_str(
             "global_flags",
-            "--config PATH, --plugin-dir DIR, --no-plugins, --theme PATH, --keymap PATH, --hex-width pow2|auto|N, --max-read-bytes SIZE, --workspace DIR, --allow-outside-workspace, --mcp, --structured-content, --agent-help",
+            "--config PATH, --plugin-dir DIR, --no-plugins, --theme PATH, --keymap PATH, --hex-width pow2|auto|N, --max-read-bytes SIZE, --max-memory SIZE, --backing auto|snapshot|mmap|pread, --no-mmap, --preload, --snapshot, --workspace DIR, --allow-outside-workspace, --mcp, --structured-content, --agent-help",
         );
         write_capabilities_table(&mut w);
         write_plugin_tools_table(&mut w, plugin_specs);
@@ -282,10 +305,10 @@ pub fn render_mcp_instructions(
     out.push_str(
         "Workflow:\n\
          1. Discover files with `list_workspace_files`, then open with `open_file` (optional `view_id` switches view atomically).\n\
-         2. Read exact raw bytes with `read_bytes` (compact hex + ASCII) or inspect formatted panes via `read_viewport` / `slot_info`.\n\
-         3. Search with `search` (regex, `literal: true`, `case_insensitive: true`, or `mode: \"hex\"`; starts at 0/EOF unless `from_cursor: true`; pass `slot_ids` or `scope: \"all_slots\"` for multi-slot search).\n\
-         4. Compare two open slots with `compare_slots` and resume via `next_offset_a`/`next_offset_b`.\n\
-         5. Move Focus or Ambient slots directly with `navigate_offset`; pin hot slices with `pin_region`/`unpin_region`.\n",
+         2. Read exact raw bytes with `read_bytes`, surrounding anchor windows with `read_context` (omitted `offset` uses slot cursor), or formatted panes via `read_viewport` / `slot_info`.\n\
+         3. Search with `search` (regex, `literal: true`, `case_insensitive: true`, or `mode: \"hex\"` with masked wildcards `??`/`?`/`4?`/`?5`/`0x4?`/`\\x48\\x??`; optional `context_bytes: 0..=512`; pass `slot_ids` or `scope: \"all_slots\"` for multi-slot search).\n\
+         4. Recall prior per-slot queries and resume cursors via `search_history` (or `slot_info` preview).\n\
+         5. Compare two open slots with `compare_slots` and resume via `next_offset_a`/`next_offset_b`; move slots with `navigate_offset`; pin hot slices with `pin_region`/`unpin_region`.\n",
     );
     if !plugin_specs.is_empty() {
         out.push_str("Loaded plugin tools (always visible in tools/list; callable directly via tools/call with optional slot_id/offset/length):\n");
@@ -320,6 +343,7 @@ mod tests {
         let footer = render_cli_human_footer();
         assert!(footer.contains("--agent-help"));
         assert!(footer.contains("config init"));
+        assert!(footer.contains("context file.bin"));
 
         let spec = PluginToolSpec {
             plugin_id: "elf_view".to_string(),
@@ -338,6 +362,8 @@ mod tests {
         assert!(help.contains("format: toon-v4.4"));
         assert!(help.contains("inspect_elf"));
         assert!(help.contains("Call at offset 0"));
+        assert!(help.contains("read_context"));
+        assert!(help.contains("search_history"));
 
         let instr = render_mcp_instructions(
             Path::new("/tmp/ws"),
@@ -347,5 +373,7 @@ mod tests {
         assert!(instr.contains("/tmp/ws"));
         assert!(instr.contains("elf_view__inspect_elf"));
         assert!(instr.contains("max_read_bytes="));
+        assert!(instr.contains("read_context"));
+        assert!(instr.contains("search_history"));
     }
 }

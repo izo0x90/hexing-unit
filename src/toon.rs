@@ -183,6 +183,14 @@ impl<'a> ToonWriter<'a> {
         }
     }
 
+    /// Writes an optional unsigned integer cell inside a tabular row (`null` if `None`).
+    pub fn write_cell_opt_u64(&mut self, value: Option<u64>) {
+        match value {
+            Some(v) => self.write_u64(v),
+            None => self.out.push_str("null"),
+        }
+    }
+
     /// Recursively encodes any `&serde_json::Value` into tab-delimited TOON v4.4
     /// directly into `self.out` without cloning the tree or allocating `Vec<String>`.
     pub(crate) fn write_json_value(&mut self, value: &serde_json::Value) {

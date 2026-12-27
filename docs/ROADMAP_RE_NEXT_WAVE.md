@@ -80,14 +80,15 @@ Build the **best human + agentic reverse engineering tool out there**, anchored 
   - Multi-pane TUI & Pure-TOON MCP view: `Field | Offset | Type | Raw | Value`, plus MCP/CLI `apply_schema` / `list_templates` tools for iterative agent schema refinement.
   - Embedded starter templates: SQLite 100-byte header + B-tree page header, PNG chunk, ZIP local file header, ELF64 header, PE DOS/COFF header.
   - Full 3-modality E2E proving agent iterative schema hypothesis & refinement loop.
-- **Commit SHA:** *(Stage 2C milestone commit)*
+- **Commit SHA:** `34e3934`
 
-### [ ] Stage 3A: Masked Hex Wildcard Search + Match Context Chunking
+### [x] Stage 3A: Masked Hex Wildcard Search + Match Context Chunking
 - **Goal:** Upgrade core SIMD streaming search & agent context ergonomics.
 - **Capabilities:**
-  - Wildcard/masked hex byte patterns (`48 8B ?? 4? C3`) in `src/search.rs` & `src/search_stream.rs` across forward/backward streaming slices and all 3 backings.
-  - Match context chunking: `context_bytes` on `search` + dedicated `read_context(slot_id, offset, before_bytes, after_bytes)` across MCP + CLI, plus per-slot stateful search history exposed cleanly.
-- **Commit SHA:** *(pending)*
+  - Wildcard/masked hex byte patterns (`48 8B ?? 4? C3`, `0x??`, `\x4?`, `?`) in `src/hex_pattern.rs`, `src/search.rs` & `src/search_stream.rs` with SIMD exact-run + SWAR nibble anchors, forward/backward streaming overlap-free guarantees across all 3 backings, and DoS/UTF-8 bounds.
+  - Match context chunking: `context_bytes` on `search` (`-C`/`--context` in CLI) + dedicated `read_context` MCP tool & `context` CLI subcommand with stale-pin bypass and SIGBUS-safe reads.
+  - Per-slot stateful search history (`search_history` MCP tool, `slot_info` preview, TUI `/` Up/Down deduplicated recall isolated per slot) + strict MCP `additionalProperties: false` schema enforcement and Pure-TOON v4.4 compliance.
+- **Commit SHA:** *(Stage 3A milestone commit)*
 
 ### [ ] Stage 3B: `derived://` Transform & Carving Workbench
 - **Goal:** Wire `src/slot_derived.rs` studs end-to-end into MCP, CLI, and TUI.
@@ -111,3 +112,4 @@ Build the **best human + agentic reverse engineering tool out there**, anchored 
 - `2026-12-24`: Completed Stage 2A (`crates/hexing-plugin-sdk` + `plugins/file_inspector` + host ABI/schema/slice-policy/narrow-terminal hardening) through all 6 Staff Engineering Gate steps including 3-auditor adversarial plan review, 3-auditor adversarial code audit & full remediation, and live 3-modality release `.so` E2E verification.
 - `2026-12-25`: Completed Stage 2B (`plugins/disassembler` + host `PluginSlicePolicy::CursorSlice` + CLI/MCP/TUI parity & hardening) through all 6 Staff Engineering Gate steps including 3-auditor adversarial plan review, 3-auditor adversarial code audit & full remediation, and live 3-modality release `.so` E2E verification on `/bin/ls`.
 - `2026-12-25`: Completed Stage 2C (`plugins/struct_lens` declarative binary struct & template engine: JSON/TOML dual parser, O(V+E) validator, bounded evaluator, 8 starter templates, 5-pane viewport + live raw scalar probe, zero-file MCP tools) through all 6 Staff Engineering Gate steps including 3-auditor adversarial plan review, 3-auditor adversarial code audit & full remediation, and live 3-modality release `.so` E2E verification on `/bin/ls`.
+- `2026-12-27`: Completed Stage 3A (`src/hex_pattern.rs` + `src/search_context.rs` + masked hex SIMD/SWAR streaming + match context chunking + `read_context` + per-slot `search_history` + TUI `/` Up/Down recall + strict MCP arg validation + Pure-TOON empty-array hardening) through all 6 Staff Engineering Gate steps including 3-auditor adversarial plan review, 3-auditor adversarial code audit (all 23 findings remediated + regression-tested), and live 3-modality release E2E verification.

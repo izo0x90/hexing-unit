@@ -359,6 +359,7 @@ fn test_cli_search_human_sanitizes_control_and_bidi_and_version_flag_works() {
         offset: "0".to_string(),
         length: None,
         max_matches: 10,
+        context_bytes: 0,
         format: hexing_unit::cli::OutputFormat::Human,
     };
     let mut out = Vec::new();

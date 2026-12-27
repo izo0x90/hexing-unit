@@ -1,5 +1,6 @@
 //! Cross-slot streaming search and binary diff MCP tool handlers on [`McpServer`].
 
+use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -14,7 +15,9 @@ use crate::mcp_toon::{
     encode_dto_toon, CrossSlotMatchRowDto, CrossSlotSearchDto, DiffRowDto, SearchMatchRowDto,
     StreamDiffDto, StreamSearchDto,
 };
+use crate::search_context::{printable_ascii_preview, MatchContext};
 use crate::search_stream::SearchDirection;
+use crate::slots::SlotId;
 use crate::toon::encode_hex_lower;
 
 fn make_progress_notification(
@@ -77,11 +80,54 @@ where
     result
 }
 
+fn build_single_slot_match_rows(
+    matches: &[crate::buffered_file::GrepMatch],
+    contexts: Option<&[MatchContext]>,
+) -> Vec<SearchMatchRowDto> {
+    matches
+        .iter()
+        .enumerate()
+        .map(|(idx, m)| {
+            let ctx = contexts.and_then(|v| v.get(idx));
+            SearchMatchRowDto {
+                offset: m.start,
+                length: m.end.saturating_sub(m.start),
+                end: m.end,
+                ctx_start: ctx.map(|c| c.ctx_start),
+                ctx_hex: ctx.map(|c| encode_hex_lower(&c.bytes)),
+                ctx_ascii: ctx.map(|c| printable_ascii_preview(&c.bytes)),
+            }
+        })
+        .collect()
+}
+
+fn build_multi_slot_match_rows(
+    matches: &[crate::cross_slot::CrossSlotMatch],
+    contexts: Option<&[Option<MatchContext>]>,
+) -> Vec<CrossSlotMatchRowDto> {
+    matches
+        .iter()
+        .enumerate()
+        .map(|(idx, m)| {
+            let ctx = contexts.and_then(|v| v.get(idx)).and_then(|o| o.as_ref());
+            CrossSlotMatchRowDto {
+                slot_id: m.slot_id.to_string(),
+                offset: m.matched.start,
+                length: m.matched.end.saturating_sub(m.matched.start),
+                end: m.matched.end,
+                ctx_start: ctx.map(|c| c.ctx_start),
+                ctx_hex: ctx.map(|c| encode_hex_lower(&c.bytes)),
+                ctx_ascii: ctx.map(|c| printable_ascii_preview(&c.bytes)),
+            }
+        })
+        .collect()
+}
+
 impl McpServer {
     fn resolve_single_slot_start(
         &mut self,
         parsed: &ParsedSearchToolArgs,
-    ) -> Result<(crate::slots::SlotId, u64), McpError> {
+    ) -> Result<(SlotId, u64), McpError> {
         let focus_id = self.engine.slots.focus_id();
         let (resolved_id, file_size, slot_cursor) = {
             let slot = self
@@ -101,7 +147,7 @@ impl McpServer {
         }
         let start_offset = match parsed.start_offset {
             Some(start) => start,
-            None if parsed.from_cursor && parsed.end_offset.is_none() => {
+            None if parsed.from_cursor => {
                 if Some(resolved_id) == focus_id {
                     self.engine.cursor_offset
                 } else {
@@ -114,10 +160,16 @@ impl McpServer {
             },
         };
         if let Some(end) = parsed.end_offset {
-            if parsed.direction == SearchDirection::Backward && end > start_offset {
+            let inverted = match parsed.direction {
+                SearchDirection::Forward => end < start_offset,
+                SearchDirection::Backward => end > start_offset,
+            };
+            if inverted {
                 return Err(McpError::InvalidArgs(format!(
-                    "Inverted backward search range: resolved start_offset={} < end_offset={}",
-                    start_offset, end
+                    "Inverted {} search range: resolved start_offset={} end_offset={}",
+                    parsed.direction.as_str(),
+                    start_offset,
+                    end
                 )));
             }
         }
@@ -149,15 +201,20 @@ impl McpServer {
                 )
                 .map_err(|e| McpError::ExecutionFailed(e.to_string()))
         })?;
-        let matches = result
-            .matches
-            .iter()
-            .map(|m| SearchMatchRowDto {
-                offset: m.start,
-                length: m.end.saturating_sub(m.start),
-                end: m.end,
-            })
-            .collect::<Vec<_>>();
+
+        let contexts = if parsed.context_bytes > 0 && !result.matches.is_empty() {
+            let ranges: Vec<(u64, u64)> =
+                result.matches.iter().map(|m| (m.start, m.end)).collect();
+            Some(
+                self.engine
+                    .read_match_contexts(resolved_id, &ranges, parsed.context_bytes)
+                    .map_err(|e| McpError::ExecutionFailed(e.to_string()))?,
+            )
+        } else {
+            None
+        };
+
+        let matches = build_single_slot_match_rows(&result.matches, contexts.as_deref());
         Ok(StreamSearchDto {
             slot_id: resolved_id.to_string(),
             query: parsed.query.clone(),
@@ -171,8 +228,38 @@ impl McpServer {
             done: result.done,
             match_count: matches.len(),
             truncated: !result.done,
+            context_bytes: (parsed.context_bytes > 0).then_some(parsed.context_bytes),
             matches,
         })
+    }
+
+    fn batch_read_multi_slot_contexts(
+        &mut self,
+        matches: &[crate::cross_slot::CrossSlotMatch],
+        context_bytes: usize,
+    ) -> Result<Vec<Option<MatchContext>>, McpError> {
+        type IndexedMatchRange = (usize, (u64, u64));
+        let mut by_slot: BTreeMap<SlotId, Vec<IndexedMatchRange>> = BTreeMap::new();
+        for (idx, m) in matches.iter().enumerate() {
+            by_slot
+                .entry(m.slot_id)
+                .or_default()
+                .push((idx, (m.matched.start, m.matched.end)));
+        }
+        let mut ordered: Vec<Option<MatchContext>> = vec![None; matches.len()];
+        for (sid, items) in by_slot {
+            let ranges: Vec<(u64, u64)> = items.iter().map(|&(_, r)| r).collect();
+            let contexts = self
+                .engine
+                .read_match_contexts(sid, &ranges, context_bytes)
+                .map_err(|e| McpError::ExecutionFailed(e.to_string()))?;
+            for ((idx, _), ctx) in items.into_iter().zip(contexts) {
+                if let Some(slot) = ordered.get_mut(idx) {
+                    *slot = Some(ctx);
+                }
+            }
+        }
+        Ok(ordered)
     }
 
     fn run_multi_slot_search(
@@ -200,17 +287,15 @@ impl McpServer {
                 )
                 .map_err(|e| McpError::ExecutionFailed(e.to_string()))
         })?;
-        let matches = result
-            .matches
-            .iter()
-            .map(|m| CrossSlotMatchRowDto {
-                slot_id: m.slot_id.to_string(),
-                offset: m.matched.start,
-                length: m.matched.end.saturating_sub(m.matched.start),
-                end: m.matched.end,
-            })
-            .collect::<Vec<_>>();
-        let to_strs = |ids: &[crate::slots::SlotId]| ids.iter().map(|id| id.to_string()).collect();
+
+        let contexts = if parsed.context_bytes > 0 && !result.matches.is_empty() {
+            Some(self.batch_read_multi_slot_contexts(&result.matches, parsed.context_bytes)?)
+        } else {
+            None
+        };
+
+        let matches = build_multi_slot_match_rows(&result.matches, contexts.as_deref());
+        let to_strs = |ids: &[SlotId]| ids.iter().map(|id| id.to_string()).collect();
         Ok(CrossSlotSearchDto {
             scope: scope_name,
             query: parsed.query,
@@ -226,6 +311,7 @@ impl McpServer {
             done: result.done,
             match_count: matches.len(),
             truncated: !result.done,
+            context_bytes: (parsed.context_bytes > 0).then_some(parsed.context_bytes),
             matches,
         })
     }

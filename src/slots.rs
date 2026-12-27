@@ -244,6 +244,28 @@ impl FileSlot {
         None
     }
 
+    /// Looks up a fresh (non-stale) covering [`PinnedRegion`] for `[start, start + len)`.
+    #[inline]
+    pub fn find_fresh_pinned_slice(&self, start: u64, len: usize) -> Option<&[u8]> {
+        if self.stale {
+            return None;
+        }
+        let current_fp = self.view.backing().map(|b| b.live_fingerprint());
+        let clamped_len = (len as u64).min(self.file_size().saturating_sub(start)) as usize;
+        if clamped_len == 0 {
+            return None;
+        }
+        for pin in &self.pinned_regions {
+            if current_fp.is_some_and(|fp| pin.is_stale(fp)) {
+                continue;
+            }
+            if let Some(bytes) = pin.slice(start, clamped_len) {
+                return Some(bytes);
+            }
+        }
+        None
+    }
+
     /// Returns an O(1) `Send + Sync` [`BackingReadHandle`] for streaming search threads.
     pub fn read_handle(&self) -> BackingReadHandle {
         self.view
@@ -720,6 +742,15 @@ impl SlotManager {
             );
         }
 
+        self.install_reopened_backing(slot_id, new_backing)?;
+        Ok(evicted)
+    }
+
+    fn install_reopened_backing(
+        &mut self,
+        slot_id: SlotId,
+        new_backing: FileBacking,
+    ) -> Result<()> {
         let cur_idx = self
             .slots
             .iter()
@@ -735,8 +766,14 @@ impl SlotManager {
         self.slots[cur_idx].view = BufferedFileView::from_backing(new_backing, view_size, clamped)?;
         self.slots[cur_idx].cursor_offset = clamped;
         self.slots[cur_idx].stale = false;
-        self.slots[cur_idx].pinned_regions.retain(|p| p.offset < file_len);
-        Ok(evicted)
+        let new_fp = self.slots[cur_idx]
+            .view
+            .backing()
+            .map(|b| *b.live_fingerprint());
+        self.slots[cur_idx].pinned_regions.retain(|p| {
+            p.offset < file_len && !new_fp.as_ref().is_some_and(|fp| p.is_stale(fp))
+        });
+        Ok(())
     }
 
     fn reuse_existing_slot(

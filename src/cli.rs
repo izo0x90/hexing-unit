@@ -1,4 +1,4 @@
-//! Native CLI subcommands (`dump`, `search`, `diff`, `plugins`, `plugin`, `config`).
+//! Native CLI subcommands (`dump`, `context`, `search`, `diff`, `plugins`, `plugin`, `config`).
 //!
 //! All commands stream through `BackingReadHandle::read_at_guarded` with bounded
 //! memory, share `AppConfig`/`PluginManager`/`size::parse_offset_or_size` with the
@@ -28,7 +28,7 @@ use crate::config::{
 use crate::plugin::{PluginLoadWarning, PluginManager, PluginToolArgs as ToolArgsMap, PluginToolSpec};
 use crate::toon::{encode_hex_lower, ToonWriter};
 
-pub use crate::cli_ops::{run_diff_command, run_search_command};
+pub use crate::cli_ops::{run_context_command, run_diff_command, run_search_command};
 
 /// Output format shared across all native CLI subcommands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default)]
@@ -125,7 +125,7 @@ pub struct SearchArgs {
     #[arg(value_name = "FILE", required = true)]
     pub files: Vec<PathBuf>,
 
-    /// Interpret PATTERN as space-separated hexadecimal byte pairs (e.g. "7f 45 4c 46")
+    /// Interpret PATTERN as hex byte pairs with optional wildcards (`??`, `?`, `4?`, `?5`, `0x4?`, `\\x48\\x??`)
     #[arg(long = "hex")]
     pub hex: bool,
 
@@ -148,6 +148,33 @@ pub struct SearchArgs {
     /// Maximum total matches to return across all files (0 = unlimited)
     #[arg(short = 'm', long = "max-matches", value_name = "N", default_value_t = 0)]
     pub max_matches: usize,
+
+    /// Surrounding context bytes before and after each match (0..=512, default 0)
+    #[arg(short = 'C', long = "context-bytes", value_name = "N", default_value_t = 0)]
+    pub context_bytes: usize,
+
+    /// Output format: human (default), toon, or json
+    #[arg(short = 'f', long = "format", value_enum, default_value_t = OutputFormat::Human)]
+    pub format: OutputFormat,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct ContextArgs {
+    /// File to inspect
+    #[arg(value_name = "FILE")]
+    pub file: PathBuf,
+
+    /// Anchor byte offset (supports decimal, 0xHEX, KiB/MiB/KB/MB)
+    #[arg(short = 'o', long = "offset", value_name = "OFFSET", required = true)]
+    pub offset: String,
+
+    /// Bytes to read before --offset (default 64)
+    #[arg(short = 'B', long = "before", value_name = "SIZE", default_value = "64")]
+    pub before: String,
+
+    /// Bytes to read after --offset (default 64)
+    #[arg(short = 'A', long = "after", value_name = "SIZE", default_value = "64")]
+    pub after: String,
 
     /// Output format: human (default), toon, or json
     #[arg(short = 'f', long = "format", value_enum, default_value_t = OutputFormat::Human)]
@@ -262,7 +289,7 @@ fn ascii_preview_string(bytes: &[u8]) -> String {
     s
 }
 
-fn format_hex_spaced(bytes: &[u8], width: usize) -> String {
+pub(crate) fn format_hex_spaced(bytes: &[u8], width: usize) -> String {
     let mut out = String::with_capacity(width.saturating_mul(CLI_HEX_CELL_STRIDE) + 2);
     for idx in 0..width {
         if idx > 0 {
@@ -397,7 +424,11 @@ fn write_hex_dump_header(
                 w.write_field_u64("length", total_len);
                 w.write_field_u64("file_size", file_size);
                 w.write_field_u64("width", width as u64);
-                w.write_table_header("rows", row_count, &["offset", "hex", "ascii"]);
+                if row_count == 0 {
+                    w.write_empty_array_field("rows");
+                } else {
+                    w.write_table_header("rows", row_count, &["offset", "hex", "ascii"]);
+                }
             }
             out.write_all(header.as_bytes())?;
         }
@@ -446,7 +477,7 @@ fn write_hex_dump_row(
                 w.push_raw("  ");
                 w.write_hex_u64(row_addr);
                 w.push_char('\t');
-                w.push_raw(&hex_part);
+                w.write_cell_str(&hex_part);
                 w.push_char('\t');
                 w.write_cell_str(&ascii_part);
                 w.push_char('\n');
@@ -716,6 +747,34 @@ fn write_plugins_human(
     Ok(())
 }
 
+fn write_plugin_tools_toon_section(w: &mut ToonWriter<'_>, specs: &[PluginToolSpec]) {
+    if specs.is_empty() {
+        w.write_empty_array_field("tools");
+        return;
+    }
+    w.write_table_header(
+        "tools",
+        specs.len(),
+        &["plugin_id", "tool_name", "required_args", "description"],
+    );
+    for spec in specs {
+        let req = if spec.required_args.is_empty() {
+            "-".to_string()
+        } else {
+            spec.required_args.join(",")
+        };
+        w.push_raw("  ");
+        w.write_cell_str(&spec.plugin_id);
+        w.push_char('\t');
+        w.write_cell_str(&spec.tool_name);
+        w.push_char('\t');
+        w.write_cell_str(&req);
+        w.push_char('\t');
+        w.write_cell_str(&spec.description);
+        w.push_char('\n');
+    }
+}
+
 fn write_plugins_toon(
     plugin_manager: &PluginManager,
     specs: &[PluginToolSpec],
@@ -725,50 +784,38 @@ fn write_plugins_toon(
     let mut buf = String::with_capacity(CLI_OUTPUT_INIT_CAP);
     {
         let mut w = ToonWriter::new(&mut buf);
-        w.write_table_header(
-            "plugins",
-            plugin_manager.descriptors.len(),
-            &["id", "name", "builtin", "description"],
-        );
-        for desc in &plugin_manager.descriptors {
-            w.push_raw("  ");
-            w.write_cell_str(&desc.id);
-            w.push_char('\t');
-            w.write_cell_str(&desc.name);
-            w.push_char('\t');
-            w.write_cell_str(if desc.is_builtin { "true" } else { "false" });
-            w.push_char('\t');
-            w.write_cell_str(&desc.description);
-            w.push_char('\n');
+        if plugin_manager.descriptors.is_empty() {
+            w.write_empty_array_field("plugins");
+        } else {
+            w.write_table_header(
+                "plugins",
+                plugin_manager.descriptors.len(),
+                &["id", "name", "builtin", "description"],
+            );
+            for desc in &plugin_manager.descriptors {
+                w.push_raw("  ");
+                w.write_cell_str(&desc.id);
+                w.push_char('\t');
+                w.write_cell_str(&desc.name);
+                w.push_char('\t');
+                w.write_cell_bool(desc.is_builtin);
+                w.push_char('\t');
+                w.write_cell_str(&desc.description);
+                w.push_char('\n');
+            }
         }
-        w.write_table_header(
-            "tools",
-            specs.len(),
-            &["plugin_id", "tool_name", "required_args", "description"],
-        );
-        for spec in specs {
-            let req = if spec.required_args.is_empty() {
-                "-".to_string()
-            } else {
-                spec.required_args.join(",")
-            };
-            w.push_raw("  ");
-            w.write_cell_str(&spec.plugin_id);
-            w.push_char('\t');
-            w.write_cell_str(&spec.tool_name);
-            w.push_char('\t');
-            w.write_cell_str(&req);
-            w.push_char('\t');
-            w.write_cell_str(&spec.description);
-            w.push_char('\n');
-        }
-        w.write_table_header("warnings", warnings.len(), &["path", "message"]);
-        for warn in warnings {
-            w.push_raw("  ");
-            w.write_cell_str(&warn.path.to_string_lossy());
-            w.push_char('\t');
-            w.write_cell_str(&warn.message);
-            w.push_char('\n');
+        write_plugin_tools_toon_section(&mut w, specs);
+        if warnings.is_empty() {
+            w.write_empty_array_field("warnings");
+        } else {
+            w.write_table_header("warnings", warnings.len(), &["path", "message"]);
+            for warn in warnings {
+                w.push_raw("  ");
+                w.write_cell_str(&warn.path.to_string_lossy());
+                w.push_char('\t');
+                w.write_cell_str(&warn.message);
+                w.push_char('\n');
+            }
         }
     }
     out.write_all(buf.as_bytes())?;

@@ -1124,6 +1124,7 @@ pub struct GrepSearchState {
     pub has_more_forward: bool,
     pub has_more_backward: bool,
     pub cancel_token: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pub history: crate::search_context::SearchHistory,
 }
 
 #[derive(Debug, Clone)]

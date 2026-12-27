@@ -453,26 +453,37 @@ impl McpServer {
         })
     }
 
+    fn parse_jsonrpc_tool_call_params(
+        params: &serde_json::Value,
+    ) -> Result<(&str, serde_json::Value), &'static str> {
+        let tool_name = params
+            .get("name")
+            .and_then(|v| v.as_str())
+            .ok_or("Missing tool name parameter")?;
+        let arguments = match params.get("arguments") {
+            None | Some(serde_json::Value::Null) => serde_json::json!({}),
+            Some(v) if v.is_object() => v.clone(),
+            Some(_) => return Err("Parameter 'arguments' must be a JSON object"),
+        };
+        Ok((tool_name, arguments))
+    }
+
     fn handle_jsonrpc_tool_call(
         &mut self,
         id: serde_json::Value,
         params: &serde_json::Value,
         live_emit: Option<&mut dyn FnMut(serde_json::Value)>,
     ) -> serde_json::Value {
-        let Some(tool_name) = params.get("name").and_then(|v| v.as_str()) else {
-            return serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": {
-                    "code": JSONRPC_ERR_INVALID_PARAMS,
-                    "message": "Missing tool name parameter"
-                }
-            });
+        let (tool_name, arguments) = match Self::parse_jsonrpc_tool_call_params(params) {
+            Ok(parsed) => parsed,
+            Err(message) => {
+                return serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": JSONRPC_ERR_INVALID_PARAMS, "message": message }
+                });
+            }
         };
-        let arguments = params
-            .get("arguments")
-            .cloned()
-            .unwrap_or_else(|| serde_json::json!({}));
         let progress_token = params
             .get("_meta")
             .and_then(|m| m.get("progressToken"))
@@ -969,9 +980,12 @@ impl McpServer {
         progress_token: Option<serde_json::Value>,
         live_emit: Option<&mut dyn FnMut(serde_json::Value)>,
     ) -> Result<serde_json::Value, McpError> {
+        crate::mcp_schemas::validate_core_tool_args(tool_name, &args)?;
         match tool_name {
             "read_viewport" => self.tool_read_viewport(args),
             "read_bytes" => self.tool_read_bytes(args),
+            "read_context" => self.tool_read_context(args),
+            "search_history" => self.tool_search_history(args),
             "list_available_views" => self.tool_list_available_views(),
             "set_view_mode" => self.tool_set_view_mode(args),
             "navigate_offset" => self.tool_navigate_offset(args),

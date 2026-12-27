@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use regex::bytes::Regex;
+use crate::hex_pattern::{CompiledSearchMatcher, MatchStep};
 
 use crate::backing::BackingReadHandle;
 use crate::config::{
@@ -126,6 +126,7 @@ pub struct StreamSearchResult {
     pub bytes_scanned: u64,
     pub file_size: u64,
     pub direction: SearchDirection,
+    pub is_hex: bool,
 }
 
 #[derive(Default)]
@@ -146,6 +147,7 @@ pub(crate) struct ScanState {
     pub(crate) effective_file_len: u64,
     pub(crate) range_min: u64,
     pub(crate) range_max: u64,
+    pub(crate) bwd_read_cap: Option<u64>,
     deadline: Option<Instant>,
 }
 
@@ -166,6 +168,7 @@ impl ScanState {
             effective_file_len: file_len,
             range_min,
             range_max,
+            bwd_read_cap: None,
             deadline,
         }
     }
@@ -202,7 +205,7 @@ impl ScanState {
 
 pub(crate) struct ScanContext<'a, 'cb> {
     file_path: &'a Path,
-    regex: &'a Regex,
+    matcher: &'a CompiledSearchMatcher,
     pub(crate) direction: SearchDirection,
     pub(crate) budget: SearchBudget,
     pub(crate) cancel_token: &'a AtomicBool,
@@ -237,7 +240,7 @@ impl<'a, 'cb> ScanContext<'a, 'cb> {
             .saturating_sub(haystack_abs_offset)
             .min(haystack.len() as u64) as usize;
         let (raw_pairs, limit_hit, cancelled, timed_out) = collect_chunk_pairs(
-            self.regex,
+            self.matcher,
             haystack,
             start_local,
             accept_end_local,
@@ -296,7 +299,7 @@ fn check_chunk_interrupt(
 
 #[allow(clippy::too_many_arguments)]
 fn collect_chunk_pairs(
-    regex: &Regex,
+    matcher: &CompiledSearchMatcher,
     haystack: &[u8],
     start_local: usize,
     accept_end_local: usize,
@@ -318,14 +321,25 @@ fn collect_chunk_pairs(
             timed_out = t;
             break;
         }
-        let Some(m) = regex.find_at(haystack, pos) else {
-            break;
+        let (m_start, m_end) = match matcher.find_in_range(
+            haystack,
+            pos,
+            accept_end_local,
+            cancel_token,
+            deadline,
+        ) {
+            MatchStep::Found(s, e) => (s, e),
+            MatchStep::None => break,
+            MatchStep::Cancelled => {
+                cancelled = true;
+                break;
+            }
+            MatchStep::TimedOut => {
+                timed_out = true;
+                break;
+            }
         };
         seen = seen.saturating_add(1);
-        let (m_start, m_end) = (m.start(), m.end());
-        if m_start >= accept_end_local {
-            break;
-        }
         match direction {
             SearchDirection::Forward => {
                 fwd_offsets.push((m_start, m_end));
@@ -387,6 +401,7 @@ fn empty_result(
     start: u64,
     file_len: u64,
     stop_reason: SearchStopReason,
+    is_hex: bool,
 ) -> StreamSearchResult {
     let done = matches!(stop_reason, SearchStopReason::Eof | SearchStopReason::Bof);
     StreamSearchResult {
@@ -400,10 +415,15 @@ fn empty_result(
         bytes_scanned: 0,
         file_size: file_len,
         direction,
+        is_hex,
     }
 }
 
-fn finalize_forward(state: ScanState, stop: SearchStopReason) -> StreamSearchResult {
+fn finalize_forward(
+    state: ScanState,
+    stop: SearchStopReason,
+    is_hex: bool,
+) -> StreamSearchResult {
     let file_len = state.effective_file_len;
     let eff_end = state.eff_end();
     let cursor = state.cursor.min(eff_end);
@@ -430,10 +450,15 @@ fn finalize_forward(state: ScanState, stop: SearchStopReason) -> StreamSearchRes
         bytes_scanned: state.bytes_scanned,
         file_size: file_len,
         direction: SearchDirection::Forward,
+        is_hex,
     }
 }
 
-fn finalize_backward(mut state: ScanState, stop: SearchStopReason) -> StreamSearchResult {
+fn finalize_backward(
+    mut state: ScanState,
+    stop: SearchStopReason,
+    is_hex: bool,
+) -> StreamSearchResult {
     let file_len = state.effective_file_len;
     let eff_min = state.eff_min();
     state.matches.sort_by_key(|m| m.start);
@@ -477,6 +502,7 @@ fn finalize_backward(mut state: ScanState, stop: SearchStopReason) -> StreamSear
         bytes_scanned: state.bytes_scanned,
         file_size: file_len,
         direction: SearchDirection::Backward,
+        is_hex,
     }
 }
 
@@ -484,10 +510,11 @@ fn finalize_state(
     direction: SearchDirection,
     state: ScanState,
     stop: SearchStopReason,
+    is_hex: bool,
 ) -> StreamSearchResult {
     match direction {
-        SearchDirection::Forward => finalize_forward(state, stop),
-        SearchDirection::Backward => finalize_backward(state, stop),
+        SearchDirection::Forward => finalize_forward(state, stop, is_hex),
+        SearchDirection::Backward => finalize_backward(state, stop, is_hex),
     }
 }
 
@@ -515,29 +542,34 @@ fn compute_backward_bounds(
     file_len: u64,
     rem: u64,
     budget: SearchBudget,
+    bwd_read_cap: Option<u64>,
 ) -> (u64, u64) {
     let avail = cursor.saturating_sub(eff_min);
     let step = (budget.chunk_bytes as u64).min(rem).min(avail).max(1);
     let chunk_start = cursor.saturating_sub(step).max(eff_min);
-    let read_end = if cursor >= file_len {
-        file_len
+    let end_limit = bwd_read_cap.map_or(file_len, |cap| file_len.min(cap).max(cursor));
+    let read_end = if cursor >= end_limit {
+        end_limit
     } else {
         cursor
             .saturating_add(budget.overlap_bytes as u64)
-            .min(file_len)
+            .min(end_limit)
     };
     (chunk_start, read_end)
 }
 
-fn sanitize_budget(mut budget: SearchBudget) -> SearchBudget {
+fn sanitize_budget_for_matcher(mut budget: SearchBudget, min_overlap: usize) -> SearchBudget {
     if budget.chunk_bytes == 0 {
         budget.chunk_bytes = DEFAULT_STREAM_CHUNK_BYTES;
     } else if budget.chunk_bytes > MAX_STREAM_CHUNK_BYTES {
         budget.chunk_bytes = MAX_STREAM_CHUNK_BYTES;
     }
-    if budget.overlap_bytes >= budget.chunk_bytes {
-        budget.overlap_bytes = budget.chunk_bytes / 2;
+    let min_chunk = min_overlap.saturating_mul(2).max(1);
+    if budget.chunk_bytes < min_chunk {
+        budget.chunk_bytes = min_chunk.min(MAX_STREAM_CHUNK_BYTES);
     }
+    let half = budget.chunk_bytes / 2;
+    budget.overlap_bytes = budget.overlap_bytes.min(half).max(min_overlap.min(half));
     budget
 }
 
@@ -611,7 +643,7 @@ pub fn stream_search_range(
     on_progress: Option<&mut dyn FnMut(u64, u64)>,
 ) -> Result<StreamSearchResult> {
     let parsed = ParsedSearchQuery::parse_with_options(query_str, query_opts.into())?;
-    let Some(regex) = parsed.regex else {
+    let Some(matcher) = parsed.matcher else {
         local_handle.guard_before_read()?;
         let file_len = local_handle.file_size();
         let clamped_start = start_offset.min(file_len);
@@ -619,17 +651,23 @@ pub fn stream_search_range(
             SearchDirection::Forward => SearchStopReason::Eof,
             SearchDirection::Backward => SearchStopReason::Bof,
         };
-        return Ok(empty_result(direction, clamped_start, file_len, end_stop));
+        return Ok(empty_result(
+            direction,
+            clamped_start,
+            file_len,
+            end_stop,
+            parsed.is_hex,
+        ));
     };
     let deadline = if budget.timeout_ms > 0 {
-        Some(Instant::now() + Duration::from_millis(budget.timeout_ms))
+        Instant::now().checked_add(Duration::from_millis(budget.timeout_ms))
     } else {
         None
     };
     stream_search_compiled_range(
         local_handle,
         file_path,
-        &regex,
+        &matcher,
         start_offset,
         range_bound,
         direction,
@@ -642,13 +680,13 @@ pub fn stream_search_range(
 }
 
 /// Internal pre-compiled range-clamped streaming search entry point used by both
-/// single-slot and multi-slot orchestrators (compiling the regex once and sharing
+/// single-slot and multi-slot orchestrators (compiling the matcher once and sharing
 /// deadline + optional [`SearchScratch`] across slots).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn stream_search_compiled_range(
     local_handle: &mut BackingReadHandle,
     file_path: &Path,
-    regex: &Regex,
+    matcher: &CompiledSearchMatcher,
     start_offset: u64,
     range_bound: Option<u64>,
     direction: SearchDirection,
@@ -658,6 +696,7 @@ pub(crate) fn stream_search_compiled_range(
     scratch: Option<&mut SearchScratch>,
     on_progress: Option<&mut dyn FnMut(u64, u64)>,
 ) -> Result<StreamSearchResult> {
+    let is_hex = matches!(matcher, CompiledSearchMatcher::MaskedHex(_));
     local_handle.guard_before_read()?;
     let file_len = local_handle.file_size();
     let clamped_start = start_offset.min(file_len);
@@ -678,29 +717,37 @@ pub(crate) fn stream_search_compiled_range(
             clamped_start,
             file_len,
             SearchStopReason::Cancelled,
+            is_hex,
         ));
     }
     if file_len == 0
         || (direction == SearchDirection::Forward && clamped_start >= range_max)
         || (direction == SearchDirection::Backward && clamped_start <= range_min)
     {
-        return Ok(empty_result(direction, clamped_start, file_len, end_stop));
+        return Ok(empty_result(
+            direction,
+            clamped_start,
+            file_len,
+            end_stop,
+            is_hex,
+        ));
     }
 
-    let budget = sanitize_budget(budget);
+    let budget = sanitize_budget_for_matcher(budget, matcher.min_overlap_bytes());
     if budget.max_matches == 0 {
         return Ok(empty_result(
             direction,
             clamped_start,
             file_len,
             SearchStopReason::MatchLimit,
+            is_hex,
         ));
     }
 
     let mut state = ScanState::new(clamped_start, file_len, range_min, range_max, deadline);
     let mut ctx = ScanContext {
         file_path,
-        regex,
+        matcher,
         direction,
         budget,
         cancel_token,
@@ -708,7 +755,7 @@ pub(crate) fn stream_search_compiled_range(
     };
 
     let stop = execute_search_paths(local_handle, &mut ctx, &mut state, clamped_start, scratch)?;
-    Ok(finalize_state(direction, state, stop))
+    Ok(finalize_state(direction, state, stop, is_hex))
 }
 
 fn execute_search_paths(
@@ -801,8 +848,14 @@ fn step_direct_backward(
     if rem == 0 {
         return Some(SearchStopReason::Budget);
     }
-    let (chunk_start, read_end) =
-        compute_backward_bounds(state.cursor, eff_min, file_len, rem, ctx.budget);
+    let (chunk_start, read_end) = compute_backward_bounds(
+        state.cursor,
+        eff_min,
+        file_len,
+        rem,
+        ctx.budget,
+        state.bwd_read_cap,
+    );
     let ctx_start = chunk_start.saturating_sub(1);
     let haystack = &full_slice[ctx_start as usize..read_end as usize];
     let outcome = ctx.scan_chunk(haystack, ctx_start, chunk_start, state.cursor, state);
@@ -901,6 +954,12 @@ pub(crate) fn apply_backward_outcome(
     }
 
     let old_cursor = state.cursor;
+    if let Some(min_start) = outcome.matches.iter().map(|m| m.start).min() {
+        state.bwd_read_cap = Some(match state.bwd_read_cap {
+            Some(prev) => prev.min(min_start),
+            None => min_start,
+        });
+    }
     state.matches.extend(outcome.matches);
     state.bytes_scanned = state
         .bytes_scanned
@@ -926,11 +985,12 @@ pub fn format_stream_match_offsets(result: &StreamSearchResult) -> Vec<(u64, u64
     result.matches.iter().map(|m| (m.start, m.end)).collect()
 }
 
-/// Bidirectional TUI wrapper running forward and backward streaming scans around `cursor_offset`.
-pub fn stream_search_bidirectional(
+/// Pre-compiled bidirectional TUI wrapper running forward and backward streaming scans
+/// around `cursor_offset` while compiling the matcher only once.
+pub(crate) fn stream_search_bidirectional_compiled(
     handle: &BackingReadHandle,
     file_path: &Path,
-    query_str: &str,
+    matcher: &CompiledSearchMatcher,
     cursor_offset: u64,
     target_per_direction: usize,
     chunk_bytes: usize,
@@ -950,33 +1010,82 @@ pub fn stream_search_bidirectional(
     };
 
     let mut shared_handle = handle.clone();
-    let fwd = stream_search_with_mode(
+    let mut scratch = SearchScratch::new();
+    let fwd = stream_search_compiled_range(
         &mut shared_handle,
         file_path,
-        query_str,
-        QueryMode::Auto,
+        matcher,
         cursor_offset,
+        None,
         SearchDirection::Forward,
         budget,
+        None,
         cancel_token,
+        Some(&mut scratch),
         None,
     )?;
     if fwd.stop_reason == SearchStopReason::Cancelled {
         return Err(Error::RegexError("Cancelled".to_string()));
     }
-    let bwd = stream_search_with_mode(
+    let bwd = stream_search_compiled_range(
         &mut shared_handle,
         file_path,
-        query_str,
-        QueryMode::Auto,
+        matcher,
         cursor_offset,
+        None,
         SearchDirection::Backward,
         budget,
+        None,
         cancel_token,
+        Some(&mut scratch),
         None,
     )?;
     if bwd.stop_reason == SearchStopReason::Cancelled {
         return Err(Error::RegexError("Cancelled".to_string()));
     }
     Ok((fwd, bwd))
+}
+
+/// Bidirectional TUI wrapper running forward and backward streaming scans around `cursor_offset`.
+pub fn stream_search_bidirectional(
+    handle: &BackingReadHandle,
+    file_path: &Path,
+    query_str: &str,
+    cursor_offset: u64,
+    target_per_direction: usize,
+    chunk_bytes: usize,
+    cancel_token: &AtomicBool,
+) -> Result<(StreamSearchResult, StreamSearchResult)> {
+    let parsed = ParsedSearchQuery::parse_with_mode(query_str, QueryMode::Auto)?;
+    let Some(matcher) = parsed.matcher.as_ref() else {
+        let mut local = handle.clone();
+        local.guard_before_read()?;
+        let file_len = local.file_size();
+        let clamped = cursor_offset.min(file_len);
+        return Ok((
+            empty_result(
+                SearchDirection::Forward,
+                clamped,
+                file_len,
+                SearchStopReason::Eof,
+                parsed.is_hex,
+            ),
+            empty_result(
+                SearchDirection::Backward,
+                clamped,
+                file_len,
+                SearchStopReason::Bof,
+                parsed.is_hex,
+            ),
+        ));
+    };
+    stream_search_bidirectional_compiled(
+        handle,
+        file_path,
+        matcher,
+        cursor_offset,
+        target_per_direction,
+        chunk_bytes,
+        cancel_token,
+    )
 }

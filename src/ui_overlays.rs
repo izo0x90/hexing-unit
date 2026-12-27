@@ -930,4 +930,101 @@ impl UIApp {
         }
     }
 
+    pub(crate) fn reset_search_prompt_history(&mut self) {
+        self.search_history_cursor = None;
+        self.search_history_draft.clear();
+    }
+
+    pub(crate) fn open_search_prompt(&mut self) {
+        if self.engine.active_view().is_none() {
+            return;
+        }
+        if matches!(self.engine.status(), EngineStatus::ErrorBanner(_)) {
+            self.engine.set_status(EngineStatus::Ready);
+        }
+        self.reset_search_prompt_history();
+        self.footer_state = crate::ui::FooterState::SearchPrompt;
+        self.search_input.clear();
+        self.input_mode = InputMode::Insert;
+        self.engine.is_dirty = true;
+    }
+
+    pub(crate) fn close_search_prompt_on_slot_change(&mut self) {
+        self.reset_search_prompt_history();
+        if self.footer_state == crate::ui::FooterState::SearchPrompt {
+            self.footer_state = crate::ui::FooterState::Normal;
+            self.input_mode = InputMode::Normal;
+            self.search_input.clear();
+        }
+    }
+
+    pub(crate) fn grep_load_more_offset(&self, forward: bool) -> u64 {
+        let fallback = self.engine.cursor_offset;
+        if forward {
+            self.engine
+                .grep_state
+                .matches
+                .last()
+                .map(|m| m.end)
+                .unwrap_or(fallback)
+        } else {
+            self.engine
+                .grep_state
+                .matches
+                .first()
+                .map(|m| m.start)
+                .unwrap_or(fallback)
+        }
+    }
+
+    pub(crate) fn clear_active_search(&mut self) {
+        self.engine.cancel_and_join_search();
+        self.engine.grep_state.matches.clear();
+        self.engine.grep_state.active_match_index = None;
+        self.engine.grep_state.query.clear();
+        self.engine.grep_state.error = None;
+        self.engine.grep_state.has_more_forward = false;
+        self.engine.grep_state.has_more_backward = false;
+        self.footer_state = crate::ui::FooterState::Normal;
+        self.engine.is_dirty = true;
+    }
+
+    pub(crate) fn cycle_search_prompt_history(&mut self, older: bool) {
+        let queries = self.engine.grep_state.history.distinct_recent_queries();
+        if queries.is_empty() {
+            if !older && self.search_history_cursor.is_some() {
+                self.search_history_cursor = None;
+                self.search_input = std::mem::take(&mut self.search_history_draft);
+                self.engine.is_dirty = true;
+                self.ui_dirty = true;
+            }
+            return;
+        }
+        if older {
+            let next = match self.search_history_cursor {
+                None => {
+                    self.search_history_draft = self.search_input.clone();
+                    0
+                }
+                Some(idx) => idx.saturating_add(1).min(queries.len().saturating_sub(1)),
+            };
+            self.search_history_cursor = Some(next);
+            self.search_input = queries[next].to_string();
+        } else {
+            match self.search_history_cursor {
+                None => return,
+                Some(0) => {
+                    self.search_history_cursor = None;
+                    self.search_input = std::mem::take(&mut self.search_history_draft);
+                }
+                Some(idx) => {
+                    let next = idx.saturating_sub(1).min(queries.len().saturating_sub(1));
+                    self.search_history_cursor = Some(next);
+                    self.search_input = queries[next].to_string();
+                }
+            }
+        }
+        self.engine.is_dirty = true;
+        self.ui_dirty = true;
+    }
 }

@@ -1,19 +1,34 @@
-//! Streaming CLI `search` and `diff` command implementations and formatters.
+//! Streaming CLI `search`, `context`, and `diff` command implementations and formatters.
 
 use std::io::Write;
+use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
-use crate::backing::{BackingConfig, FileBacking};
+use crate::backing::{BackingConfig, BackingReadHandle, FileBacking};
 use crate::buffered_file::is_bidi_or_zero_width;
-use crate::cli::{parse_cli_offset, CliError, DiffArgs, OutputFormat, SearchArgs};
+use crate::cli::{
+    format_hex_spaced, parse_cli_offset, CliError, ContextArgs, DiffArgs, OutputFormat, SearchArgs,
+};
 use crate::config::{
-    CLI_BATCH_LIMIT, CLI_HEADER_INIT_CAP, CLI_ROW_ESTIMATE_BYTES, DEFAULT_DIFF_CHUNK_BYTES,
-    DEFAULT_DIFF_PREVIEW_BYTES, DEFAULT_SEARCH_OVERLAP_BYTES, DEFAULT_STREAM_CHUNK_BYTES,
+    CLI_ADDR_HEX_DIGITS_32, CLI_ADDR_HEX_DIGITS_64, CLI_BATCH_LIMIT, CLI_HEADER_INIT_CAP,
+    CLI_ROW_ESTIMATE_BYTES, DEFAULT_DIFF_CHUNK_BYTES, DEFAULT_DIFF_PREVIEW_BYTES,
+    DEFAULT_SEARCH_OVERLAP_BYTES, DEFAULT_STREAM_CHUNK_BYTES,
 };
 use crate::diff_stream::{stream_diff_handles, DiffBudget, DiffRun, DiffStopReason};
+use crate::hex_pattern::CompiledSearchMatcher;
 use crate::search::{ParsedSearchQuery, QueryMode, SearchQueryOptions};
-use crate::search_stream::{stream_search_range, SearchBudget, SearchDirection};
+use crate::search_context::{
+    extract_match_context_from_handle, printable_ascii_preview, read_context_from_handle,
+    validate_read_context_bounds, ContextReadResult, MAX_CLI_BUFFERED_CONTEXT_BYTES,
+    MAX_SEARCH_CONTEXT_BYTES,
+};
+use crate::search_stream::{
+    stream_search_compiled_range, SearchBudget, SearchDirection, SearchScratch,
+};
 use crate::toon::{encode_hex_lower, ToonWriter};
+
+const CONTEXT_HEX_ROW_WIDTH: usize = 16;
+const CONTEXT_TOON_BYTES_PER_RAW: usize = 3;
 
 #[derive(Debug, Clone)]
 struct CliSearchHit {
@@ -21,106 +36,28 @@ struct CliSearchHit {
     offset: u64,
     len: usize,
     preview: String,
+    ctx_start: Option<u64>,
+    ctx_hex: Option<String>,
+    ctx_ascii: Option<String>,
 }
 
 struct SearchSummary {
     hits: Vec<CliSearchHit>,
+    match_count: usize,
     bytes_scanned: u64,
+    buffered_context_bytes: usize,
     truncated: bool,
 }
 
-fn search_single_file(
-    file_path: &std::path::Path,
-    pattern: &str,
-    query_opts: SearchQueryOptions,
+struct SearchRunSpec<'a> {
+    matcher: &'a CompiledSearchMatcher,
     offset: u64,
     max_len: Option<u64>,
     max_matches: usize,
-    backing_config: &BackingConfig,
-    summary: &mut SearchSummary,
-) -> Result<(), CliError> {
-    let backing = FileBacking::open(file_path, backing_config)?;
-    let mut handle = backing.read_handle();
-    let file_size = handle.file_size();
-    if offset >= file_size {
-        return Ok(());
-    }
-    let range_bound = max_len.map(|l| offset.saturating_add(l).min(file_size));
-    let cancel = AtomicBool::new(false);
-    let mut cursor = offset;
-
-    loop {
-        let batch_limit = if max_matches > 0 {
-            let rem = max_matches.saturating_sub(summary.hits.len());
-            if rem == 0 {
-                summary.truncated = true;
-                break;
-            }
-            rem
-        } else {
-            CLI_BATCH_LIMIT
-        };
-
-        let budget = SearchBudget {
-            max_matches: batch_limit,
-            max_scan_bytes: 0,
-            timeout_ms: 0,
-            chunk_bytes: DEFAULT_STREAM_CHUNK_BYTES,
-            overlap_bytes: DEFAULT_SEARCH_OVERLAP_BYTES,
-            include_preview: true,
-        };
-        let res = stream_search_range(
-            &mut handle,
-            file_path,
-            pattern,
-            query_opts,
-            cursor,
-            range_bound,
-            SearchDirection::Forward,
-            budget,
-            &cancel,
-            None,
-        )?;
-        summary.bytes_scanned = summary.bytes_scanned.saturating_add(res.bytes_scanned);
-        append_search_hits(file_path, max_matches, &res.matches, res.done, summary);
-
-        if max_matches > 0 && summary.hits.len() >= max_matches {
-            if !res.done {
-                summary.truncated = true;
-            }
-            break;
-        }
-        if res.done {
-            break;
-        }
-        match res.next_offset {
-            Some(next) if next > cursor => cursor = next,
-            _ => break,
-        }
-    }
-    Ok(())
-}
-
-fn append_search_hits(
-    file_path: &std::path::Path,
-    max_matches: usize,
-    matches: &[crate::buffered_file::GrepMatch],
-    done: bool,
-    summary: &mut SearchSummary,
-) {
-    let display = file_path.to_string_lossy();
-    for m in matches {
-        summary.hits.push(CliSearchHit {
-            file: display.clone().into_owned(),
-            offset: m.start,
-            len: m.end.saturating_sub(m.start) as usize,
-            preview: m.preview.clone(),
-        });
-        if max_matches > 0 && summary.hits.len() >= max_matches {
-            summary.truncated = !done;
-            break;
-        }
-    }
+    context_bytes: usize,
+    format: OutputFormat,
+    multi_file: bool,
+    backing_config: &'a BackingConfig,
 }
 
 fn sanitize_human_preview(raw: &str) -> String {
@@ -135,32 +72,242 @@ fn sanitize_human_preview(raw: &str) -> String {
         .collect()
 }
 
-fn write_search_output(
-    args: &SearchArgs,
-    summary: &SearchSummary,
+fn write_human_hit(
+    out: &mut impl Write,
+    multi_file: bool,
+    display_file: &str,
+    offset: u64,
+    len: usize,
+    preview: &str,
+    ctx: Option<(u64, &[u8])>,
+) -> Result<(), CliError> {
+    let safe_preview = sanitize_human_preview(preview);
+    if multi_file {
+        writeln!(out, "{}:0x{:x} ({}B): {}", display_file, offset, len, safe_preview)?;
+    } else {
+        writeln!(out, "0x{:x} ({}B): {}", offset, len, safe_preview)?;
+    }
+    if let Some((ctx_start, bytes)) = ctx {
+        writeln!(
+            out,
+            "  ctx [0x{:x}+{}B]: {} | {}",
+            ctx_start,
+            bytes.len(),
+            encode_hex_lower(bytes),
+            printable_ascii_preview(bytes),
+        )?;
+    }
+    Ok(())
+}
+
+fn next_search_batch_limit(max_matches: usize, match_count: usize) -> Option<usize> {
+    if max_matches == 0 {
+        return Some(CLI_BATCH_LIMIT);
+    }
+    let rem = max_matches.saturating_sub(match_count);
+    (rem > 0).then_some(rem)
+}
+
+fn build_cli_search_budget(batch_limit: usize) -> SearchBudget {
+    SearchBudget {
+        max_matches: batch_limit,
+        max_scan_bytes: 0,
+        timeout_ms: 0,
+        chunk_bytes: DEFAULT_STREAM_CHUNK_BYTES,
+        overlap_bytes: DEFAULT_SEARCH_OVERLAP_BYTES,
+        include_preview: true,
+    }
+}
+
+fn search_single_file(
+    file_path: &Path,
+    spec: &SearchRunSpec<'_>,
+    summary: &mut SearchSummary,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
-    match args.format {
-        OutputFormat::Human => {
-            let multi_file = args.files.len() > 1;
-            for hit in &summary.hits {
-                let safe_preview = sanitize_human_preview(&hit.preview);
-                if multi_file {
-                    writeln!(
-                        out,
-                        "{}:0x{:x} ({}B): {}",
-                        hit.file, hit.offset, hit.len, safe_preview
-                    )?;
-                } else {
-                    writeln!(out, "0x{:x} ({}B): {}", hit.offset, hit.len, safe_preview)?;
-                }
-            }
-        }
-        OutputFormat::Toon => write_search_toon(args, summary, out)?,
-        OutputFormat::Json => write_search_json(args, summary, out)?,
+    let backing = FileBacking::open(file_path, spec.backing_config)?;
+    let mut handle = backing.read_handle();
+    let file_size = handle.file_size();
+    if spec.offset >= file_size {
+        return Ok(());
     }
-    out.flush()?;
+    let range_bound = spec.max_len.map(|l| spec.offset.saturating_add(l).min(file_size));
+    let cancel = AtomicBool::new(false);
+    let mut cursor = spec.offset;
+    let mut ctx_scratch = Vec::new();
+    let mut search_scratch = SearchScratch::new();
+    let display = file_path.to_string_lossy().into_owned();
+
+    loop {
+        let Some(batch_limit) = next_search_batch_limit(spec.max_matches, summary.match_count)
+        else {
+            summary.truncated = true;
+            break;
+        };
+        let res = stream_search_compiled_range(
+            &mut handle,
+            file_path,
+            spec.matcher,
+            cursor,
+            range_bound,
+            SearchDirection::Forward,
+            build_cli_search_budget(batch_limit),
+            None,
+            &cancel,
+            Some(&mut search_scratch),
+            None,
+        )?;
+        summary.bytes_scanned = summary.bytes_scanned.saturating_add(res.bytes_scanned);
+        if process_search_batch(&handle, &display, &res.matches, res.done, spec, &mut ctx_scratch, summary, out)?
+            || res.done
+        {
+            break;
+        }
+        if spec.max_matches > 0 && summary.match_count >= spec.max_matches {
+            summary.truncated = true;
+            break;
+        }
+        match res.next_offset {
+            Some(next) if next > cursor => cursor = next,
+            _ => break,
+        }
+    }
     Ok(())
+}
+
+fn buffer_structured_hit(
+    handle: &BackingReadHandle,
+    display_file: &str,
+    m: &crate::buffered_file::GrepMatch,
+    context_bytes: usize,
+    ctx_scratch: &mut Vec<u8>,
+    summary: &mut SearchSummary,
+) -> Result<bool, CliError> {
+    let (ctx_start, ctx_hex, ctx_ascii, ctx_alloc) = if context_bytes > 0 {
+        let ctx = extract_match_context_from_handle(handle, m.start, m.end, context_bytes, ctx_scratch)?;
+        let hex = encode_hex_lower(&ctx.bytes);
+        let ascii = printable_ascii_preview(&ctx.bytes);
+        let alloc = hex.len().saturating_add(ascii.len());
+        (Some(ctx.ctx_start), Some(hex), Some(ascii), alloc)
+    } else {
+        (None, None, None, 0)
+    };
+    let hit_mem = std::mem::size_of::<CliSearchHit>()
+        .saturating_add(display_file.len())
+        .saturating_add(m.preview.len())
+        .saturating_add(ctx_alloc);
+    let next_buf = summary.buffered_context_bytes.saturating_add(hit_mem);
+    if next_buf > MAX_CLI_BUFFERED_CONTEXT_BYTES {
+        summary.truncated = true;
+        return Ok(true);
+    }
+    if summary.hits.try_reserve(1).is_err() {
+        summary.truncated = true;
+        return Ok(true);
+    }
+    summary.buffered_context_bytes = next_buf;
+    summary.hits.push(CliSearchHit {
+        file: display_file.to_string(),
+        offset: m.start,
+        len: m.end.saturating_sub(m.start) as usize,
+        preview: m.preview.clone(),
+        ctx_start,
+        ctx_hex,
+        ctx_ascii,
+    });
+    summary.match_count = summary.match_count.saturating_add(1);
+    Ok(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_search_batch(
+    handle: &BackingReadHandle,
+    display_file: &str,
+    matches: &[crate::buffered_file::GrepMatch],
+    done: bool,
+    spec: &SearchRunSpec<'_>,
+    ctx_scratch: &mut Vec<u8>,
+    summary: &mut SearchSummary,
+    out: &mut impl Write,
+) -> Result<bool, CliError> {
+    for m in matches {
+        if spec.format == OutputFormat::Human {
+            let ctx = if spec.context_bytes > 0 {
+                Some(extract_match_context_from_handle(
+                    handle,
+                    m.start,
+                    m.end,
+                    spec.context_bytes,
+                    ctx_scratch,
+                )?)
+            } else {
+                None
+            };
+            write_human_hit(
+                out,
+                spec.multi_file,
+                display_file,
+                m.start,
+                m.end.saturating_sub(m.start) as usize,
+                &m.preview,
+                ctx.as_ref().map(|c| (c.ctx_start, c.bytes.as_slice())),
+            )?;
+            summary.match_count = summary.match_count.saturating_add(1);
+        } else if buffer_structured_hit(
+            handle,
+            display_file,
+            m,
+            spec.context_bytes,
+            ctx_scratch,
+            summary,
+        )? {
+            return Ok(true);
+        }
+
+        if spec.max_matches > 0 && summary.match_count >= spec.max_matches {
+            summary.truncated = !done;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn write_search_toon_rows(w: &mut ToonWriter<'_>, with_ctx: bool, hits: &[CliSearchHit]) {
+    if hits.is_empty() {
+        w.write_empty_array_field("matches");
+        return;
+    }
+    if with_ctx {
+        w.write_table_header(
+            "matches",
+            hits.len(),
+            &["file", "offset", "len", "preview", "ctx_start", "ctx_hex", "ctx_ascii"],
+        );
+    } else {
+        w.write_table_header("matches", hits.len(), &["file", "offset", "len", "preview"]);
+    }
+    for hit in hits {
+        w.push_raw("  ");
+        w.write_cell_str(&hit.file);
+        w.push_char('\t');
+        w.write_hex_u64(hit.offset);
+        w.push_char('\t');
+        w.write_u64(hit.len as u64);
+        w.push_char('\t');
+        w.write_cell_str(&hit.preview);
+        if with_ctx {
+            w.push_char('\t');
+            match hit.ctx_start {
+                Some(cs) => w.write_hex_u64(cs),
+                None => w.push_raw("null"),
+            }
+            w.push_char('\t');
+            w.write_cell_str(hit.ctx_hex.as_deref().unwrap_or(""));
+            w.push_char('\t');
+            w.write_cell_str(hit.ctx_ascii.as_deref().unwrap_or(""));
+        }
+        w.push_char('\n');
+    }
 }
 
 fn write_search_toon(
@@ -180,22 +327,11 @@ fn write_search_toon(
         w.write_field_u64("match_count", summary.hits.len() as u64);
         w.write_field_u64("bytes_scanned", summary.bytes_scanned);
         w.write_field_bool("truncated", summary.truncated);
-        w.write_table_header(
-            "matches",
-            summary.hits.len(),
-            &["file", "offset", "len", "preview"],
-        );
-        for hit in &summary.hits {
-            w.push_raw("  ");
-            w.write_cell_str(&hit.file);
-            w.push_char('\t');
-            w.write_hex_u64(hit.offset);
-            w.push_char('\t');
-            w.write_u64(hit.len as u64);
-            w.push_char('\t');
-            w.write_cell_str(&hit.preview);
-            w.push_char('\n');
+        let with_ctx = args.context_bytes > 0;
+        if with_ctx {
+            w.write_field_u64("context_bytes", args.context_bytes as u64);
         }
+        write_search_toon_rows(&mut w, with_ctx, &summary.hits);
     }
     out.write_all(buf.as_bytes())?;
     Ok(())
@@ -206,80 +342,282 @@ fn write_search_json(
     summary: &SearchSummary,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
+    let with_ctx = args.context_bytes > 0;
     let matches_json: Vec<serde_json::Value> = summary
         .hits
         .iter()
         .map(|h| {
-            serde_json::json!({
-                "file": h.file,
-                "offset": h.offset,
-                "len": h.len,
-                "preview": h.preview,
-            })
+            let mut m = serde_json::Map::new();
+            m.insert("file".to_string(), serde_json::Value::from(h.file.clone()));
+            m.insert("offset".to_string(), serde_json::Value::from(h.offset));
+            m.insert("len".to_string(), serde_json::Value::from(h.len));
+            m.insert("preview".to_string(), serde_json::Value::from(h.preview.clone()));
+            if with_ctx {
+                m.insert("ctx_start".to_string(), serde_json::Value::from(h.ctx_start));
+                m.insert("ctx_hex".to_string(), serde_json::Value::from(h.ctx_hex.clone()));
+                m.insert("ctx_ascii".to_string(), serde_json::Value::from(h.ctx_ascii.clone()));
+            }
+            serde_json::Value::Object(m)
         })
         .collect();
-    let obj = serde_json::json!({
-        "pattern": args.pattern,
-        "match_count": summary.hits.len(),
-        "bytes_scanned": summary.bytes_scanned,
-        "truncated": summary.truncated,
-        "matches": matches_json,
-    });
-    writeln!(out, "{}", obj)?;
+    let mut obj = serde_json::Map::new();
+    obj.insert("pattern".to_string(), serde_json::Value::from(args.pattern.clone()));
+    obj.insert("match_count".to_string(), serde_json::Value::from(summary.hits.len()));
+    obj.insert("bytes_scanned".to_string(), serde_json::Value::from(summary.bytes_scanned));
+    obj.insert("truncated".to_string(), serde_json::Value::from(summary.truncated));
+    if with_ctx {
+        obj.insert("context_bytes".to_string(), serde_json::Value::from(args.context_bytes));
+    }
+    obj.insert("matches".to_string(), serde_json::Value::Array(matches_json));
+    writeln!(out, "{}", serde_json::Value::Object(obj))?;
     Ok(())
 }
 
-/// Runs streaming regex/literal/hex search across one or more files.
+fn compile_cli_search_matcher(args: &SearchArgs) -> Result<CompiledSearchMatcher, CliError> {
+    let query_opts = SearchQueryOptions {
+        mode: if args.hex { QueryMode::Hex } else { QueryMode::Text },
+        literal: args.literal,
+        case_insensitive: args.ignore_case.then_some(true),
+    };
+    let parsed = ParsedSearchQuery::parse_with_options(&args.pattern, query_opts)
+        .map_err(|e| CliError::usage(e.to_string()))?;
+    parsed
+        .matcher
+        .ok_or_else(|| CliError::usage("search pattern cannot be empty"))
+}
+
+/// Runs streaming regex/literal/masked-hex search across one or more files.
 /// Returns exit code `0` if any match was found, `1` if zero matches, or `Err` (exit `2`).
 pub fn run_search_command(
     args: &SearchArgs,
     backing_config: &BackingConfig,
     out: &mut impl Write,
 ) -> Result<u8, CliError> {
+    if args.context_bytes > MAX_SEARCH_CONTEXT_BYTES {
+        return Err(CliError::usage(format!(
+            "invalid --context-bytes {}: must be between 0 and {}",
+            args.context_bytes, MAX_SEARCH_CONTEXT_BYTES
+        )));
+    }
     let offset = parse_cli_offset("--offset", &args.offset)?;
     let max_len = match args.length.as_deref() {
         Some(raw) => Some(parse_cli_offset("--length", raw)?),
         None => None,
     };
-    let query_opts = SearchQueryOptions {
-        mode: if args.hex {
-            QueryMode::Hex
-        } else {
-            QueryMode::Text
-        },
-        literal: args.literal,
-        case_insensitive: args.ignore_case.then_some(true),
+    let matcher = compile_cli_search_matcher(args)?;
+    let spec = SearchRunSpec {
+        matcher: &matcher,
+        offset,
+        max_len,
+        max_matches: args.max_matches,
+        context_bytes: args.context_bytes,
+        format: args.format,
+        multi_file: args.files.len() > 1,
+        backing_config,
     };
-    let parsed = ParsedSearchQuery::parse_with_options(&args.pattern, query_opts)
-        .map_err(|e| CliError::usage(e.to_string()))?;
-    if parsed.regex.is_none() {
-        return Err(CliError::usage("search pattern cannot be empty"));
-    }
-
     let mut summary = SearchSummary {
         hits: Vec::new(),
+        match_count: 0,
         bytes_scanned: 0,
+        buffered_context_bytes: 0,
         truncated: false,
     };
     for file_path in &args.files {
-        if args.max_matches > 0 && summary.hits.len() >= args.max_matches {
+        if args.max_matches > 0 && summary.match_count >= args.max_matches {
             summary.truncated = true;
             break;
         }
-        search_single_file(
-            file_path,
-            &args.pattern,
-            query_opts,
-            offset,
-            max_len,
-            args.max_matches,
-            backing_config,
-            &mut summary,
-        )?;
+        if summary.truncated && args.format != OutputFormat::Human {
+            break;
+        }
+        search_single_file(file_path, &spec, &mut summary, out)?;
     }
 
-    write_search_output(args, &summary, out)?;
-    Ok(if summary.hits.is_empty() { 1 } else { 0 })
+    match args.format {
+        OutputFormat::Human => {}
+        OutputFormat::Toon => write_search_toon(args, &summary, out)?,
+        OutputFormat::Json => write_search_json(args, &summary, out)?,
+    }
+    out.flush()?;
+    Ok(if summary.match_count == 0 { 1 } else { 0 })
+}
+
+fn write_context_hex_rows(
+    ctx: &ContextReadResult,
+    combined: &[u8],
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    let addr_digits = if ctx.window_end.max(ctx.anchor_offset) > u32::MAX as u64 {
+        CLI_ADDR_HEX_DIGITS_64
+    } else {
+        CLI_ADDR_HEX_DIGITS_32
+    };
+    let mut pos = 0usize;
+    while pos < combined.len() {
+        let row_addr = ctx.window_start.saturating_add(pos as u64);
+        let row_end_idx = (pos + CONTEXT_HEX_ROW_WIDTH).min(combined.len());
+        let row = &combined[pos..row_end_idx];
+        let row_end_addr = row_addr.saturating_add(row.len() as u64);
+        let marker = if ctx.anchor_offset >= row_addr && ctx.anchor_offset < row_end_addr {
+            ">"
+        } else {
+            " "
+        };
+        let hex_part = format_hex_spaced(row, CONTEXT_HEX_ROW_WIDTH);
+        let ascii_part = printable_ascii_preview(row);
+        writeln!(
+            out,
+            "{} {:0addr_w$x}  {}  |{}|",
+            marker,
+            row_addr,
+            hex_part,
+            ascii_part,
+            addr_w = addr_digits
+        )?;
+        pos = row_end_idx;
+    }
+    if ctx.anchor_offset >= ctx.window_end {
+        writeln!(
+            out,
+            "> {:0addr_w$x}  (anchor at window end)",
+            ctx.anchor_offset,
+            addr_w = addr_digits
+        )?;
+    }
+    Ok(())
+}
+
+fn write_context_human(ctx: &ContextReadResult, out: &mut impl Write) -> Result<(), CliError> {
+    let total_len = ctx.before_bytes.len().saturating_add(ctx.after_bytes.len());
+    let bof_tag = if ctx.bof { ", BOF" } else { "" };
+    let eof_tag = if ctx.eof { ", EOF" } else { "" };
+    let stale_tag = if ctx.stale { ", STALE" } else { "" };
+    writeln!(
+        out,
+        "Context anchor=0x{:x} window=[0x{:x}..0x{:x}) ({}B: {}B before, {}B after; file_size={}B{}{}{})",
+        ctx.anchor_offset,
+        ctx.window_start,
+        ctx.window_end,
+        total_len,
+        ctx.before_bytes.len(),
+        ctx.after_bytes.len(),
+        ctx.file_size,
+        bof_tag,
+        eof_tag,
+        stale_tag,
+    )?;
+    if total_len == 0 {
+        if ctx.anchor_offset > ctx.file_size {
+            writeln!(
+                out,
+                "  (anchor 0x{:x} is beyond EOF 0x{:x})",
+                ctx.anchor_offset, ctx.file_size
+            )?;
+        } else {
+            writeln!(out, "  (empty context window)")?;
+        }
+        return Ok(());
+    }
+    let mut combined = Vec::new();
+    combined.try_reserve_exact(total_len).map_err(|_| {
+        CliError::runtime(format!(
+            "failed to allocate {} bytes for context display",
+            total_len
+        ))
+    })?;
+    combined.extend_from_slice(&ctx.before_bytes);
+    combined.extend_from_slice(&ctx.after_bytes);
+    write_context_hex_rows(ctx, &combined, out)
+}
+
+fn write_context_toon(
+    args: &ContextArgs,
+    ctx: &ContextReadResult,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    let total_len = ctx.before_bytes.len().saturating_add(ctx.after_bytes.len());
+    let before_hex = encode_hex_lower(&ctx.before_bytes);
+    let before_ascii = printable_ascii_preview(&ctx.before_bytes);
+    let after_hex = encode_hex_lower(&ctx.after_bytes);
+    let after_ascii = printable_ascii_preview(&ctx.after_bytes);
+    let mut buf = String::with_capacity(
+        total_len
+            .saturating_mul(CONTEXT_TOON_BYTES_PER_RAW)
+            .saturating_add(CLI_HEADER_INIT_CAP),
+    );
+    {
+        let mut w = ToonWriter::new(&mut buf);
+        w.write_field_str("file", &args.file.to_string_lossy());
+        w.write_field_u64("anchor_offset", ctx.anchor_offset);
+        w.write_field_u64("window_start", ctx.window_start);
+        w.write_field_u64("window_end", ctx.window_end);
+        w.write_field_u64("length", total_len as u64);
+        w.write_field_u64("before_len", ctx.before_bytes.len() as u64);
+        w.write_field_u64("after_len", ctx.after_bytes.len() as u64);
+        w.write_field_u64("file_size", ctx.file_size);
+        w.write_field_bool("bof", ctx.bof);
+        w.write_field_bool("eof", ctx.eof);
+        w.write_field_bool("stale", ctx.stale);
+        w.write_field_str("before_hex", &before_hex);
+        w.write_field_str("before_ascii", &before_ascii);
+        w.write_field_str("after_hex", &after_hex);
+        w.write_field_str("after_ascii", &after_ascii);
+    }
+    out.write_all(buf.as_bytes())?;
+    Ok(())
+}
+
+fn write_context_json(
+    args: &ContextArgs,
+    ctx: &ContextReadResult,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    let total_len = ctx.before_bytes.len().saturating_add(ctx.after_bytes.len());
+    let obj = serde_json::json!({
+        "file": args.file.to_string_lossy(),
+        "anchor_offset": ctx.anchor_offset,
+        "window_start": ctx.window_start,
+        "window_end": ctx.window_end,
+        "length": total_len,
+        "before_len": ctx.before_bytes.len(),
+        "after_len": ctx.after_bytes.len(),
+        "file_size": ctx.file_size,
+        "bof": ctx.bof,
+        "eof": ctx.eof,
+        "stale": ctx.stale,
+        "before_hex": encode_hex_lower(&ctx.before_bytes),
+        "before_ascii": printable_ascii_preview(&ctx.before_bytes),
+        "after_hex": encode_hex_lower(&ctx.after_bytes),
+        "after_ascii": printable_ascii_preview(&ctx.after_bytes),
+    });
+    writeln!(out, "{}", obj)?;
+    Ok(())
+}
+
+/// Reads a bounded context window `[offset - before, offset + after)` from `args.file`.
+pub fn run_context_command(
+    args: &ContextArgs,
+    backing_config: &BackingConfig,
+    max_read_bytes: usize,
+    out: &mut impl Write,
+) -> Result<u8, CliError> {
+    let offset = parse_cli_offset("--offset", &args.offset)?;
+    let before = parse_cli_offset("--before", &args.before)?;
+    let after = parse_cli_offset("--after", &args.after)?;
+    validate_read_context_bounds(before, after, max_read_bytes)
+        .map_err(|e| CliError::usage(e.to_string()))?;
+
+    let backing = FileBacking::open(&args.file, backing_config)?;
+    let mut handle = backing.read_handle();
+    let ctx = read_context_from_handle(&mut handle, offset, before, after, max_read_bytes)?;
+
+    match args.format {
+        OutputFormat::Human => write_context_human(&ctx, out)?,
+        OutputFormat::Toon => write_context_toon(args, &ctx, out)?,
+        OutputFormat::Json => write_context_json(args, &ctx, out)?,
+    }
+    out.flush()?;
+    Ok(0)
 }
 
 struct DiffSummary {
@@ -317,8 +655,8 @@ fn next_diff_batch_limit(max_diffs: usize, current_count: usize) -> Option<usize
 }
 
 fn execute_diff_loop(
-    handle_a: &mut crate::backing::BackingReadHandle,
-    handle_b: &mut crate::backing::BackingReadHandle,
+    handle_a: &mut BackingReadHandle,
+    handle_b: &mut BackingReadHandle,
     start_a: u64,
     start_b: u64,
     max_len: Option<u64>,
@@ -441,23 +779,27 @@ fn write_diff_toon(
         w.write_field_u64("file_size_b", summary.file_size_b);
         w.write_field_u64("tail_a_bytes", summary.tail_a_bytes);
         w.write_field_u64("tail_b_bytes", summary.tail_b_bytes);
-        w.write_table_header(
-            "diffs",
-            summary.diffs.len(),
-            &["offset_a", "offset_b", "len", "preview_a", "preview_b"],
-        );
-        for run in &summary.diffs {
-            w.push_raw("  ");
-            w.write_hex_u64(run.offset_a);
-            w.push_char('\t');
-            w.write_hex_u64(run.offset_b);
-            w.push_char('\t');
-            w.write_u64(run.len);
-            w.push_char('\t');
-            w.push_raw(&encode_hex_lower(&run.preview_a));
-            w.push_char('\t');
-            w.push_raw(&encode_hex_lower(&run.preview_b));
-            w.push_char('\n');
+        if summary.diffs.is_empty() {
+            w.write_empty_array_field("diffs");
+        } else {
+            w.write_table_header(
+                "diffs",
+                summary.diffs.len(),
+                &["offset_a", "offset_b", "len", "preview_a", "preview_b"],
+            );
+            for run in &summary.diffs {
+                w.push_raw("  ");
+                w.write_hex_u64(run.offset_a);
+                w.push_char('\t');
+                w.write_hex_u64(run.offset_b);
+                w.push_char('\t');
+                w.write_u64(run.len);
+                w.push_char('\t');
+                w.write_cell_str(&encode_hex_lower(&run.preview_a));
+                w.push_char('\t');
+                w.write_cell_str(&encode_hex_lower(&run.preview_b));
+                w.push_char('\n');
+            }
         }
     }
     out.write_all(buf.as_bytes())?;

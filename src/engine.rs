@@ -109,6 +109,7 @@ pub struct FileEngine {
     pub grep_state: GrepSearchState,
     pub grep_receiver: Option<Receiver<Result<GrepSearchResult>>>,
     pub grep_thread: Option<JoinHandle<()>>,
+    pending_search_record_history: bool,
     pub compare_state: Option<CompareState>,
 
     // Workspace walker (replaces fff_search)
@@ -163,6 +164,7 @@ impl FileEngine {
             grep_state: GrepSearchState::default(),
             grep_receiver: None,
             grep_thread: None,
+            pending_search_record_history: false,
             compare_state: None,
             workspace_walker,
         }
@@ -202,6 +204,7 @@ impl FileEngine {
             grep_state: GrepSearchState::default(),
             grep_receiver: None,
             grep_thread: None,
+            pending_search_record_history: false,
             compare_state: None,
             workspace_walker,
         }
@@ -672,6 +675,7 @@ impl FileEngine {
         self.grep_state.is_searching = false;
         self.grep_state.cancel_token = None;
         self.grep_receiver = None;
+        self.pending_search_record_history = false;
         if matches!(self.status, EngineStatus::Searching { .. }) {
             self.status = EngineStatus::Ready;
         }
@@ -684,6 +688,17 @@ impl FileEngine {
         match_limit: usize,
         chunk_size: usize,
     ) -> Result<()> {
+        self.start_search_with_history(query, offset, match_limit, chunk_size, true)
+    }
+
+    pub fn start_search_with_history(
+        &mut self,
+        query: String,
+        offset: u64,
+        match_limit: usize,
+        chunk_size: usize,
+        record_history: bool,
+    ) -> Result<()> {
         self.cancel_and_join_search();
 
         let slot = self.slots.focus_slot_ref().ok_or(Error::NoFileDataLoaded)?;
@@ -695,6 +710,7 @@ impl FileEngine {
         self.grep_state.query = query.clone();
         self.grep_state.is_searching = true;
         self.grep_state.error = None;
+        self.pending_search_record_history = record_history;
         self.status = EngineStatus::Searching {
             query: query.clone(),
         };
@@ -724,8 +740,13 @@ impl FileEngine {
         };
         match outcome {
             Ok(res) => {
+                let record_history = self.pending_search_record_history;
+                self.pending_search_record_history = false;
                 match res {
                     Ok(result) => {
+                        if record_history {
+                            self.record_grep_result_for_focus(&result);
+                        }
                         self.grep_state.matches = result.matches;
                         self.grep_state.active_match_index = result.active_match_index;
                         self.grep_state.has_more_forward = result.has_more_forward;
@@ -749,6 +770,7 @@ impl FileEngine {
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.grep_receiver = None;
+                self.pending_search_record_history = false;
                 if let Some(handle) = self.grep_thread.take() {
                     let _ = handle.join();
                 }
@@ -786,10 +808,12 @@ impl FileEngine {
         }
         self.grep_state.is_searching = false;
         self.grep_state.cancel_token = None;
+        self.pending_search_record_history = false;
         self.is_dirty = true;
 
         match recv_res {
             Ok(result) => {
+                self.record_grep_result_for_focus(&result);
                 self.grep_state.matches = result.matches.clone();
                 self.grep_state.active_match_index = result.active_match_index;
                 self.grep_state.has_more_forward = result.has_more_forward;
@@ -847,12 +871,14 @@ impl FileEngine {
 
         let result = recv_res?;
         if let Ok(slot) = self.slots.resolve_target_mut(slot_id) {
+            let sid = slot.id;
             slot.grep_state.query = query;
             slot.grep_state.matches = result.matches.clone();
             slot.grep_state.active_match_index = result.active_match_index;
             slot.grep_state.has_more_forward = result.has_more_forward;
             slot.grep_state.has_more_backward = result.has_more_backward;
             slot.grep_state.error = None;
+            self.record_grep_result_for_slot(sid, &result);
         }
         Ok(result)
     }
