@@ -312,6 +312,7 @@ const HELP_GROUPS: &[(&str, &[AppAction])] = &[
             AppAction::ToggleMatchesPicker,
             AppAction::CrossSlotSearch,
             AppAction::CancelSearch,
+            AppAction::DismissFinder,
             AppAction::CompareSlots,
             AppAction::NextDiff,
             AppAction::PrevDiff,
@@ -329,6 +330,7 @@ const HELP_GROUPS: &[(&str, &[AppAction])] = &[
             AppAction::TogglePinRegion,
             AppAction::TogglePinsPicker,
             AppAction::OpenDeriveModal,
+            AppAction::ToggleDataInspector,
             AppAction::ShowHelpModal,
             AppAction::Quit,
         ],
@@ -724,41 +726,42 @@ impl UIApp {
             ..crate::diff_stream::DiffBudget::default()
         };
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        match self.engine.compare_slots(
-            focus_id, 0, None, slot_b, 0, None, budget, &cancel, None,
-        ) {
-            Ok(res) if !res.diffs.is_empty() => {
-                let first_off = res.diffs[0].offset_a;
-                if let Err(e) = self.engine.handle_signal(
-                    crate::engine::EngineSignal::JumpToOffset(first_off),
-                    cols,
-                    rows,
-                ) {
-                    self.engine.set_status(EngineStatus::ErrorBanner(e.to_string()));
-                } else {
-                    self.sync_active_slot_layer();
-                    self.sync_hex_cursor(cols);
-                }
-            }
-            Ok(_) => {}
-            Err(e) => {
-                self.engine.set_status(EngineStatus::ErrorBanner(e.to_string()));
-            }
-        }
-        self.engine.is_dirty = true;
-        self.ui_dirty = true;
+        let cmp = self
+            .engine
+            .compare_slots(focus_id, 0, None, slot_b, 0, None, budget, &cancel, None);
+        self.apply_compare_slots_outcome(cmp, cols, rows);
     }
 
-    fn step_diff_jump(&mut self, forward: bool, cols: usize) {
+    pub(crate) fn step_diff_jump(&mut self, forward: bool, cols: usize) {
+        let prev_focus = self.engine.slots.focus_id();
         let rows = self
             .cached_layout
             .as_ref()
             .map(|l| l.rows)
             .unwrap_or(layout_consts::DEFAULT_LAYOUT_ROWS);
         match self.engine.jump_diff(forward, cols, rows) {
-            Ok(Some(_)) => {
-                self.sync_active_slot_layer();
-                self.sync_hex_cursor(cols);
+            Ok(Some((_slot, target_off))) => {
+                let focus_changed = self.engine.slots.focus_id() != prev_focus;
+                let eff_cols = if focus_changed {
+                    self.sync_active_slot_layer();
+                    let new_layout = self.last_area.map(|area| self.compute_layout(area));
+                    let (new_cols, new_rows) = new_layout
+                        .as_ref()
+                        .map(|l| (l.cols, l.rows))
+                        .unwrap_or((cols, rows));
+                    self.cached_layout = new_layout;
+                    if new_cols != cols || new_rows != rows {
+                        let _ = self.engine.handle_signal(
+                            crate::engine::EngineSignal::JumpToOffset(target_off),
+                            new_cols,
+                            new_rows,
+                        );
+                    }
+                    new_cols
+                } else {
+                    cols
+                };
+                self.sync_hex_cursor(eff_cols);
             }
             Ok(None) => {}
             Err(e) => {
@@ -1007,17 +1010,6 @@ impl UIApp {
         }
     }
 
-    pub(crate) fn clear_active_search(&mut self) {
-        self.engine.cancel_and_join_search();
-        self.engine.grep_state.matches.clear();
-        self.engine.grep_state.active_match_index = None;
-        self.engine.grep_state.query.clear();
-        self.engine.grep_state.error = None;
-        self.engine.grep_state.has_more_forward = false;
-        self.engine.grep_state.has_more_backward = false;
-        self.footer_state = crate::ui::FooterState::Normal;
-        self.engine.is_dirty = true;
-    }
 
     pub(crate) fn cycle_search_prompt_history(&mut self, older: bool) {
         let queries = self.engine.grep_state.history.distinct_recent_queries();

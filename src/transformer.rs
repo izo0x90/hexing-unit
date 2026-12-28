@@ -38,6 +38,8 @@ pub enum SpanToken {
     Cursor,
     SearchMatch,
     ActiveSearchMatch,
+    DiffByte,
+    ActiveDiffByte,
 }
 
 impl SpanToken {
@@ -57,6 +59,8 @@ impl SpanToken {
             SpanToken::Cursor => theme.style_other.add_modifier(ratatui::style::Modifier::REVERSED | ratatui::style::Modifier::BOLD),
             SpanToken::SearchMatch => theme.search,
             SpanToken::ActiveSearchMatch => theme.inc_search,
+            SpanToken::DiffByte => theme.diff_byte,
+            SpanToken::ActiveDiffByte => theme.active_diff_byte,
         }
     }
 }
@@ -68,6 +72,16 @@ pub struct SpanDescriptor {
     pub start: usize,
     pub end: usize,
 }
+
+/// Viewport-projected byte range `[start, end)` for inline diff highlighting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiffHighlightRange {
+    pub start: u64,
+    pub end: u64,
+    pub active: bool,
+}
+
+const DIFF_RANGES_INIT_CAP: usize = crate::config::layout_consts::TUI_DIFF_MAX_RUNS * 2 + 2;
 
 /// Adaptive address column format chosen from available terminal width.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,6 +195,10 @@ pub trait ViewTransformer: Send + Sync {
     /// Configures width-dependent internal formatting (such as adaptive address column widths).
     fn configure_for_width(&mut self, _total_char_width: usize) {}
 
+    /// Supplies viewport-intersecting diff ranges for inline byte highlighting.
+    /// Implementations must reuse internal capacity so steady-state frames perform 0 allocations.
+    fn set_diff_highlights(&mut self, _ranges: &[DiffHighlightRange]) {}
+
     /// Given a target file byte offset and column count, returns the exact byte
     /// offset where the containing display row/record starts.
     fn align_to_row_start(&self, offset: u64, cols: usize) -> u64 {
@@ -293,6 +311,10 @@ pub struct HexSymbolTransformer {
     pub hex_line_span_ranges: Vec<(usize, usize)>,
     /// `(start_descriptor_idx, end_descriptor_idx)` ranges into `str_span_descriptors`, one per line.
     pub str_line_span_ranges: Vec<(usize, usize)>,
+    /// Sorted, merged active diff byte intervals `[start, end)` (NOT cleared by `clear_all()`).
+    pub active_diff_ranges: Vec<(u64, u64)>,
+    /// Sorted, merged inactive diff byte intervals `[start, end)` (NOT cleared by `clear_all()`).
+    pub inactive_diff_ranges: Vec<(u64, u64)>,
 }
 
 fn decode_utf8_char(remaining: &[u8]) -> (char, usize) {
@@ -383,6 +405,8 @@ impl HexSymbolTransformer {
             address_line_span_ranges: Vec::new(),
             hex_line_span_ranges: Vec::new(),
             str_line_span_ranges: Vec::new(),
+            active_diff_ranges: Vec::new(),
+            inactive_diff_ranges: Vec::new(),
         }
     }
 
@@ -464,6 +488,14 @@ impl HexSymbolTransformer {
         }
         if est_descriptors > self.str_span_descriptors.capacity() {
             self.str_span_descriptors.reserve(est_descriptors.saturating_sub(self.str_span_descriptors.len()));
+        }
+        if self.active_diff_ranges.capacity() < DIFF_RANGES_INIT_CAP {
+            self.active_diff_ranges
+                .reserve(DIFF_RANGES_INIT_CAP.saturating_sub(self.active_diff_ranges.len()));
+        }
+        if self.inactive_diff_ranges.capacity() < DIFF_RANGES_INIT_CAP {
+            self.inactive_diff_ranges
+                .reserve(DIFF_RANGES_INIT_CAP.saturating_sub(self.inactive_diff_ranges.len()));
         }
     }
 
@@ -601,7 +633,48 @@ impl HexSymbolTransformer {
         (hex_b_start, hex_b_end)
     }
 
+    #[inline]
+    fn intervals_contain(sorted_merged: &[(u64, u64)], offset: u64) -> bool {
+        if sorted_merged.is_empty() {
+            return false;
+        }
+        let idx = sorted_merged.partition_point(|&(start, _)| start <= offset);
+        idx > 0 && offset < sorted_merged[idx - 1].1
+    }
+
+    #[inline]
+    fn classify_diff_offset(&self, abs_byte_offset: u64) -> Option<SpanToken> {
+        if Self::intervals_contain(&self.active_diff_ranges, abs_byte_offset) {
+            return Some(SpanToken::ActiveDiffByte);
+        }
+        if Self::intervals_contain(&self.inactive_diff_ranges, abs_byte_offset) {
+            return Some(SpanToken::DiffByte);
+        }
+        None
+    }
+
+    #[inline]
+    fn classify_search_match(
+        abs_byte_offset: u64,
+        matches: &[crate::buffered_file::GrepMatch],
+        active_match_idx: Option<usize>,
+    ) -> Option<SpanToken> {
+        if let Some(m) = active_match_idx.and_then(|idx| matches.get(idx)) {
+            if abs_byte_offset >= m.start && abs_byte_offset < m.end {
+                return Some(SpanToken::ActiveSearchMatch);
+            }
+        }
+        if matches
+            .iter()
+            .any(|m| abs_byte_offset >= m.start && abs_byte_offset < m.end)
+        {
+            return Some(SpanToken::SearchMatch);
+        }
+        None
+    }
+
     fn determine_byte_tokens(
+        &self,
         b: u8,
         ch: char,
         abs_byte_offset: u64,
@@ -615,16 +688,10 @@ impl HexSymbolTransformer {
             return (SpanToken::Cursor, SpanToken::Cursor);
         }
 
-        let match_info = matches.iter().enumerate().find(|(_, m)| {
-            abs_byte_offset >= m.start && abs_byte_offset < m.end
-        });
-
-        if let Some((m_idx, _)) = match_info {
-            if active_match_idx == Some(m_idx) {
-                (SpanToken::ActiveSearchMatch, SpanToken::ActiveSearchMatch)
-            } else {
-                (SpanToken::SearchMatch, SpanToken::SearchMatch)
-            }
+        if let Some(match_tok) = Self::classify_search_match(abs_byte_offset, matches, active_match_idx) {
+            (match_tok, match_tok)
+        } else if let Some(dt) = self.classify_diff_offset(abs_byte_offset) {
+            (dt, dt)
         } else {
             let cat = classify_byte(b);
             let hex_tok = SpanToken::Byte(cat);
@@ -676,7 +743,7 @@ impl HexSymbolTransformer {
         }
         let str_b_end = self.str_esc_buffer.len();
 
-        let (token, str_token) = Self::determine_byte_tokens(
+        let (token, str_token) = self.determine_byte_tokens(
             b,
             ch,
             abs_byte_offset,
@@ -738,19 +805,14 @@ impl HexSymbolTransformer {
         self.str_esc_buffer.push_str(special_chars::CONTINUATION);
         let cont_str_end = self.str_esc_buffer.len();
 
-        let cont_is_cursor = cont_abs_offset == cursor_offset;
-        let cont_match_info = matches.iter().enumerate().find(|(_, m)| {
-            cont_abs_offset >= m.start && cont_abs_offset < m.end
-        });
-
-        let token = if cont_is_cursor {
+        let token = if cont_abs_offset == cursor_offset {
             SpanToken::Cursor
-        } else if let Some((m_idx, _)) = cont_match_info {
-            if active_match_idx == Some(m_idx) {
-                SpanToken::ActiveSearchMatch
-            } else {
-                SpanToken::SearchMatch
-            }
+        } else if let Some(match_tok) =
+            Self::classify_search_match(cont_abs_offset, matches, active_match_idx)
+        {
+            match_tok
+        } else if let Some(diff_tok) = self.classify_diff_offset(cont_abs_offset) {
+            diff_tok
         } else {
             SpanToken::SpecialChar(SpecialCharKind::Continuation)
         };
@@ -785,6 +847,24 @@ fn hex_data_outer_width(cols: usize, step: usize) -> usize {
     hex_outer + symbol_outer
 }
 
+fn coalesce_sorted_intervals(intervals: &mut Vec<(u64, u64)>) {
+    if intervals.len() <= 1 {
+        return;
+    }
+    intervals.sort_unstable_by_key(|&(start, end)| (start, end));
+    let mut write = 0usize;
+    for read in 1..intervals.len() {
+        let (s, e) = intervals[read];
+        if s <= intervals[write].1 {
+            intervals[write].1 = intervals[write].1.max(e);
+        } else {
+            write += 1;
+            intervals[write] = (s, e);
+        }
+    }
+    intervals.truncate(write + 1);
+}
+
 impl ViewTransformer for HexSymbolTransformer {
     fn clone_box(&self) -> Box<dyn ViewTransformer + 'static> {
         Box::new(HexSymbolTransformer {
@@ -802,6 +882,8 @@ impl ViewTransformer for HexSymbolTransformer {
             address_line_span_ranges: Vec::with_capacity(self.address_line_span_ranges.capacity()),
             hex_line_span_ranges: Vec::with_capacity(self.hex_line_span_ranges.capacity()),
             str_line_span_ranges: Vec::with_capacity(self.str_line_span_ranges.capacity()),
+            active_diff_ranges: Vec::with_capacity(self.active_diff_ranges.capacity()),
+            inactive_diff_ranges: Vec::with_capacity(self.inactive_diff_ranges.capacity()),
         })
     }
 
@@ -815,6 +897,44 @@ impl ViewTransformer for HexSymbolTransformer {
 
     fn configure_for_width(&mut self, total_char_width: usize) {
         self.address_layout = AddressLayout::for_width(total_char_width);
+    }
+
+    fn set_diff_highlights(&mut self, ranges: &[DiffHighlightRange]) {
+        self.active_diff_ranges.clear();
+        self.inactive_diff_ranges.clear();
+        if ranges.is_empty() {
+            return;
+        }
+        let mut active_count = 0usize;
+        let mut inactive_count = 0usize;
+        for r in ranges {
+            if r.start < r.end {
+                if r.active {
+                    active_count += 1;
+                } else {
+                    inactive_count += 1;
+                }
+            }
+        }
+        if self.active_diff_ranges.capacity() < active_count {
+            let target = active_count.max(DIFF_RANGES_INIT_CAP);
+            self.active_diff_ranges.reserve(target);
+        }
+        if self.inactive_diff_ranges.capacity() < inactive_count {
+            let target = inactive_count.max(DIFF_RANGES_INIT_CAP);
+            self.inactive_diff_ranges.reserve(target);
+        }
+        for r in ranges {
+            if r.start < r.end {
+                if r.active {
+                    self.active_diff_ranges.push((r.start, r.end));
+                } else {
+                    self.inactive_diff_ranges.push((r.start, r.end));
+                }
+            }
+        }
+        coalesce_sorted_intervals(&mut self.active_diff_ranges);
+        coalesce_sorted_intervals(&mut self.inactive_diff_ranges);
     }
 
     fn calculate_cols(&self, total_char_width: usize) -> usize {

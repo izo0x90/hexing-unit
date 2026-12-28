@@ -271,3 +271,57 @@ impl SlotManager {
         })
     }
 }
+
+impl FileSlot {
+    /// Positions and sizes the slot's viewport at `start_offset`.
+    ///
+    /// If a [`PinnedRegion`] covers `[start_offset, start_offset + desired)`, updates the
+    /// viewport directly from private RAM with zero disk syscalls; otherwise delegates to
+    /// [`BufferedFileView`] (which guards `Mmap` via `guard_before_read()`).
+    pub fn sync_viewport_to(&mut self, start_offset: u64, cols: usize, rows: usize) -> Result<()> {
+        let desired_size = cols.saturating_mul(rows);
+        let file_len = self.file_size();
+        let max_start = if self.view_mode == ViewMode::PlainText {
+            file_len.saturating_sub(1)
+        } else {
+            file_len.saturating_sub(desired_size as u64)
+        };
+        let clamped_start = start_offset.min(max_start);
+        let remaining = file_len.saturating_sub(clamped_start);
+        let desired_bytes = (desired_size as u64).min(remaining) as usize;
+
+        if desired_bytes > 0 {
+            if let Some(pinned_arc_range) = self.find_pinned_copy_bounds(clamped_start, desired_bytes) {
+                let (pin_idx, rel_start, rel_end) = pinned_arc_range;
+                let data = Arc::clone(&self.pinned_regions[pin_idx].data);
+                self.view.set_view_dimensions_no_io(cols, rows);
+                self.view.sync_viewport_from_slice(clamped_start, &data[rel_start..rel_end]);
+                return Ok(());
+            }
+        }
+
+        if cols > 0 && rows > 0 {
+            self.view.resize(cols, rows);
+        }
+        if self.view_mode == ViewMode::PlainText {
+            self.view.set_viewport_start_exact(clamped_start)
+        } else {
+            self.view.set_viewport_start(clamped_start)
+        }
+    }
+
+    fn find_pinned_copy_bounds(&self, start: u64, len: usize) -> Option<(usize, usize, usize)> {
+        if self.stale {
+            return None;
+        }
+        let fp = self.view.backing().map(|b| b.live_fingerprint());
+        self.pinned_regions.iter().enumerate().find_map(|(idx, pin)| {
+            if fp.is_some_and(|f| pin.is_stale(f)) || !pin.contains_range(start, len) {
+                return None;
+            }
+            let rel_start = usize::try_from(start.saturating_sub(pin.offset)).ok()?;
+            let rel_end = rel_start.checked_add(len)?;
+            (rel_end <= pin.data.len()).then_some((idx, rel_start, rel_end))
+        })
+    }
+}

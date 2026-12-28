@@ -9,7 +9,7 @@ use crate::backing::BackingReadHandle;
 use crate::config::MAX_CROSS_SLOT_TARGETS;
 use crate::cross_slot::{CrossSlotSearchResult, CrossSlotTarget, SearchScope};
 use crate::diff_stream::{DiffBudget, StreamDiffResult};
-use crate::engine::{CompareState, EngineSignal, FileEngine, SlotSliceRead};
+use crate::engine::{EngineSignal, FileEngine, SlotSliceRead};
 use crate::search::{GrepSearchResult, GrepSearchState, QueryMode, SearchQueryOptions};
 use crate::search_context::{
     compute_match_context_window, read_handle_slice_into, split_context_read,
@@ -505,6 +505,8 @@ impl FileEngine {
         on_progress: Option<&mut dyn FnMut(u64, u64)>,
     ) -> Result<StreamDiffResult> {
         let (mut ha, mut hb) = self.prepare_compare_handles(slot_a, slot_b)?;
+        let pre_size_a = ha.file_size();
+        let pre_size_b = hb.file_size();
         let result = crate::diff_stream::stream_diff_handles(
             &mut ha,
             offset_a,
@@ -516,20 +518,7 @@ impl FileEngine {
             cancel_token,
             on_progress,
         )?;
-        self.compare_state = Some(CompareState {
-            slot_a,
-            slot_b,
-            diffs: result.diffs.clone(),
-            active_diff_index: (!result.diffs.is_empty()).then_some(0),
-            next_offset_a: result.next_offset_a,
-            next_offset_b: result.next_offset_b,
-            remaining_len_a: result.remaining_len_a,
-            remaining_len_b: result.remaining_len_b,
-            tail_a_bytes: result.tail_a_bytes,
-            tail_b_bytes: result.tail_b_bytes,
-            done: result.done,
-            equal: result.equal,
-        });
+        self.install_compare_result(slot_a, slot_b, pre_size_a, pre_size_b, &result);
         Ok(result)
     }
 
@@ -546,17 +535,33 @@ impl FileEngine {
             return Ok(None);
         };
         if cs.diffs.is_empty() {
-            return Ok(None);
+            if !cs.done || (cs.tail_a_bytes == 0 && cs.tail_b_bytes == 0) {
+                return Ok(None);
+            }
+            let (target_slot, target_off) = if cs.tail_a_bytes > 0 {
+                (cs.slot_a, cs.tail_a_start)
+            } else {
+                (cs.slot_b, cs.tail_b_start)
+            };
+            if self.slots.focus_id() != Some(target_slot) {
+                self.focus_slot(target_slot)?;
+            }
+            self.handle_signal(EngineSignal::JumpToOffset(target_off), cols, rows)?;
+            self.is_dirty = true;
+            return Ok(Some((target_slot, self.cursor_offset)));
         }
         let len = cs.diffs.len();
         let next_idx = match cs.active_diff_index {
-            None => 0,
-            Some(i) if forward => (i + 1) % len,
+            Some(i) if i < len && forward => (i + 1) % len,
             Some(0) => len - 1,
-            Some(i) => i - 1,
+            Some(i) if i < len => i - 1,
+            _ if forward => 0,
+            _ => len - 1,
         };
         cs.active_diff_index = Some(next_idx);
-        let run = &cs.diffs[next_idx];
+        let Some(run) = cs.diffs.get(next_idx) else {
+            return Ok(None);
+        };
         let (slot_a, slot_b, off_a, off_b) = (cs.slot_a, cs.slot_b, run.offset_a, run.offset_b);
 
         let focus_id = self.slots.focus_id();
@@ -569,6 +574,7 @@ impl FileEngine {
             (slot_a, off_a)
         };
         self.handle_signal(EngineSignal::JumpToOffset(target_off), cols, rows)?;
+        self.is_dirty = true;
         Ok(Some((target_slot, self.cursor_offset)))
     }
 
@@ -833,6 +839,7 @@ impl FileEngine {
             crate::config::MAX_MCP_VIEWPORT_BYTES,
         )?;
         if is_focus {
+            self.transformer.set_diff_highlights(&[]);
             self.transformer.transform_bounded(
                 &slice.bytes,
                 eff_cols,
@@ -882,3 +889,4 @@ fn read_guarded_chunked(
     let _ = read_handle_slice_into(handle, offset, clamped_len, &mut buf)?;
     Ok(buf)
 }
+

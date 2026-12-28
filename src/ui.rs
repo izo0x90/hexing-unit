@@ -6,7 +6,7 @@ use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::{
     DefaultTerminal, Frame,
     buffer::Buffer,
-    layout::{Constraint, Direction, Layout, Rect},
+    layout::{Constraint, Rect},
     style::Stylize,
     symbols::border,
     text::{Line, Span},
@@ -557,6 +557,7 @@ pub struct UIApp {
     pub ui_dirty: bool,
     pub active_modal: crate::ui_overlays::ActiveModal,
     pub which_key_visible: bool,
+    pub inspector_visible: bool,
 
     pub footer_state: FooterState,
     pub pending_signal: Option<AppSignal>,
@@ -567,7 +568,7 @@ pub struct UIApp {
     pub pending_reload_action: Option<AppAction>,
     event_signals: Vec<AppSignal>,
     // Caching/State Retention
-    last_area: Option<Rect>,                // Tracks screen area changes
+    pub(crate) last_area: Option<Rect>,                // Tracks screen area changes
     pub(crate) cached_layout: Option<ViewportLayout>, // Remembers previous layout
 }
 
@@ -578,6 +579,7 @@ pub struct MainView<'a> {
     engine: &'a FileEngine,
     footer_state: FooterState,
     search_input: &'a str,
+    inspector_visible: bool,
     active_component: &'a dyn ViewComponent,
 }
 
@@ -586,6 +588,7 @@ pub struct ViewportLayout {
     pub header: Rect,
     pub data_area: Rect,
     pub data_panes: Vec<Rect>,
+    pub inspector_area: Option<Rect>,
     pub footer: Rect,
     pub cols: usize,
     pub rows: usize,
@@ -626,42 +629,7 @@ pub fn compute_pane_constraints(
 
 impl ViewportLayout {
     pub fn compute(area: Rect, transformer: &dyn ViewTransformer) -> Self {
-        let root = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(layout_consts::HEADER_HEIGHT_LINES),
-                Constraint::Min(1),
-                Constraint::Length(layout_consts::FOOTER_HEIGHT_LINES),
-            ])
-            .split(area);
-
-        let data_area = root[1];
-        let rows = (data_area.height as usize).saturating_sub(
-            layout_consts::BLOCK_VERTICAL_OVERHEAD as usize,
-        );
-
-        let cols = if data_area.width > 0 {
-            transformer.calculate_cols(data_area.width as usize).max(1)
-        } else {
-            0
-        };
-
-        let constraints = compute_pane_constraints_for_width(transformer, cols, data_area.width as usize);
-
-        let data_panes = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints(constraints)
-            .split(data_area)
-            .to_vec();
-
-        Self {
-            header: root[0],
-            data_area,
-            data_panes,
-            footer: root[2],
-            cols,
-            rows,
-        }
+        Self::compute_with_inspector(area, transformer, false)
     }
 }
 
@@ -722,6 +690,7 @@ impl UIApp {
             ui_dirty: true,
             active_modal: crate::ui_overlays::ActiveModal::None,
             which_key_visible: false,
+            inspector_visible: false,
             footer_state: FooterState::Normal,
             pending_signal: None,
             search_input: String::new(),
@@ -1068,7 +1037,7 @@ impl UIApp {
     ) -> crate::Result<()> {
         self.engine.focus_slot(slot_id)?;
         let (eff_cols, eff_rows) = if let Some(area) = self.last_area {
-            let layout = ViewportLayout::compute(area, self.engine.transformer.as_ref());
+            let layout = self.compute_layout(area);
             (layout.cols, layout.rows)
         } else {
             (fallback_cols, fallback_rows)
@@ -1273,10 +1242,7 @@ impl UIApp {
             let fallback_layer = Self::create_layer_view_for_mode(ViewMode::Hex);
             self.replace_base_layer(fallback_layer);
             self.engine.set_view_mode(ViewMode::Hex);
-            self.cached_layout = Some(ViewportLayout::compute(
-                current_area,
-                self.engine.transformer.as_ref(),
-            ));
+            self.cached_layout = Some(self.compute_layout(current_area));
         }
     }
 
@@ -1286,10 +1252,8 @@ impl UIApp {
         if Some(current_area) != self.last_area || self.cached_layout.is_none() {
             self.engine.is_dirty = true;
             self.last_area = Some(current_area);
-            let layout = ViewportLayout::compute(current_area, self.engine.transformer.as_ref());
-            let new_cols = layout.cols;
+            let layout = self.compute_layout(current_area);
             self.cached_layout = Some(layout);
-            self.sync_hex_cursor(new_cols);
         }
 
         self.ensure_builtin_fallback_on_error(current_area);
@@ -1300,6 +1264,7 @@ impl UIApp {
             let width = layout.data_area.width as usize;
             self.engine.transformer.configure_for_width(width);
             self.engine.transform_active_view(cols, rows);
+            self.sync_hex_cursor(cols);
         }
 
         for layer in &mut self.layers {
@@ -1321,6 +1286,7 @@ impl UIApp {
                             engine: &self.engine,
                             footer_state: self.footer_state,
                             search_input: &self.search_input,
+                            inspector_visible: self.inspector_visible,
                             active_component: layer_view.component.as_ref(),
                         };
                         frame.render_widget(&view_widget, current_area);
@@ -1348,7 +1314,7 @@ impl UIApp {
                     self.dispatch_action(pending)?;
                 }
             }
-            AppAction::TypeChar('n') | AppAction::TypeChar('N') | AppAction::CancelSearch => {
+            AppAction::TypeChar('n') | AppAction::TypeChar('N') | AppAction::CancelSearch | AppAction::DismissFinder => {
                 self.pending_reload_action = None;
                 self.footer_state = if self.engine.grep_state.is_searching {
                     FooterState::BackgroundSearch
@@ -1494,7 +1460,8 @@ impl UIApp {
                 picker
             }),
             AppAction::Search => self.open_search_prompt(),
-            AppAction::CancelSearch => self.clear_active_search(),
+            AppAction::CancelSearch | AppAction::DismissFinder => self.clear_active_search(),
+            AppAction::ToggleDataInspector => self.toggle_data_inspector(),
             AppAction::NextMatch | AppAction::PrevMatch => self.handle_next_prev_match(action, signals),
             AppAction::NextSlot => signals.push(AppSignal::CycleSlot(true)),
             AppAction::PrevSlot => signals.push(AppSignal::CycleSlot(false)),
@@ -1663,8 +1630,10 @@ impl UIApp {
         mods: KeyModifiers,
         input_mode: InputMode,
     ) -> Result<()> {
-        // Esc cancels an active multi-key chord prefix cleanly without falling through.
-        if code == KeyCode::Esc && self.sequence_accumulator.len() > 1 {
+        // Esc and Ctrl-c cancel an active multi-key chord prefix cleanly without falling through.
+        let is_chord_cancel = code == KeyCode::Esc
+            || (code == KeyCode::Char('c') && mods == KeyModifiers::CONTROL);
+        if is_chord_cancel && self.sequence_accumulator.len() > 1 {
             self.clear_chord_state();
             self.ui_dirty = true;
             return Ok(());
@@ -1835,12 +1804,14 @@ impl<'a> MainView<'a> {
         footer_width: usize,
     ) -> Line<'b> {
         use unicode_width::UnicodeWidthStr;
-        let used_width =
-            left_block.width() + left_sub.width() + right_str.width() + status_label.width();
+        let priority_width = left_block.width() + status_label.width() + right_str.width();
+        let left_sub_budget = footer_width.saturating_sub(priority_width);
+        let fitted_left_sub = crate::ui_inspector::truncate_str_to_width(left_sub, left_sub_budget);
+        let used_width = priority_width + fitted_left_sub.width();
         let padding_str = " ".repeat(footer_width.saturating_sub(used_width));
         Line::from(vec![
             Span::styled(left_block, self.theme.title.bold().reversed()),
-            Span::styled(left_sub, self.theme.title),
+            Span::styled(fitted_left_sub, self.theme.title),
             Span::styled(status_label.to_string(), label_style),
             Span::styled(padding_str, self.theme.title),
             Span::styled(right_str, self.theme.title),
@@ -1883,7 +1854,7 @@ impl<'a> MainView<'a> {
         }
     }
 
-    fn build_footer_left_sub(&self) -> String {
+    fn build_footer_left_sub(&self, footer_width: usize) -> String {
         let help_key = self.bindings.get_shortcut_string(AppAction::ShowHelpModal);
         let slot_prefix = self
             .engine
@@ -1891,13 +1862,25 @@ impl<'a> MainView<'a> {
             .focus_id()
             .map(|fid| format!(" [{}/{}]", fid, self.engine.slots.len()))
             .unwrap_or_default();
-        let mut left_sub = format!("{} [{}] Help │ ", slot_prefix, help_key);
-        if let Some(ref cs) = self.engine.compare_state {
-            if !cs.diffs.is_empty() {
-                let di = cs.active_diff_index.map(|i| i + 1).unwrap_or(layout_consts::FIRST_MATCH_INDEX);
-                left_sub.push_str(&format!("Diff [{}/{}] │ ", di, cs.diffs.len()));
+        let has_extra = self.engine.compare_state.is_some()
+            || !self.engine.grep_state.query.is_empty()
+            || self.engine.grep_state.error.is_some()
+            || (self.inspector_visible && self.layout.inspector_area.is_none());
+        let mut left_sub = if has_extra && footer_width < crate::ui_inspector::WIDE_FOOTER_HELP_THRESHOLD {
+            if slot_prefix.is_empty() {
+                String::from(" ")
+            } else {
+                format!("{} │ ", slot_prefix)
             }
-        }
+        } else {
+            format!("{} [{}] Help │ ", slot_prefix, help_key)
+        };
+        crate::ui_inspector::append_footer_compare_and_inspector(
+            &mut left_sub,
+            self.engine.compare_state.as_ref(),
+            self.inspector_visible,
+            self.layout.inspector_area.is_none(),
+        );
         let grep_state = &self.engine.grep_state;
         if let Some(ref err) = grep_state.error {
             left_sub.push_str(&format!("Search: [Error: {}] │ ", err));
@@ -1930,10 +1913,18 @@ impl<'a> MainView<'a> {
         let ram_used = self.engine.slots.total_ram_bytes();
         let fmt = crate::buffered_file::size::format_size;
 
+        let has_extra = self.engine.compare_state.is_some()
+            || !self.engine.grep_state.query.is_empty()
+            || self.engine.grep_state.error.is_some()
+            || (self.inspector_visible && self.layout.inspector_area.is_none());
         if footer_width >= layout_consts::LARGE_LAYOUT_BREAKPOINT as usize {
             format!("{} │ View: 0x{:08x}-0x{:08x} │ RAM: {} │ {} ({}%)  ", badge, view_start, view_end, fmt(ram_used), fmt(file_size_val), percentage)
         } else if footer_width >= layout_consts::MEDIUM_LAYOUT_BREAKPOINT as usize {
-            format!("{} 0x{:08x}-0x{:08x} │ {} ({}%)  ", badge, view_start, view_end, fmt(file_size_val), percentage)
+            if has_extra {
+                format!("{} │ {} ({}%)  ", badge, fmt(file_size_val), percentage)
+            } else {
+                format!("{} 0x{:08x}-0x{:08x} │ {} ({}%)  ", badge, view_start, view_end, fmt(file_size_val), percentage)
+            }
         } else {
             format!("{}%  ", percentage)
         }
@@ -1957,7 +1948,7 @@ impl<'a> MainView<'a> {
             crate::config::TRANSFORMER_ID_PLAIN_TEXT => " TXT ".to_string(),
             _ => " VIEW ".to_string(),
         };
-        let left_sub = self.build_footer_left_sub();
+        let left_sub = self.build_footer_left_sub(footer_width);
         let right_str = self.build_footer_right_str(file_view, footer_width, view_start, view_end, percentage);
 
         let status_line = self.render_status_line(&left_block, &left_sub, &right_str, footer_width);
@@ -1985,6 +1976,9 @@ impl<'a> Widget for &MainView<'a> {
 
         // Render Data Area via ViewComponent directly
         self.active_component.render_data_area(buf, self.layout, self.engine, self.theme);
+        if let Some(insp_rect) = self.layout.inspector_area {
+            crate::ui_inspector::render_inspector_dock(buf, insp_rect, self.engine, self.theme, self.bindings);
+        }
     }
 }
 
@@ -2106,6 +2100,7 @@ mod tests {
             header: Rect::default(),
             data_area: Rect::default(),
             data_panes: Vec::new(),
+            inspector_area: None,
             footer: Rect::default(),
             cols: 16,
             rows: 10,
@@ -2197,6 +2192,7 @@ mod tests {
             header: Rect::default(),
             data_area: Rect::default(),
             data_panes: Vec::new(),
+            inspector_area: None,
             footer: Rect::default(),
             cols: 16,
             rows: 10,
@@ -2469,6 +2465,7 @@ mod tests {
             header: Rect::default(),
             data_area: Rect::default(),
             data_panes: Vec::new(),
+            inspector_area: None,
             footer: Rect::default(),
             cols: 8,
             rows: 4,

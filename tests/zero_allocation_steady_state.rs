@@ -19,7 +19,7 @@ use hexing_unit::abi::{
 use hexing_unit::buffered_file::GrepMatch;
 use hexing_unit::config::{PaneKind, PaneMetadata, PaneWidth, Theme};
 use hexing_unit::plugin::{NativePlugin, PluginDescriptor, PluginTransformer};
-use hexing_unit::transformer::{HexSymbolTransformer, PlainTextTransformer, ViewTransformer};
+use hexing_unit::transformer::{DiffHighlightRange, HexSymbolTransformer, PlainTextTransformer, ViewTransformer};
 use ratatui::text::Span;
 
 mod common;
@@ -233,6 +233,13 @@ fn test_steady_state_zero_allocations_dynamic() {
     let mut plain_transformer = PlainTextTransformer::new();
     let (mut plugin_transformer, _plugin_inst_guard) = make_mock_plugin_transformer();
 
+    let sample_diffs = [
+        DiffHighlightRange { start: 16, end: 24, active: true },
+        DiffHighlightRange { start: 64, end: 80, active: false },
+        DiffHighlightRange { start: 256, end: 272, active: false },
+    ];
+    hex_transformer.set_diff_highlights(&sample_diffs);
+
     // 1. Max-Capacity Warmup Phase (Frame 1)
     let _ = ViewTransformer::transform(
         &mut hex_transformer,
@@ -307,7 +314,16 @@ fn test_steady_state_zero_allocations_dynamic() {
                 &max_payload[0..1024]
             };
 
-            // Dynamic transformation pass
+            // Dynamic diff-highlight update + transformation pass
+            let frame_diffs = [
+                DiffHighlightRange { start: offset, end: offset + 8, active: i % 2 == 0 },
+                DiffHighlightRange { start: offset + 32, end: offset + 48, active: false },
+            ];
+            if i % 3 == 0 {
+                hex_transformer.set_diff_highlights(&frame_diffs);
+            } else {
+                hex_transformer.set_diff_highlights(&[]);
+            }
             let _ = ViewTransformer::transform(
                 &mut hex_transformer,
                 frame_slice,
@@ -376,6 +392,71 @@ fn test_steady_state_zero_allocations_dynamic() {
 
     // 3. Verify 1 MiB PagedPread read-ahead window caches reads & slides with 0 heap allocations
     verify_paged_pread_window_cache_and_zero_alloc_slide();
+
+    // 4. Verify FileEngine::transform_active_view scrolling from a diff-free viewport into a
+    //    dense 256-run alternating-byte diff executes with 0 heap allocations!
+    verify_engine_dense_diff_scroll_zero_alloc();
+}
+
+fn verify_engine_dense_diff_scroll_zero_alloc() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "hexing_zero_alloc_diff_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let path_a = tmp_dir.join("dense_a.bin");
+    let path_b = tmp_dir.join("dense_b.bin");
+    let bytes_a = vec![0x41u8; 2048];
+    let mut bytes_b = bytes_a.clone();
+    for i in 0..256 {
+        bytes_b[512 + i * 2] = 0x5Au8;
+    }
+    std::fs::write(&path_a, &bytes_a).unwrap();
+    std::fs::write(&path_b, &bytes_b).unwrap();
+
+    let mut engine = hexing_unit::engine::FileEngine::new(tmp_dir.clone(), 4096);
+    engine.open_file(&path_a).unwrap();
+    let sa = engine.slots.focus_id().unwrap();
+    engine.open_file(&path_b).unwrap();
+    let sb = engine.slots.focus_id().unwrap();
+    engine.focus_slot(sa).unwrap();
+
+    // Warmup frame on diff-free [0..256)
+    engine.cursor_offset = 0;
+    engine.transform_active_view(16, 16);
+
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let budget = hexing_unit::diff_stream::DiffBudget {
+        max_diffs: hexing_unit::config::layout_consts::TUI_DIFF_MAX_RUNS,
+        ..hexing_unit::diff_stream::DiffBudget::default()
+    };
+    let cmp_res = engine
+        .compare_slots(sa, 0, None, sb, 0, None, budget, &cancel, None)
+        .unwrap();
+    assert_eq!(cmp_res.diffs.len(), 256);
+
+    // Warmup frame at [0..256) (0 diffs intersecting viewport), then scroll into dense [512..1024)
+    engine.transform_active_view(16, 16);
+    {
+        let _guard = AllocationGuard::new();
+        for step in 0..16u64 {
+            let off = 512 + step * 32;
+            let _ = engine.handle_signal(
+                hexing_unit::engine::EngineSignal::JumpToOffset(off),
+                16,
+                16,
+            );
+            engine.transform_active_view(16, 16);
+        }
+    }
+    let dense_allocs = ALLOC_COUNT.load(Ordering::SeqCst);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    assert_eq!(
+        dense_allocs, 0,
+        "Dense 256-run diff scroll inside FileEngine::transform_active_view performed {} heap allocation(s)!",
+        dense_allocs
+    );
 }
 
 fn verify_paged_pread_window_cache_and_zero_alloc_slide() {

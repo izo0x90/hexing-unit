@@ -98,7 +98,7 @@ const CORE_CAPABILITIES: &[CapabilityMeta] = &[
         mcp_tool: Some("compare_slots"),
         tui_action: Some(AppAction::CompareSlots),
         summary: "SIMD-accelerated streaming binary diff between two files or open slots",
-        human_hint: "Exit 0 = identical, 1 = differences found, 2 = error; runs to full EOF unless `--max-diffs` stops early",
+        human_hint: "Exit 0 = identical, 1 = differences found, 2 = error; TUI `gd`/`]d`/`[d` highlights Hex/Symbol diffs inline (`Esc`/`Ctrl-c` clears)",
         agent_hint: "Use `compare_slots` with `slot_a`/`slot_b` and resume via `next_offset_a`/`next_offset_b`",
     },
     CapabilityMeta {
@@ -172,6 +172,15 @@ const CORE_CAPABILITIES: &[CapabilityMeta] = &[
         summary: "Carve and transform bytes (slice, xor, rot, rol, ror, zlib, gzip, deflate, base64, hex_decode) into a derived:// slot",
         human_hint: "Press `gt` in TUI or run `hexing-unit derive file.bin -o 0x40 -l 256 --step base64 --step gzip`",
         agent_hint: "Use MCP `derive_slot` with `op` or ordered `steps` (1..=8) to create RAM-budgeted derived:// slots searchable & diffable across all tools",
+    },
+    CapabilityMeta {
+        id: "data_inspector",
+        cli_command: None,
+        mcp_tool: None,
+        tui_action: Some(AppAction::ToggleDataInspector),
+        summary: "Toggle TUI Live Data Inspector bottom dock (simultaneous LE/BE integers, floats, bits, UTF-8, peer diff)",
+        human_hint: "Press `i` in TUI to toggle the live LE/BE scalar & UTF-8 inspector dock at the cursor",
+        agent_hint: "TUI-only live cursor scalar decoder; agents should call `read_bytes` or `read_context` to decode raw integers/floats",
     },
     CapabilityMeta {
         id: "help",

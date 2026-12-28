@@ -16,7 +16,7 @@ use crate::config::{
 use crate::diff_stream::DiffRun;
 use crate::search::{GrepSearchEngine, GrepSearchResult, GrepSearchState};
 use crate::slots::{OpenSlotResult, SlotId, SlotManager};
-use crate::transformer::ViewTransformer;
+use crate::transformer::{DiffHighlightRange, ViewTransformer};
 use crate::{Error, Result};
 
 /// Cached comparison state for navigating discovered diff runs across two open slots.
@@ -30,6 +30,8 @@ pub struct CompareState {
     pub next_offset_b: Option<u64>,
     pub remaining_len_a: u64,
     pub remaining_len_b: u64,
+    pub tail_a_start: u64,
+    pub tail_b_start: u64,
     pub tail_a_bytes: u64,
     pub tail_b_bytes: u64,
     pub done: bool,
@@ -111,6 +113,7 @@ pub struct FileEngine {
     pub grep_thread: Option<JoinHandle<()>>,
     pending_search_record_history: bool,
     pub compare_state: Option<CompareState>,
+    pub(crate) diff_highlight_scratch: Vec<DiffHighlightRange>,
 
     // Workspace walker (replaces fff_search)
     pub workspace_walker: crate::workspace_walk::WorkspaceWalker,
@@ -166,6 +169,7 @@ impl FileEngine {
             grep_thread: None,
             pending_search_record_history: false,
             compare_state: None,
+            diff_highlight_scratch: Vec::new(),
             workspace_walker,
         }
     }
@@ -206,6 +210,7 @@ impl FileEngine {
             grep_thread: None,
             pending_search_record_history: false,
             compare_state: None,
+            diff_highlight_scratch: Vec::new(),
             workspace_walker,
         }
     }
@@ -249,7 +254,7 @@ impl FileEngine {
             None => false,
         };
         if invalid {
-            self.compare_state = None;
+            self.clear_compare_state();
         }
     }
 
@@ -443,6 +448,7 @@ impl FileEngine {
                 let _ = slot.check_freshness();
                 self.cursor_offset = slot.cursor_offset;
             }
+            self.invalidate_stale_compare_state();
             return Ok(());
         }
         self.cancel_and_join_search();
@@ -619,50 +625,68 @@ impl FileEngine {
         }
     }
 
-    pub fn transform_active_view(&mut self, cols: usize, rows: usize) {
-        if !self.guard_active_slot_before_read() {
-            return;
-        }
-        let Some(slot) = self.slots.focus_slot_mut() else {
-            return;
-        };
-        let file_len = slot.file_size();
-        if file_len == 0 {
-            self.cursor_offset = 0;
-            slot.cursor_offset = 0;
-        } else if self.cursor_offset >= file_len {
-            self.cursor_offset = file_len.saturating_sub(1);
-            slot.cursor_offset = self.cursor_offset;
-            self.is_dirty = true;
-        }
-
+    fn prepare_focus_viewport(&mut self, cols: usize, rows: usize) -> Option<(u64, u64, usize)> {
         let desired_size = cols.saturating_mul(rows);
         let dims_changed = self.last_render_dims != (cols, rows);
-        if dims_changed
-            || slot.view.view_size() != desired_size
-            || slot.view.needs_viewport_resync()
-        {
-            let start = slot.view.viewport_start_offset();
-            if let Err(err) = slot.sync_viewport_to(start, cols, rows) {
-                self.status = EngineStatus::ErrorBanner(err.to_string());
-                return;
+        let (file_len, needs_resync, cur_start, bytes_len) = {
+            let slot = self.slots.focus_slot_mut()?;
+            let file_len = slot.file_size();
+            if file_len == 0 {
+                self.cursor_offset = 0;
+                slot.cursor_offset = 0;
+            } else if self.cursor_offset >= file_len {
+                self.cursor_offset = file_len.saturating_sub(1);
+                slot.cursor_offset = self.cursor_offset;
+                self.is_dirty = true;
             }
-            self.last_render_dims = (cols, rows);
-            self.is_dirty = true;
+            let cur_start = slot.view.viewport_start_offset();
+            let resync = dims_changed
+                || slot.view.view_size() != desired_size
+                || slot.view.needs_viewport_resync()
+                || cur_start > file_len
+                || (file_len == 0 && cur_start != 0);
+            (file_len, resync, cur_start, slot.active_viewport_bytes().len())
+        };
+        if !needs_resync {
+            return Some((cur_start, file_len, bytes_len));
         }
-        let start_offset = slot.view.viewport_start_offset();
-        if self.is_dirty || (slot.file_size() > 0 && self.transformer.line_count() == 0) {
-            let bytes = slot.active_viewport_bytes();
-            if let Err(e) = self.transformer.transform_bounded(
-                bytes,
-                cols,
-                rows,
-                start_offset,
-                self.cursor_offset,
-                &self.grep_state.matches,
-                self.grep_state.active_match_index,
-            ) {
-                self.status = EngineStatus::ErrorBanner(e.to_string());
+        let target_start = self.compute_visible_resync_start(cur_start, cols, rows, desired_size);
+        let slot = self.slots.focus_slot_mut()?;
+        if let Err(err) = slot.sync_viewport_to(target_start, cols, rows) {
+            self.status = EngineStatus::ErrorBanner(err.to_string());
+            return None;
+        }
+        self.last_render_dims = (cols, rows);
+        self.is_dirty = true;
+        Some((slot.view.viewport_start_offset(), file_len, slot.active_viewport_bytes().len()))
+    }
+
+    pub fn transform_active_view(&mut self, cols: usize, rows: usize) {
+        let read_ok = self.guard_active_slot_before_read();
+        self.invalidate_stale_compare_state();
+        if !read_ok {
+            self.transformer.set_diff_highlights(&[]);
+            let _ = self.transformer.transform_bounded(&[], cols, rows, 0, 0, &[], None);
+            return;
+        }
+        let Some((start_offset, file_len, bytes_len)) = self.prepare_focus_viewport(cols, rows) else {
+            return;
+        };
+        if self.is_dirty || (file_len > 0 && self.transformer.line_count() == 0) {
+            self.sync_diff_highlights_for_viewport(start_offset, bytes_len);
+            if let Some(slot) = self.slots.focus_slot_ref() {
+                let bytes = slot.active_viewport_bytes();
+                if let Err(e) = self.transformer.transform_bounded(
+                    bytes,
+                    cols,
+                    rows,
+                    start_offset,
+                    self.cursor_offset,
+                    &self.grep_state.matches,
+                    self.grep_state.active_match_index,
+                ) {
+                    self.status = EngineStatus::ErrorBanner(e.to_string());
+                }
             }
             self.is_dirty = false;
         }
@@ -1032,4 +1056,3 @@ impl FileEngine {
         Ok(())
     }
 }
-

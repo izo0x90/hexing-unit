@@ -542,6 +542,10 @@ impl BufferedFileView {
     }
 
     fn refresh_backing_viewport(&mut self) -> Result<()> {
+        self.refresh_backing_viewport_with_clamp(true)
+    }
+
+    fn refresh_backing_viewport_with_clamp(&mut self, clamp_to_view_size: bool) -> Result<()> {
         let ViewBacking::Backing {
             backing,
             viewport_offset,
@@ -556,7 +560,11 @@ impl BufferedFileView {
 
         backing.guard_before_read()?;
         let file_len = backing.file_size();
-        let max_start = file_len.saturating_sub(self.size as u64);
+        let max_start = if clamp_to_view_size {
+            file_len.saturating_sub(self.size as u64)
+        } else {
+            file_len.saturating_sub(1)
+        };
         if *viewport_offset > max_start {
             *viewport_offset = max_start;
         }
@@ -851,6 +859,17 @@ impl BufferedFileView {
 
     pub fn set_viewport_start(&mut self, target_offset: u64) -> Result<()> {
         self.slide_view_to(target_offset)
+    }
+
+    /// Positions the viewport at an exact byte offset up to EOF (used by variable-width
+    /// `PlainText` views where `cols * rows` can exceed `file_len` on short-line files).
+    pub fn set_viewport_start_exact(&mut self, target_offset: u64) -> Result<()> {
+        let clamped = target_offset.min(self.file_size().unwrap_or(0).saturating_sub(1));
+        if let ViewBacking::Backing { viewport_offset, .. } = &mut self.source {
+            *viewport_offset = clamped;
+            return self.refresh_backing_viewport_with_clamp(false);
+        }
+        self.slide_view_to(clamped)
     }
 
     pub fn will_slide_reload(&self, by_bytes: i64) -> Result<bool> {

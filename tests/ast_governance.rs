@@ -571,6 +571,7 @@ impl<'ast, 'a> Visit<'ast> for ASTGovernanceVisitor<'a> {
 
         // Rule 4: Leaky Abstractions & Layer Import Boundaries
         if self.rel_path_str.contains("config.rs")
+            || self.rel_path_str.contains("theme.rs")
             || self.rel_path_str.contains("transformer.rs")
             || self.rel_path_str.contains("error.rs")
         {
@@ -603,6 +604,7 @@ impl<'ast, 'a> Visit<'ast> for ASTGovernanceVisitor<'a> {
                     | "hex_pattern.rs"
                     | "search_context.rs"
                     | "transform.rs"
+                    | "inspector.rs"
             )
         );
         if is_core_headless

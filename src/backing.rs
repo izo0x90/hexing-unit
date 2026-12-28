@@ -735,6 +735,17 @@ impl FileBacking {
         &self.live_fingerprint
     }
 
+    /// Probes the current disk [`FileFingerprint`] via `fstat()` on the open descriptor
+    /// for `Mmap` and `PagedPread` backings; returns `Ok(None)` for `HeapSnapshot`.
+    pub fn probe_disk_fingerprint(&self) -> Result<Option<FileFingerprint>> {
+        match &self.inner {
+            BackingInner::HeapSnapshot { .. } => Ok(None),
+            BackingInner::Mmap { file, .. } | BackingInner::PagedPread { file } => {
+                Ok(Some(FileFingerprint::from_file(file)?))
+            }
+        }
+    }
+
     /// Returns whether external mutation or truncation has been detected.
     #[inline]
     pub fn is_stale(&self) -> bool {

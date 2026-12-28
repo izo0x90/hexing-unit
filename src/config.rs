@@ -1,4 +1,3 @@
-use crate::buffered_file::ByteCategory;
 pub mod fuzzy_score_consts {
     pub const BASE: u32 = 100;
     pub const BOUNDARY_BONUS: u32 = 20;
@@ -93,7 +92,6 @@ pub mod layout_consts {
     pub const HELP_MODAL_PAGE_STEP: u16 = 8;
 }
 use crossterm::event::{KeyCode, KeyModifiers};
-use ratatui::style::{Color, Style};
 use std::borrow::Cow;
 use std::collections::HashMap;
 
@@ -417,189 +415,10 @@ pub enum AppAction {
     PrevDiff,
     CrossSlotSearch,
     OpenDeriveModal,
+    ToggleDataInspector,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct Theme {
-    pub title: Style,
-    pub address: Style,
-    pub style_null: Style,
-    pub style_digit: Style,
-    pub style_printable: Style,
-    pub style_control: Style,
-    pub style_other: Style,
-    pub style_continuation: Style,
-    pub separator: Style,
-    pub empty: Style,
-    pub search: Style,
-    pub inc_search: Style,
-}
-
-impl Default for Theme {
-    fn default() -> Self {
-        Self {
-            title: Style::default().fg(Color::White).bold(),
-            address: Style::default().fg(Color::DarkGray),
-            style_null: Style::default().fg(Color::DarkGray),
-            style_digit: Style::default().fg(Color::Yellow),
-            style_printable: Style::default().fg(Color::Green),
-            style_control: Style::default().fg(Color::Magenta),
-            style_other: Style::default().fg(Color::Reset),
-            style_continuation: Style::default().fg(Color::DarkGray),
-            separator: Style::default().fg(Color::DarkGray),
-            empty: Style::default().fg(Color::DarkGray),
-            search: Style::default().bg(Color::Rgb(125, 68, 178)),
-            inc_search: Style::default()
-                .fg(Color::Rgb(30, 30, 63))
-                .bg(Color::Rgb(255, 255, 3)),
-        }
-    }
-}
-
-pub const EMBEDDED_DEFAULT_THEME_VIM: &str = include_str!("../assets/shades_of_purple.vim");
-
-impl Theme {
-    const HIGHLIGHT_CMD_STR: &'static str = "hi";
-
-    pub fn get_style(&self, category: ByteCategory) -> Style {
-        match category {
-            ByteCategory::Null => self.style_null,
-            ByteCategory::Digit => self.style_digit,
-            ByteCategory::Printable => self.style_printable,
-            ByteCategory::Control => self.style_control,
-            ByteCategory::Other => self.style_other,
-        }
-    }
-
-    /// Parses the embedded `assets/shades_of_purple.vim` theme with zero runtime
-    /// filesystem dependency on `./assets/shades_of_purple.vim`.
-    pub fn default_embedded() -> Self {
-        Self::from_str_with_source(EMBEDDED_DEFAULT_THEME_VIM, "<embedded shades_of_purple.vim>")
-            .unwrap_or_default()
-    }
-
-    pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self, String> {
-        let path_ref = path.as_ref();
-        let content = std::fs::read_to_string(path_ref)
-            .map_err(|e| format!("{}: {}", path_ref.display(), e))?;
-        Self::from_str_with_source(&content, &path_ref.display().to_string())
-    }
-
-    pub fn from_str_with_source(content: &str, source_label: &str) -> Result<Self, String> {
-        let style_mapping = Self::parse_vim_theme_str(content, source_label)?;
-        if style_mapping.is_empty() {
-            return Err(format!(
-                "{}: theme file contains no valid 'hi' highlight directives",
-                source_label
-            ));
-        }
-
-        let get_color = |group: &str, key: &str| -> Option<Color> {
-            let val = style_mapping.get(group)?.get(key)?;
-            if val.eq_ignore_ascii_case("NONE") {
-                return None;
-            }
-            std::str::FromStr::from_str(val).ok()
-        };
-
-        let title_fg = get_color("statusline", "guifg").unwrap_or(Color::White);
-        let title_bg = get_color("statusline", "guibg").unwrap_or(Color::Reset);
-        let title_style = Style::default().fg(title_fg).bg(title_bg);
-
-        let normal_fg = get_color("normal", "guifg").unwrap_or(Color::Reset);
-        let normal_bg = get_color("normal", "guibg").unwrap_or(Color::Reset);
-        let normal_style = Style::default().fg(normal_fg).bg(normal_bg);
-
-        let linenr_fg = get_color("linenr", "guifg").unwrap_or(Color::DarkGray);
-        let linenr_style = Style::default().fg(linenr_fg);
-
-        let constant_fg = get_color("constant", "guifg").unwrap_or(Color::Yellow);
-        let comment_fg = get_color("comment", "guifg").unwrap_or(Color::DarkGray);
-        let special_fg = get_color("special", "guifg").unwrap_or(Color::Magenta);
-        let string_fg = get_color("string", "guifg").unwrap_or(Color::Green);
-
-        let search_fg = get_color("search", "guifg");
-        let search_bg = get_color("search", "guibg").unwrap_or(Color::Rgb(125, 68, 178));
-        let mut search_style = Style::default().bg(search_bg);
-        if let Some(fg) = search_fg {
-            search_style = search_style.fg(fg);
-        }
-
-        let inc_search_fg = get_color("incsearch", "guifg").unwrap_or(Color::Rgb(30, 30, 63));
-        let inc_search_bg = get_color("incsearch", "guibg").unwrap_or(Color::Rgb(255, 255, 3));
-        let inc_search_style = Style::default().fg(inc_search_fg).bg(inc_search_bg);
-
-        Ok(Self {
-            title: title_style,
-            address: linenr_style,
-            style_null: Style::default().fg(comment_fg),
-            style_digit: Style::default().fg(constant_fg),
-            style_printable: Style::default().fg(string_fg),
-            style_control: Style::default().fg(special_fg),
-            style_other: normal_style,
-            style_continuation: Style::default().fg(comment_fg),
-            separator: Style::default().fg(comment_fg),
-            empty: Style::default().fg(comment_fg),
-            search: search_style,
-            inc_search: inc_search_style,
-        })
-    }
-
-    fn parse_vim_theme_str(
-        content: &str,
-        source_label: &str,
-    ) -> Result<HashMap<String, HashMap<String, String>>, String> {
-        let mut style_mapping = HashMap::new();
-
-        for (idx, raw_line) in content.lines().enumerate() {
-            let line_no = idx + 1;
-            let trimmed = raw_line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('"') {
-                continue;
-            }
-            let mut fragments = trimmed.split_whitespace();
-            let Some(cmd) = fragments.next() else {
-                continue;
-            };
-            if cmd != Self::HIGHLIGHT_CMD_STR && cmd != "highlight" && cmd != "hi!" {
-                continue;
-            }
-            let Some(name) = fragments.next() else {
-                return Err(format!(
-                    "{}:{}: incomplete highlight directive (missing group name)",
-                    source_label, line_no
-                ));
-            };
-            if matches!(name, "clear" | "link" | "default") {
-                continue;
-            }
-
-            let mut values = HashMap::new();
-            for token in fragments {
-                let Some((key, value)) = token.split_once('=') else {
-                    return Err(format!(
-                        "{}:{}: invalid highlight attribute '{}' (expected key=value)",
-                        source_label, line_no, token
-                    ));
-                };
-                if matches!(key, "guifg" | "guibg")
-                    && !value.eq_ignore_ascii_case("NONE")
-                    && <Color as std::str::FromStr>::from_str(value).is_err()
-                {
-                    return Err(format!(
-                        "{}:{}: invalid color '{}' for '{}'",
-                        source_label, line_no, value, key
-                    ));
-                }
-                values.insert(key.to_string(), value.to_string());
-            }
-
-            style_mapping.insert(name.to_lowercase(), values);
-        }
-
-        Ok(style_mapping)
-    }
-}
+pub use crate::theme::{Theme, EMBEDDED_DEFAULT_THEME_VIM};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ViewKeyBindings {
@@ -709,6 +528,7 @@ fn populate_normal_action_keys(
     map.insert((n, vec![(KeyCode::Char('['), KeyModifiers::NONE), (KeyCode::Char('d'), KeyModifiers::NONE)]), AppAction::PrevDiff);
     map.insert((n, vec![(KeyCode::Char('g'), KeyModifiers::NONE), (KeyCode::Char('S'), KeyModifiers::SHIFT)]), AppAction::CrossSlotSearch);
     map.insert((n, vec![(KeyCode::Char('g'), KeyModifiers::NONE), (KeyCode::Char('t'), KeyModifiers::NONE)]), AppAction::OpenDeriveModal);
+    map.insert((n, vec![(KeyCode::Char('i'), KeyModifiers::NONE)]), AppAction::ToggleDataInspector);
 }
 
 #[allow(clippy::type_complexity)]
@@ -870,8 +690,8 @@ impl KeyBindings {
                 if !closed {
                     return None;
                 }
-                let key = Self::parse_key_combo_inner(&combo)?;
-                seq.push(key);
+                let (raw_code, raw_mods) = Self::parse_key_combo_inner(&combo)?;
+                seq.push(Self::normalize_key_event(raw_code, raw_mods));
             } else {
                 let c = chars.next()?;
                 let key = if c.is_uppercase() {
@@ -975,6 +795,7 @@ impl KeyBindings {
             "PrevDiff" => Ok(AppAction::PrevDiff),
             "CrossSlotSearch" => Ok(AppAction::CrossSlotSearch),
             "OpenDeriveModal" => Ok(AppAction::OpenDeriveModal),
+            "ToggleDataInspector" => Ok(AppAction::ToggleDataInspector),
             _ => Err(format!("unknown keymap action '{}'", action)),
         }
     }
@@ -1091,7 +912,7 @@ impl AppAction {
             AppAction::ToggleViewMode => "Toggle Hex / Plain Text",
             AppAction::ToggleFuzzyFinder => "Toggle Fuzzy File Finder",
             AppAction::ConfirmSelection => "Confirm File Selection",
-            AppAction::DismissFinder => "Dismiss Fuzzy Finder",
+            AppAction::DismissFinder => "Dismiss Modal / Clear Highlights",
             AppAction::TypeChar(_) => "Type Character",
             AppAction::Backspace => "Delete Character",
             AppAction::Search => "Trigger Search Prompt",
@@ -1114,6 +935,7 @@ impl AppAction {
             AppAction::PrevDiff => "Jump to Previous Diff",
             AppAction::CrossSlotSearch => "Cross-Slot Search",
             AppAction::OpenDeriveModal => "Derive / Carve Slot",
+            AppAction::ToggleDataInspector => "Toggle Live Data Inspector",
         }
     }
 }

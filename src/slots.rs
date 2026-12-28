@@ -278,57 +278,15 @@ impl FileSlot {
     /// for zero-syscall reads before falling back to [`BufferedFileView::active_bytes`].
     #[inline]
     pub fn active_viewport_bytes(&self) -> &[u8] {
-        let start = self.view.viewport_start_offset();
-        let len = self.view.active_bytes_len();
+        let (start, len) = (self.view.viewport_start_offset(), self.view.active_bytes_len());
         if len > 0 {
-            if let Some(pinned) = self.find_pinned_slice(start, len) {
+            if let Some(pinned) = self.find_fresh_pinned_slice(start, len) {
                 return pinned;
             }
         }
         self.view.active_bytes()
     }
 
-    /// Positions and sizes the slot's viewport at `start_offset`.
-    ///
-    /// If a [`PinnedRegion`] covers `[start_offset, start_offset + desired)`, updates the
-    /// viewport directly from private RAM with zero disk syscalls; otherwise delegates to
-    /// [`BufferedFileView`] (which guards `Mmap` via `guard_before_read()`).
-    pub fn sync_viewport_to(&mut self, start_offset: u64, cols: usize, rows: usize) -> Result<()> {
-        let desired_size = cols.saturating_mul(rows);
-        let file_len = self.file_size();
-        let max_start = file_len.saturating_sub(desired_size as u64);
-        let clamped_start = start_offset.min(max_start);
-        let remaining = file_len.saturating_sub(clamped_start);
-        let desired_bytes = (desired_size as u64).min(remaining) as usize;
-
-        if desired_bytes > 0 {
-            if let Some(pinned_arc_range) = self.find_pinned_copy_bounds(clamped_start, desired_bytes) {
-                let (pin_idx, rel_start, rel_end) = pinned_arc_range;
-                let data = Arc::clone(&self.pinned_regions[pin_idx].data);
-                self.view.set_view_dimensions_no_io(cols, rows);
-                self.view.sync_viewport_from_slice(clamped_start, &data[rel_start..rel_end]);
-                return Ok(());
-            }
-        }
-
-        if cols > 0 && rows > 0 {
-            self.view.resize(cols, rows);
-        }
-        self.view.set_viewport_start(clamped_start)
-    }
-
-    fn find_pinned_copy_bounds(&self, start: u64, len: usize) -> Option<(usize, usize, usize)> {
-        for (idx, pin) in self.pinned_regions.iter().enumerate() {
-            if pin.contains_range(start, len) {
-                let rel_start = usize::try_from(start.saturating_sub(pin.offset)).ok()?;
-                let rel_end = rel_start.checked_add(len)?;
-                if rel_end <= pin.data.len() {
-                    return Some((idx, rel_start, rel_end));
-                }
-            }
-        }
-        None
-    }
 
     /// Ensures this slot holds a live [`ViewTransformer`] (lazily constructing the built-in
     /// transformer matching `self.view_mode` if none is installed).
