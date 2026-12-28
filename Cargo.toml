@@ -29,6 +29,8 @@ parking_lot = "0.12"
 unicode-width = "0.2"
 libc = "0.2"
 memmap2 = "0.9"
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+base64 = "0.22"
 
 [dev-dependencies]
 syn = { version = "2.0", features = ["full", "extra-traits", "visit"] }

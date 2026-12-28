@@ -88,14 +88,15 @@ Build the **best human + agentic reverse engineering tool out there**, anchored 
   - Wildcard/masked hex byte patterns (`48 8B ?? 4? C3`, `0x??`, `\x4?`, `?`) in `src/hex_pattern.rs`, `src/search.rs` & `src/search_stream.rs` with SIMD exact-run + SWAR nibble anchors, forward/backward streaming overlap-free guarantees across all 3 backings, and DoS/UTF-8 bounds.
   - Match context chunking: `context_bytes` on `search` (`-C`/`--context` in CLI) + dedicated `read_context` MCP tool & `context` CLI subcommand with stale-pin bypass and SIGBUS-safe reads.
   - Per-slot stateful search history (`search_history` MCP tool, `slot_info` preview, TUI `/` Up/Down deduplicated recall isolated per slot) + strict MCP `additionalProperties: false` schema enforcement and Pure-TOON v4.4 compliance.
-- **Commit SHA:** *(Stage 3A milestone commit)*
+- **Commit SHA:** `3e074e6`
 
-### [ ] Stage 3B: `derived://` Transform & Carving Workbench
+### [x] Stage 3B: `derived://` Transform & Carving Workbench
 - **Goal:** Wire `src/slot_derived.rs` studs end-to-end into MCP, CLI, and TUI.
 - **Capabilities:**
-  - Create read-only in-memory `derived://` slots (bounded by global RAM budget) from `slice`, `xor` (repeating key), `rot`, `zlib`/`gzip`/`deflate` decompress, and `base64` decode.
-  - Immediate interoperability: open derived slot in Hex/PlainText/Plugins, `search`, `compare_slots`, `pin_region`, `close_slot`.
-- **Commit SHA:** *(pending)*
+  - Single-source-of-truth headless transform & carving engine (`src/transform.rs`, `src/transform_dsl.rs`) supporting 1..=8 composable steps (`slice`, `xor` hex/utf8, `rot` byte/ascii, `rol`/`ror`, `zlib`, multi-member `gzip` capped at 1024 members, raw `deflate`, chunked `base64` std/url/strict, `hex_decode`) with zip-bomb immunity, bounded `try_reserve_exact` capacity caps, single `auto_budget` refresh, two-phase eviction protecting Focus Slot first, and deleted-file staleness detection across all 3 backings.
+  - Full 3-modality symmetry: MCP `derive_slot` (strict `additionalProperties: false`, `from_cursor`, `include_viewport`, Pure-TOON v4.4, `notifications/tools/list_changed` view sync), CLI `hexing-unit derive` (`human`/`toon`/`json`/`--raw`/symlink-safe atomic `--out` with `--force`, exit `0`/`2`), and TUI `gt` calm modal (`+len`, `off+len`, `off..end`, quote-aware `xor-utf8`, `@label`, `[DERIVED]` footer & `gs` provenance preview).
+  - Immediate interoperability verified across Hex/PlainText/real C-ABI `.so` plugins, masked-hex `search` (`single_slot` & `all_slots`), `read_context`, `search_history`, `compare_slots`, `pin_region`, `slot_info`, `list_slots`, `close_slot`, and 0-byte derived slots.
+- **Commit SHA:** *(Stage 3B milestone commit)*
 
 ### [ ] Stage 3C: TUI Live Data Inspector + Inline Diff Highlighting
 - **Goal:** High-value human RE ergonomics in TUI with live PTY E2E verification.
@@ -113,3 +114,4 @@ Build the **best human + agentic reverse engineering tool out there**, anchored 
 - `2026-12-25`: Completed Stage 2B (`plugins/disassembler` + host `PluginSlicePolicy::CursorSlice` + CLI/MCP/TUI parity & hardening) through all 6 Staff Engineering Gate steps including 3-auditor adversarial plan review, 3-auditor adversarial code audit & full remediation, and live 3-modality release `.so` E2E verification on `/bin/ls`.
 - `2026-12-25`: Completed Stage 2C (`plugins/struct_lens` declarative binary struct & template engine: JSON/TOML dual parser, O(V+E) validator, bounded evaluator, 8 starter templates, 5-pane viewport + live raw scalar probe, zero-file MCP tools) through all 6 Staff Engineering Gate steps including 3-auditor adversarial plan review, 3-auditor adversarial code audit & full remediation, and live 3-modality release `.so` E2E verification on `/bin/ls`.
 - `2026-12-27`: Completed Stage 3A (`src/hex_pattern.rs` + `src/search_context.rs` + masked hex SIMD/SWAR streaming + match context chunking + `read_context` + per-slot `search_history` + TUI `/` Up/Down recall + strict MCP arg validation + Pure-TOON empty-array hardening) through all 6 Staff Engineering Gate steps including 3-auditor adversarial plan review, 3-auditor adversarial code audit (all 23 findings remediated + regression-tested), and live 3-modality release E2E verification.
+- `2026-12-28`: Completed Stage 3B (`src/transform.rs`, `src/transform_dsl.rs`, `src/mcp_transform.rs`, `src/cli_transform.rs`, `src/ui_transform.rs` + core `slot_derived`/`backing`/`toon`/`transformer`/`picker` hardening) through all 6 Staff Engineering Gate steps including 3-auditor adversarial plan review, 3-auditor adversarial code audit (all blockers & important findings remediated + 11 Stage 3B integration/regression tests), and live 3-modality release E2E verification (CLI + MCP stdio with real `.so` plugin + TUI PTY).

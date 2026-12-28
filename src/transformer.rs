@@ -889,8 +889,13 @@ impl ViewTransformer for HexSymbolTransformer {
         matches: &[crate::buffered_file::GrepMatch],
         active_match_idx: Option<usize>,
     ) -> crate::Result<()> {
-        if cols == 0 || bytes.is_empty() {
+        if cols == 0 {
             self.clear_all();
+            return Ok(());
+        }
+        if bytes.is_empty() {
+            self.clear_all();
+            self.write_baml_header(0, start_offset, cursor_offset, matches, active_match_idx);
             return Ok(());
         }
 
@@ -924,6 +929,10 @@ impl ViewTransformer for HexSymbolTransformer {
         matches: &[crate::buffered_file::GrepMatch],
         active_match_idx: Option<usize>,
     ) -> crate::Result<()> {
+        if max_rows == 0 {
+            self.clear_all();
+            return Ok(());
+        }
         let cap = cols.saturating_mul(max_rows);
         let bounded = &bytes[..bytes.len().min(cap)];
         self.transform(
@@ -1097,8 +1106,13 @@ impl PlainTextTransformer {
         matches: &[crate::buffered_file::GrepMatch],
         active_match_idx: Option<usize>,
     ) -> crate::Result<()> {
-        if cols == 0 || max_lines == 0 || bytes.is_empty() {
+        if cols == 0 || max_lines == 0 {
             self.clear_all();
+            return Ok(());
+        }
+        if bytes.is_empty() {
+            self.clear_all();
+            self.write_plain_text_baml_header(0, start_offset, cursor_offset, matches, active_match_idx);
             return Ok(());
         }
         self.clear_all();
@@ -1500,8 +1514,13 @@ impl ViewTransformer for PlainTextTransformer {
         matches: &[crate::buffered_file::GrepMatch],
         active_match_idx: Option<usize>,
     ) -> crate::Result<()> {
-        if cols == 0 || bytes.is_empty() {
+        if cols == 0 {
             self.clear_all();
+            return Ok(());
+        }
+        if bytes.is_empty() {
+            self.clear_all();
+            self.write_plain_text_baml_header(0, start_offset, cursor_offset, matches, active_match_idx);
             return Ok(());
         }
 

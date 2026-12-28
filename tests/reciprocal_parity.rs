@@ -36,7 +36,7 @@ fn run_hex_parity_test_payload(payload: &[u8], cols: usize, cursor_offset: u64) 
     let line_count = hex.line_count();
     let toon = hex.get_agent_representation();
 
-    if payload.is_empty() || cols == 0 {
+    if cols == 0 {
         assert_eq!(line_count, 0);
         assert_eq!(toon, "");
         return;
@@ -124,7 +124,7 @@ fn run_plain_parity_test_payload(payload: &[u8], cols: usize, cursor_offset: u64
     let line_count = plain.line_count();
     let toon = plain.get_agent_representation();
 
-    if payload.is_empty() || cols == 0 {
+    if cols == 0 {
         assert_eq!(line_count, 0);
         assert_eq!(toon, "");
         return;

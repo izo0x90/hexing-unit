@@ -1915,9 +1915,10 @@ impl<'a> MainView<'a> {
 
     fn build_footer_backing_badge(&self) -> String {
         let Some(slot) = self.engine.slots.focus_slot_ref() else { return String::new() };
+        let derived_tag = if slot.is_derived() { " [DERIVED]" } else { "" };
         let stale_tag = if slot.stale || slot.view.backing().is_some_and(|b| b.is_stale()) { " [STALE]" } else { "" };
         let pin_tag = if slot.pinned_regions.is_empty() { String::new() } else { format!(" [{}P]", slot.pinned_regions.len()) };
-        format!("[{}]{}{}", slot.backing_kind().badge_str(), pin_tag, stale_tag)
+        format!("[{}]{}{}{}", slot.backing_kind().badge_str(), derived_tag, pin_tag, stale_tag)
     }
 
     fn build_footer_right_str(

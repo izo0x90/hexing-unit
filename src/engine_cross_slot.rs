@@ -84,6 +84,27 @@ impl FileEngine {
         origin: SlotOrigin,
         focus: bool,
     ) -> Result<OpenSlotResult> {
+        self.open_derived_slot_inner(label, data, origin, focus, true)
+    }
+
+    pub(crate) fn open_derived_slot_prechecked(
+        &mut self,
+        label: &str,
+        data: Arc<Vec<u8>>,
+        origin: SlotOrigin,
+        focus: bool,
+    ) -> Result<OpenSlotResult> {
+        self.open_derived_slot_inner(label, data, origin, focus, false)
+    }
+
+    fn open_derived_slot_inner(
+        &mut self,
+        label: &str,
+        data: Arc<Vec<u8>>,
+        origin: SlotOrigin,
+        focus: bool,
+        refresh_auto_budget: bool,
+    ) -> Result<OpenSlotResult> {
         let prev_focus = self.slots.focus_id();
         let will_touch_focus = focus || prev_focus.is_none();
         let saved_focus = if will_touch_focus && prev_focus.is_some() {
@@ -94,7 +115,12 @@ impl FileEngine {
             false
         };
 
-        let result = match self.slots.open_derived_slot(label, data, origin, focus) {
+        let open_res = if refresh_auto_budget {
+            self.slots.open_derived_slot(label, data, origin, focus)
+        } else {
+            self.slots.open_derived_slot_prechecked(label, data, origin, focus)
+        };
+        let result = match open_res {
             Ok(res) => res,
             Err(err) => {
                 if saved_focus {
@@ -580,7 +606,11 @@ impl FileEngine {
 
         let clamped_len = file_size.saturating_sub(offset).min(length as u64) as usize;
         if let Some(pinned) = slot.find_fresh_pinned_slice(offset, clamped_len) {
-            let bytes = pinned.to_vec();
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(pinned.len()).map_err(|_| {
+                Error::InvalidOperation("Failed to allocate slice buffer".to_string())
+            })?;
+            bytes.extend_from_slice(pinned);
             let eof = offset.saturating_add(bytes.len() as u64) >= file_size;
             return Ok(SlotSliceRead {
                 slot_id: resolved_id,
@@ -594,9 +624,8 @@ impl FileEngine {
 
         let handle = slot.read_handle();
         let bytes = read_guarded_chunked(&handle, offset, clamped_len)?;
-        if slot.check_freshness().is_ok() {
-            stale = stale || slot.stale;
-        }
+        let _ = slot.check_freshness();
+        stale = stale || slot.stale;
         let updated_size = slot.file_size();
         let eof =
             offset.saturating_add(bytes.len() as u64) >= updated_size || bytes.len() < clamped_len;

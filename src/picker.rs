@@ -67,14 +67,27 @@ impl PickerItem {
     fn build_derived_slot_lines<'a>(meta: &crate::slots::SlotMetadata, theme: &Theme) -> Vec<Line<'a>> {
         let mut lines = vec![
             Self::kv_line("Derived Slot: ", meta.id.to_string(), theme, false),
-            Self::kv_line("URI: ", meta.path.display().to_string(), theme, true),
+            Self::kv_line("URI: ", hexing_plugin_sdk::text::sanitize_single_line_text(&meta.path.display().to_string()), theme, true),
             Self::kv_line("Size: ", format!("{} bytes", meta.file_size), theme, false),
             Self::kv_line("Cursor: ", format!("0x{:08x}", meta.cursor_offset), theme, false),
         ];
         if let Some(origin) = &meta.origin {
-            lines.push(Self::kv_line("Producer: ", origin.producer.clone(), theme, true));
+            let safe_prod = hexing_plugin_sdk::text::sanitize_single_line_text(&origin.producer);
+            lines.push(Self::kv_line("Producer: ", safe_prod, theme, true));
             if let Some(src) = origin.source_slot {
                 lines.push(Self::kv_line("Source Slot: ", src.to_string(), theme, false));
+            }
+            if let Some(range) = origin.source_range {
+                let end_str = range
+                    .end
+                    .map(|e| format!("0x{:x}", e))
+                    .unwrap_or_else(|| "EOF".to_string());
+                lines.push(Self::kv_line(
+                    "Source Range: ",
+                    format!("0x{:x}..{}", range.start, end_str),
+                    theme,
+                    false,
+                ));
             }
         }
         lines.push(Line::from(""));
@@ -120,7 +133,7 @@ impl PickerItem {
             ],
             _ => return,
         };
-        frame.render_widget(Paragraph::new(lines), rect);
+        frame.render_widget(Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false }), rect);
     }
 
     /// Returns the text preview shown in the search result list pane.
@@ -140,6 +153,7 @@ impl PickerItem {
             }
             PickerItem::Slot(meta) => {
                 let focus_mark = if meta.focused { "*" } else { " " };
+                let derived_mark = if meta.is_derived { " [DERIVED]" } else { "" };
                 let stale_mark = if meta.stale { " [STALE]" } else { "" };
                 let file_name = meta
                     .path
@@ -148,10 +162,11 @@ impl PickerItem {
                     .map(String::from)
                     .unwrap_or_else(|| meta.path.display().to_string());
                 format!(
-                    "{}[{}] [{}]{} {} @ 0x{:08x}",
+                    "{}[{}] [{}]{}{} {} @ 0x{:08x}",
                     focus_mark,
                     meta.id,
                     meta.backing.badge_str(),
+                    derived_mark,
                     stale_mark,
                     file_name,
                     meta.cursor_offset

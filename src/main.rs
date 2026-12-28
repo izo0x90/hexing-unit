@@ -8,6 +8,7 @@ use hexing_unit::app_config::{AppConfig, CliConfigOverrides, HexWidthMode};
 use hexing_unit::backing::{BackingConfig, BackingMode};
 use hexing_unit::buffered_file::size::parse_offset_or_size;
 use hexing_unit::capabilities::{render_agent_help, render_cli_human_footer};
+use hexing_unit::cli_transform::{run_derive_command, DeriveArgs};
 use hexing_unit::cli::{
     run_config_command, run_context_command, run_diff_command, run_dump_command,
     run_plugin_tool_command, run_plugins_command, run_search_command, CliError, ConfigSubcommand,
@@ -31,6 +32,8 @@ enum Command {
     Search(SearchArgs),
     /// SIMD-accelerated streaming binary diff between two files
     Diff(DiffArgs),
+    /// Carve and transform a byte range (slice, xor, rot, rol, ror, zlib, gzip, deflate, base64, hex_decode)
+    Derive(DeriveArgs),
     /// List built-in views, loaded C-ABI plugins, and exported plugin tools
     Plugins(PluginsArgs),
     /// Invoke a loaded C-ABI plugin tool directly on a bounded file slice
@@ -383,6 +386,7 @@ fn dispatch_subcommand(
         }
         Command::Search(s_args) => run_search_command(&s_args, backing_config, &mut writer),
         Command::Diff(diff_args) => run_diff_command(&diff_args, backing_config, &mut writer),
+        Command::Derive(derive_args) => run_derive_command(&derive_args, backing_config, &mut writer),
         Command::Plugin(pt_args) => {
             emit_plugin_warnings(plugin_warnings);
             run_plugin_tool_command(

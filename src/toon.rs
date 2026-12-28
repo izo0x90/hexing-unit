@@ -488,7 +488,11 @@ pub fn write_viewport_toon_header(
     for idx in 0..col_count {
         cols[idx] = panes[idx].header.as_ref();
     }
-    writer.write_table_header("rows", row_count, &cols[..col_count]);
+    if row_count == 0 {
+        writer.write_empty_array_field("rows");
+    } else {
+        writer.write_table_header("rows", row_count, &cols[..col_count]);
+    }
 }
 
 /// Caps high-water memory retention on reusable MCP scratch buffers after a huge response.

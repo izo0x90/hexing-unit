@@ -66,6 +66,7 @@ pub(crate) fn core_tool_allowed_keys(name: &str) -> Option<&'static [&'static st
         "close_slot" => Some(&["slot_id"]),
         "pin_region" => Some(&["slot_id", "offset", "len", "label"]),
         "unpin_region" => Some(&["slot_id", "pin_id"]),
+        "derive_slot" => Some(crate::mcp_transform::DERIVE_SLOT_ALLOWED_KEYS),
         "compare_slots" => Some(&[
             "slot_a",
             "slot_b",
@@ -598,6 +599,7 @@ pub(crate) fn core_host_tool_schemas() -> Vec<serde_json::Value> {
     let mut schemas = core_navigation_tool_schemas();
     schemas.extend(core_session_tool_schemas());
     schemas.extend(core_slot_tool_schemas());
+    schemas.push(crate::mcp_transform::derive_slot_tool_schema());
     schemas
 }
 

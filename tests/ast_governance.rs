@@ -602,6 +602,7 @@ impl<'ast, 'a> Visit<'ast> for ASTGovernanceVisitor<'a> {
                     | "engine_cross_slot.rs"
                     | "hex_pattern.rs"
                     | "search_context.rs"
+                    | "transform.rs"
             )
         );
         if is_core_headless

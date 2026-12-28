@@ -41,7 +41,7 @@ fn sanitize_derived_label(label: &str) -> String {
             slug.push('_');
         }
     }
-    if slug.is_empty() {
+    if slug.is_empty() || slug.bytes().all(|b| b == b'.') {
         "stream".to_string()
     } else {
         slug
@@ -55,6 +55,7 @@ impl SlotManager {
         needed_ram: u64,
         origin: &SlotOrigin,
         protected: Option<SlotId>,
+        refresh_auto_budget: bool,
     ) -> Result<()> {
         if label.len() > MAX_DERIVED_SLOT_LABEL_BYTES {
             return Err(Error::InvalidOperation(format!(
@@ -68,7 +69,7 @@ impl SlotManager {
                 MAX_DERIVED_SLOT_PRODUCER_BYTES
             )));
         }
-        if self.auto_budget {
+        if refresh_auto_budget && self.auto_budget {
             let live = BackingConfig::default().with_live_available_memory();
             self.max_memory_bytes = sanitize_memory_budget(live.effective_memory_budget());
         }
@@ -90,6 +91,93 @@ impl SlotManager {
         Ok(())
     }
 
+    /// Pre-flights label/producer bounds, slot-cap headroom, and live RAM headroom before
+    /// reading or decompressing bytes for a derived slot (refreshes `auto_budget` once).
+    pub fn preflight_derived_slot_budget(
+        &mut self,
+        label: &str,
+        producer: &str,
+        focus: bool,
+    ) -> Result<u64> {
+        let protected = if focus { None } else { self.focus_id };
+        if label.len() > MAX_DERIVED_SLOT_LABEL_BYTES {
+            return Err(Error::InvalidOperation(format!(
+                "Derived slot label exceeds {} bytes",
+                MAX_DERIVED_SLOT_LABEL_BYTES
+            )));
+        }
+        if producer.len() > MAX_DERIVED_SLOT_PRODUCER_BYTES {
+            return Err(Error::InvalidOperation(format!(
+                "Derived slot producer exceeds {} bytes",
+                MAX_DERIVED_SLOT_PRODUCER_BYTES
+            )));
+        }
+        if self.auto_budget {
+            let live = BackingConfig::default().with_live_available_memory();
+            self.max_memory_bytes = sanitize_memory_budget(live.effective_memory_budget());
+        }
+        if self.slots.len() >= self.max_open_slots
+            && self.find_lru_evictable_index(protected, None, false).is_none()
+        {
+            return Err(Error::InvalidOperation(format!(
+                "Maximum open slots ({}) reached with no evictable ambient slot",
+                self.max_open_slots
+            )));
+        }
+        let protected_ram = self.protected_ram_bytes(protected, None);
+        if protected_ram > self.max_memory_bytes {
+            return Err(Error::InvalidOperation(format!(
+                "Memory budget exceeded: {} protected bytes already exceed limit ({} bytes)",
+                protected_ram, self.max_memory_bytes
+            )));
+        }
+        Ok(self.max_memory_bytes - protected_ram)
+    }
+
+    /// Two-phase eviction for derived slots: always evicts LRU ambient slots (protecting
+    /// `self.focus_id`) first, and only falls back to evicting the outgoing Focus Slot when
+    /// `focus == true` and no ambient eviction suffices.
+    fn evict_for_derived_slot(&mut self, needed_ram: u64, focus: bool) -> Result<Vec<SlotId>> {
+        let mut evicted = Vec::new();
+        while self.total_ram_bytes().saturating_add(needed_ram) > self.max_memory_bytes {
+            let candidate = self
+                .find_lru_evictable_index(self.focus_id, None, true)
+                .or_else(|| {
+                    if focus {
+                        self.find_lru_evictable_index(None, None, true)
+                    } else {
+                        None
+                    }
+                });
+            let Some(idx) = candidate else {
+                return Err(Error::InvalidOperation(format!(
+                    "Memory budget exceeded: cannot fit {} bytes within {} byte limit",
+                    needed_ram, self.max_memory_bytes
+                )));
+            };
+            evicted.push(self.slots.remove(idx).id);
+        }
+        while self.slots.len() >= self.max_open_slots {
+            let candidate = self
+                .find_lru_evictable_index(self.focus_id, None, false)
+                .or_else(|| {
+                    if focus {
+                        self.find_lru_evictable_index(None, None, false)
+                    } else {
+                        None
+                    }
+                });
+            let Some(idx) = candidate else {
+                return Err(Error::InvalidOperation(format!(
+                    "Maximum open slots ({}) reached with no evictable ambient slot",
+                    self.max_open_slots
+                )));
+            };
+            evicted.push(self.slots.remove(idx).id);
+        }
+        Ok(evicted)
+    }
+
     /// Registers an in-memory derived stream as a first-class [`FileSlot`] with a unique
     /// `derived://s{id}/{label}` virtual URI, enforcing global RAM and slot-count caps.
     pub fn open_derived_slot(
@@ -99,12 +187,42 @@ impl SlotManager {
         origin: SlotOrigin,
         focus: bool,
     ) -> Result<OpenSlotResult> {
+        self.open_derived_slot_inner(label, data, origin, focus, true)
+    }
+
+    /// Variant called after `preflight_derived_slot_budget` already refreshed `auto_budget`,
+    /// avoiding self-interference from the freshly allocated derived `data` buffer.
+    pub(crate) fn open_derived_slot_prechecked(
+        &mut self,
+        label: &str,
+        data: Arc<Vec<u8>>,
+        origin: SlotOrigin,
+        focus: bool,
+    ) -> Result<OpenSlotResult> {
+        self.open_derived_slot_inner(label, data, origin, focus, false)
+    }
+
+    fn open_derived_slot_inner(
+        &mut self,
+        label: &str,
+        data: Arc<Vec<u8>>,
+        origin: SlotOrigin,
+        focus: bool,
+        refresh_auto_budget: bool,
+    ) -> Result<OpenSlotResult> {
         let protected = if focus { None } else { self.focus_id };
         let needed_ram = data.len() as u64;
-        self.validate_derived_slot_request(label, needed_ram, &origin, protected)?;
+        self.validate_derived_slot_request(
+            label,
+            needed_ram,
+            &origin,
+            protected,
+            refresh_auto_budget,
+        )?;
+        let mut origin = origin;
+        origin.producer = hexing_plugin_sdk::text::sanitize_single_line_text(&origin.producer);
 
-        let mut evicted_slots = self.enforce_memory_budget(needed_ram, protected)?;
-        evicted_slots.extend(self.evict_ambient_for_slot_cap(protected)?);
+        let evicted_slots = self.evict_for_derived_slot(needed_ram, focus)?;
 
         let slot_id = SlotId(self.next_slot_id);
         self.next_slot_id = self.next_slot_id.saturating_add(1);

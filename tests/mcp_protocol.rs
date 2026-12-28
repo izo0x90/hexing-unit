@@ -475,11 +475,11 @@ fn test_dynamic_plugin_mcp_view_tools_list_changed_and_live_bytes() {
     // 8 requests + 2 notifications/tools/list_changed = 10 JSON-RPC messages
     assert_eq!(responses.len(), 10);
 
-    // Stage 3A: 17 core tools + 1 always-visible loaded plugin tool = 18 immediately
+    // Stage 3B: 18 core tools + 1 always-visible loaded plugin tool = 19 immediately
     let init_instr = responses[0]["result"]["instructions"].as_str().unwrap();
     assert!(init_instr.contains("com_acme_elf__decode_header"));
     let tools_before = responses[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools_before.len(), 18);
+    assert_eq!(tools_before.len(), 19);
     assert!(tools_before
         .iter()
         .any(|t| t["name"] == "com_acme_elf__decode_header"));
@@ -497,9 +497,9 @@ fn test_dynamic_plugin_mcp_view_tools_list_changed_and_live_bytes() {
     assert_eq!(responses[4]["method"], "notifications/tools/list_changed");
     assert!(responses[4].get("id").is_none());
 
-    // tools/list after switching (idx 5) keeps all 17 core + 1 plugin = 18 tools
+    // tools/list after switching (idx 5) keeps all 18 core + 1 plugin = 19 tools
     let tools_after = responses[5]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools_after.len(), 18);
+    assert_eq!(tools_after.len(), 19);
     assert!(tools_after
         .iter()
         .any(|t| t["name"] == "com_acme_elf__decode_header"));
@@ -515,7 +515,7 @@ fn test_dynamic_plugin_mcp_view_tools_list_changed_and_live_bytes() {
     // Switching back emits notification (idx 8) while plugin tool remains callable & visible (idx 9)
     assert_eq!(responses[8]["method"], "notifications/tools/list_changed");
     let tools_restored = responses[9]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools_restored.len(), 18);
+    assert_eq!(tools_restored.len(), 19);
     assert!(tools_restored
         .iter()
         .any(|t| t["name"] == "com_acme_elf__decode_header"));

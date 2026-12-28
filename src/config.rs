@@ -416,6 +416,7 @@ pub enum AppAction {
     NextDiff,
     PrevDiff,
     CrossSlotSearch,
+    OpenDeriveModal,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -707,6 +708,7 @@ fn populate_normal_action_keys(
     map.insert((n, vec![(KeyCode::Char(']'), KeyModifiers::NONE), (KeyCode::Char('d'), KeyModifiers::NONE)]), AppAction::NextDiff);
     map.insert((n, vec![(KeyCode::Char('['), KeyModifiers::NONE), (KeyCode::Char('d'), KeyModifiers::NONE)]), AppAction::PrevDiff);
     map.insert((n, vec![(KeyCode::Char('g'), KeyModifiers::NONE), (KeyCode::Char('S'), KeyModifiers::SHIFT)]), AppAction::CrossSlotSearch);
+    map.insert((n, vec![(KeyCode::Char('g'), KeyModifiers::NONE), (KeyCode::Char('t'), KeyModifiers::NONE)]), AppAction::OpenDeriveModal);
 }
 
 #[allow(clippy::type_complexity)]
@@ -972,6 +974,7 @@ impl KeyBindings {
             "NextDiff" => Ok(AppAction::NextDiff),
             "PrevDiff" => Ok(AppAction::PrevDiff),
             "CrossSlotSearch" => Ok(AppAction::CrossSlotSearch),
+            "OpenDeriveModal" => Ok(AppAction::OpenDeriveModal),
             _ => Err(format!("unknown keymap action '{}'", action)),
         }
     }
@@ -1110,6 +1113,7 @@ impl AppAction {
             AppAction::NextDiff => "Jump to Next Diff",
             AppAction::PrevDiff => "Jump to Previous Diff",
             AppAction::CrossSlotSearch => "Cross-Slot Search",
+            AppAction::OpenDeriveModal => "Derive / Carve Slot",
         }
     }
 }

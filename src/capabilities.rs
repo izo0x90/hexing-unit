@@ -165,6 +165,15 @@ const CORE_CAPABILITIES: &[CapabilityMeta] = &[
         agent_hint: "Layered precedence: embedded defaults < config.toml < CLI flags (`--config`, `--hex-width`, `--plugin-dir`, `--no-plugins`)",
     },
     CapabilityMeta {
+        id: "derive",
+        cli_command: Some("hexing-unit derive <FILE> [-o OFF] [-l LEN] [--step SPEC]... [--max-output SIZE] [--raw | --out PATH [--force]] [--format human|toon|json]"),
+        mcp_tool: Some("derive_slot"),
+        tui_action: Some(AppAction::OpenDeriveModal),
+        summary: "Carve and transform bytes (slice, xor, rot, rol, ror, zlib, gzip, deflate, base64, hex_decode) into a derived:// slot",
+        human_hint: "Press `gt` in TUI or run `hexing-unit derive file.bin -o 0x40 -l 256 --step base64 --step gzip`",
+        agent_hint: "Use MCP `derive_slot` with `op` or ordered `steps` (1..=8) to create RAM-budgeted derived:// slots searchable & diffable across all tools",
+    },
+    CapabilityMeta {
         id: "help",
         cli_command: Some("hexing-unit --agent-help"),
         mcp_tool: None,
@@ -189,6 +198,7 @@ pub fn render_cli_human_footer() -> String {
     out.push_str("  hexing-unit context file.bin -o 0x100 -B 64 -A 64 Read before/after context around offset\n");
     out.push_str("  hexing-unit search --hex '48 8b ?? 4? c3' -C 16 a Search masked hex + context (0=hit, 1=miss)\n");
     out.push_str("  hexing-unit diff a.bin b.bin                      Stream binary diff (exit 0=equal, 1=diff)\n");
+    out.push_str("  hexing-unit derive a.bin -o 0x40 -l 256 -s xor:5a Carve & transform bytes (slice/xor/rot/zlib/gzip/b64)\n");
     out.push_str("  hexing-unit plugins                               List built-in views and loaded plugins\n");
     out.push_str("  hexing-unit config init                           Export editable default config.toml\n");
     out.push_str("  hexing-unit --mcp                                 Start Pure-TOON v4.4 MCP server on stdio\n");
@@ -308,7 +318,8 @@ pub fn render_mcp_instructions(
          2. Read exact raw bytes with `read_bytes`, surrounding anchor windows with `read_context` (omitted `offset` uses slot cursor), or formatted panes via `read_viewport` / `slot_info`.\n\
          3. Search with `search` (regex, `literal: true`, `case_insensitive: true`, or `mode: \"hex\"` with masked wildcards `??`/`?`/`4?`/`?5`/`0x4?`/`\\x48\\x??`; optional `context_bytes: 0..=512`; pass `slot_ids` or `scope: \"all_slots\"` for multi-slot search).\n\
          4. Recall prior per-slot queries and resume cursors via `search_history` (or `slot_info` preview).\n\
-         5. Compare two open slots with `compare_slots` and resume via `next_offset_a`/`next_offset_b`; move slots with `navigate_offset`; pin hot slices with `pin_region`/`unpin_region`.\n",
+         5. Carve & transform slices into zero-disk `derived://` slots with `derive_slot` (`slice`, `xor`, `rot`, `rol`, `ror`, `zlib`, `gzip`, `deflate`, `base64`, `hex_decode`, or 1..=8 `steps`); derived slots work natively with views, plugins, `search`, `compare_slots`, and `pin_region`.\n\
+         6. Compare two open slots with `compare_slots` and resume via `next_offset_a`/`next_offset_b`; move slots with `navigate_offset`; pin hot slices with `pin_region`/`unpin_region`.\n",
     );
     if !plugin_specs.is_empty() {
         out.push_str("Loaded plugin tools (always visible in tools/list; callable directly via tools/call with optional slot_id/offset/length):\n");

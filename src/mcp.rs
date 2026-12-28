@@ -577,7 +577,7 @@ impl McpServer {
         Ok(())
     }
 
-    fn sync_active_mcp_view(&mut self) {
+    pub(crate) fn sync_active_mcp_view(&mut self) {
         let engine_view_id = self.engine.transformer.id().to_string();
         if self.active_view.view_id() != engine_view_id {
             if let Ok(component) = self.create_mcp_component(&engine_view_id) {
@@ -590,7 +590,7 @@ impl McpServer {
         }
     }
 
-    fn render_formatted_slot_viewport(
+    pub(crate) fn render_formatted_slot_viewport(
         &mut self,
         slot_id: Option<SlotId>,
         cols: Option<usize>,
@@ -998,6 +998,7 @@ impl McpServer {
             "close_slot" => self.tool_close_slot(args),
             "pin_region" => self.tool_pin_region(args),
             "unpin_region" => self.tool_unpin_region(args),
+            "derive_slot" => self.tool_derive_slot(args),
             "compare_slots" => {
                 self.tool_compare_slots(args, cancel_token, progress_token, live_emit)
             }

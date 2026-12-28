@@ -31,6 +31,10 @@ pub enum ActiveModal {
         input: String,
         error: Option<String>,
     },
+    Derive {
+        input: String,
+        error: Option<String>,
+    },
 }
 
 impl ActiveModal {
@@ -41,7 +45,9 @@ impl ActiveModal {
     pub fn is_text_input(&self) -> bool {
         matches!(
             self,
-            ActiveModal::Goto { .. } | ActiveModal::CrossSlotSearch { .. }
+            ActiveModal::Goto { .. }
+                | ActiveModal::CrossSlotSearch { .. }
+                | ActiveModal::Derive { .. }
         )
     }
 }
@@ -322,6 +328,7 @@ const HELP_GROUPS: &[(&str, &[AppAction])] = &[
             AppAction::CloseSlot,
             AppAction::TogglePinRegion,
             AppAction::TogglePinsPicker,
+            AppAction::OpenDeriveModal,
             AppAction::ShowHelpModal,
             AppAction::Quit,
         ],
@@ -549,19 +556,17 @@ impl UIApp {
             );
         }
 
+        self.render_active_modal(frame, area);
+    }
+
+    fn render_active_modal(&self, frame: &mut Frame, area: Rect) {
         match &self.active_modal {
-            crate::ui_overlays::ActiveModal::None => {}
-            crate::ui_overlays::ActiveModal::Help { scroll } => {
-                crate::ui_overlays::render_help_modal(
-                    frame,
-                    area,
-                    &self.config.theme,
-                    &self.config.bindings,
-                    *scroll,
-                );
+            ActiveModal::None => {}
+            ActiveModal::Help { scroll } => {
+                render_help_modal(frame, area, &self.config.theme, &self.config.bindings, *scroll);
             }
-            crate::ui_overlays::ActiveModal::Goto { input, error } => {
-                crate::ui_overlays::render_prompt_modal(
+            ActiveModal::Goto { input, error } => {
+                render_prompt_modal(
                     frame,
                     area,
                     &self.config.theme,
@@ -572,14 +577,32 @@ impl UIApp {
                     error.as_deref(),
                 );
             }
-            crate::ui_overlays::ActiveModal::CrossSlotSearch { input, error } => {
-                crate::ui_overlays::render_prompt_modal(
+            ActiveModal::CrossSlotSearch { input, error } => {
+                render_prompt_modal(
                     frame,
                     area,
                     &self.config.theme,
                     &self.config.bindings,
                     "Cross-Slot Search",
                     "pattern (all open slots)",
+                    input,
+                    error.as_deref(),
+                );
+            }
+            ActiveModal::Derive { input, error } => {
+                let slot_label = self
+                    .engine
+                    .slots
+                    .focus_id()
+                    .map(|id| id.to_string())
+                    .unwrap_or_else(|| "-".to_string());
+                crate::ui_transform::render_derive_modal(
+                    frame,
+                    area,
+                    &self.config.theme,
+                    &self.config.bindings,
+                    &slot_label,
+                    self.engine.cursor_offset,
                     input,
                     error.as_deref(),
                 );
@@ -636,6 +659,7 @@ impl UIApp {
             AppAction::CompareSlots => self.trigger_compare_slots(cols),
             AppAction::NextDiff => self.step_diff_jump(true, cols),
             AppAction::PrevDiff => self.step_diff_jump(false, cols),
+            AppAction::OpenDeriveModal => self.open_derive_modal(),
             _ => {}
         }
     }
@@ -788,6 +812,7 @@ impl UIApp {
             }
             ActiveModal::Goto { .. } => self.handle_goto_modal_action(action, cols, rows),
             ActiveModal::CrossSlotSearch { .. } => self.handle_cross_slot_modal_action(action, cols),
+            ActiveModal::Derive { .. } => Ok(self.handle_derive_modal_action(*action)),
         }
     }
 
@@ -951,7 +976,12 @@ impl UIApp {
 
     pub(crate) fn close_search_prompt_on_slot_change(&mut self) {
         self.reset_search_prompt_history();
-        if self.footer_state == crate::ui::FooterState::SearchPrompt {
+        if matches!(
+            self.footer_state,
+            crate::ui::FooterState::SearchPrompt
+                | crate::ui::FooterState::BackgroundSearch
+                | crate::ui::FooterState::CancelSearchPrompt
+        ) {
             self.footer_state = crate::ui::FooterState::Normal;
             self.input_mode = InputMode::Normal;
             self.search_input.clear();

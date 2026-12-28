@@ -832,7 +832,13 @@ impl FileBacking {
             },
             BackingInner::PagedPread { file } => FileFingerprint::from_file(file)?,
             BackingInner::HeapSnapshot { .. } => {
-                let meta = std::fs::metadata(&self.path)?;
+                let meta = match std::fs::metadata(&self.path) {
+                    Ok(m) => m,
+                    Err(err) => {
+                        self.stale = true;
+                        return Err(err.into());
+                    }
+                };
                 FileFingerprint::from_metadata(&meta)
             }
         };
@@ -855,7 +861,7 @@ impl FileBacking {
                     let path_fp = FileFingerprint::from_metadata(&path_meta);
                     self.fingerprint.dev_ino.is_some() && path_fp.dev_ino != self.fingerprint.dev_ino
                 }
-                Err(_) => false,
+                Err(_) => true,
             }
         } else {
             false

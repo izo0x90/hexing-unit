@@ -594,25 +594,38 @@ impl FileEngine {
 
     /// Single-pass byte formatting for active Focus Slot viewport (prefers covering pins,
     /// guards `Mmap` against external truncation `SIGBUS` before every read).
+    fn guard_active_slot_before_read(&mut self) -> bool {
+        let Some(slot) = self.slots.focus_slot_mut() else {
+            return false;
+        };
+        let Some(backing) = slot.view.backing_mut() else {
+            return true;
+        };
+        match backing.guard_before_read() {
+            Ok(status) => {
+                if status != FreshnessStatus::Fresh {
+                    slot.stale = backing.is_stale();
+                    slot.view.invalidate_read_window();
+                    self.is_dirty = true;
+                }
+                true
+            }
+            Err(err) => {
+                slot.stale = backing.is_stale();
+                slot.view.invalidate_read_window();
+                self.status = EngineStatus::ErrorBanner(err.to_string());
+                false
+            }
+        }
+    }
+
     pub fn transform_active_view(&mut self, cols: usize, rows: usize) {
+        if !self.guard_active_slot_before_read() {
+            return;
+        }
         let Some(slot) = self.slots.focus_slot_mut() else {
             return;
         };
-        if let Some(backing) = slot.view.backing_mut() {
-            match backing.guard_before_read() {
-                Ok(status) => {
-                    if status != FreshnessStatus::Fresh {
-                        slot.stale = backing.is_stale();
-                        slot.view.invalidate_read_window();
-                        self.is_dirty = true;
-                    }
-                }
-                Err(err) => {
-                    self.status = EngineStatus::ErrorBanner(err.to_string());
-                    return;
-                }
-            }
-        }
         let file_len = slot.file_size();
         if file_len == 0 {
             self.cursor_offset = 0;
@@ -638,7 +651,7 @@ impl FileEngine {
             self.is_dirty = true;
         }
         let start_offset = slot.view.viewport_start_offset();
-        if self.is_dirty || self.transformer.line_count() == 0 {
+        if self.is_dirty || (slot.file_size() > 0 && self.transformer.line_count() == 0) {
             let bytes = slot.active_viewport_bytes();
             if let Err(e) = self.transformer.transform_bounded(
                 bytes,
