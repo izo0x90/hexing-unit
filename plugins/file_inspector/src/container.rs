@@ -22,17 +22,17 @@ pub const MAX_ARCHIVE_MEMBERS: usize = 256;
 pub(crate) const MAX_NAME_LEN: usize = 128;
 
 // Pre-validation header caps to reject hostile count bombs before invoking goblin parsers.
-const MAX_ELF_PHNUM: usize = 1024;
-const MAX_ELF_SHNUM: usize = 4096;
-const MAX_PE_SECTIONS: usize = 512;
+pub(crate) const MAX_ELF_PHNUM: usize = 1024;
+pub(crate) const MAX_ELF_SHNUM: usize = 4096;
+pub(crate) const MAX_PE_SECTIONS: usize = 512;
 
-const ELF_MIN_HEADER_LEN: usize = 52;
-const ELF_CLASS_OFFSET: usize = 4;
-const ELF_DATA_OFFSET: usize = 5;
-const ELF_CLASS_32: u8 = 1;
-const ELF_CLASS_64: u8 = 2;
-const ELF_DATA_LE: u8 = 1;
-const ELF_DATA_BE: u8 = 2;
+pub(crate) const ELF_MIN_HEADER_LEN: usize = 52;
+pub(crate) const ELF_CLASS_OFFSET: usize = 4;
+pub(crate) const ELF_DATA_OFFSET: usize = 5;
+pub(crate) const ELF_CLASS_32: u8 = 1;
+pub(crate) const ELF_CLASS_64: u8 = 2;
+pub(crate) const ELF_DATA_LE: u8 = 1;
+pub(crate) const ELF_DATA_BE: u8 = 2;
 const ELF32_SHOFF_OFF: usize = 32;
 const ELF32_PHNUM_OFF: usize = 44;
 const ELF32_SHNUM_OFF: usize = 48;
@@ -41,29 +41,32 @@ const ELF64_SHOFF_OFF: usize = 40;
 const ELF64_PHNUM_OFF: usize = 56;
 const ELF64_SHNUM_OFF: usize = 60;
 const ELF64_SH0_SIZE_OFF: usize = 32;
-const ELF64_HEADER_LEN: usize = 64;
-const ELF_DYNAMIC_BIND_NOW: u64 = 0x18;
-const ELF_DYNAMIC_FLAGS: u64 = 0x1E;
-const ELF_DYNAMIC_FLAGS_1: u64 = 0x6FFFFFFB;
-const ELF_DF_BIND_NOW: u64 = 0x8;
-const ELF_DF_1_NOW: u64 = 0x1;
-const ELF_PT_GNU_STACK: u32 = 0x6474E551;
-const ELF_PT_GNU_RELRO: u32 = 0x6474E552;
+pub(crate) const ELF64_HEADER_LEN: usize = 64;
+pub(crate) const ELF_DYNAMIC_BIND_NOW: u64 = 0x18;
+pub(crate) const ELF_DYNAMIC_FLAGS: u64 = 0x1E;
+pub(crate) const ELF_DYNAMIC_FLAGS_1: u64 = 0x6FFFFFFB;
+pub(crate) const ELF_DF_BIND_NOW: u64 = 0x8;
+pub(crate) const ELF_DF_1_NOW: u64 = 0x1;
+pub(crate) const ELF_PT_GNU_STACK: u32 = 0x6474E551;
+pub(crate) const ELF_PT_GNU_RELRO: u32 = 0x6474E552;
 
-const PE_LFANEW_OFF: usize = 0x3C;
-const PE_SIG_LEN: usize = 4;
-const PE_COFF_LEN: usize = 20;
-const PE_COFF_OPT_SIZE_OFF: usize = 16;
-const PE_COFF_CHARS_OFF: usize = 18;
-const PE_SEC_ENTRY_LEN: usize = 40;
-const PE_OPT_MAGIC_32: u16 = 0x10B;
-const PE_OPT_MAGIC_64: u16 = 0x20B;
-const PE_DLLCHAR_DYNAMIC_BASE: u16 = 0x0040;
-const PE_DLLCHAR_NX_COMPAT: u16 = 0x0100;
+pub(crate) const PE_LFANEW_OFF: usize = 0x3C;
+pub(crate) const PE_SIG_LEN: usize = 4;
+pub(crate) const PE_COFF_LEN: usize = 20;
+pub(crate) const PE_COFF_OPT_SIZE_OFF: usize = 16;
+pub(crate) const PE_COFF_CHARS_OFF: usize = 18;
+pub(crate) const PE_SEC_ENTRY_LEN: usize = 40;
+pub(crate) const PE_OPT_MAGIC_32: u16 = 0x10B;
+pub(crate) const PE_OPT_MAGIC_64: u16 = 0x20B;
+pub(crate) const PE_DLLCHAR_DYNAMIC_BASE: u16 = 0x0040;
+pub(crate) const PE_DLLCHAR_NX_COMPAT: u16 = 0x0100;
 const PE_SEC_MEM_EXEC: u32 = 0x2000_0000;
 const PE_SEC_MEM_READ: u32 = 0x4000_0000;
 const PE_SEC_MEM_WRITE: u32 = 0x8000_0000;
-const PE_SEC_CNT_UNINIT: u32 = 0x0000_0080;
+pub(crate) const PE_SEC_CNT_UNINIT: u32 = 0x0000_0080;
+const FULL_SECTION_ENTROPY_BYTES: usize = 8 * 1024 * 1024;
+const VIEWPORT_SECTION_ENTROPY_SECTIONS: usize = 24;
+const VIEWPORT_SECTION_ENTROPY_BYTES: usize = 512 * 1024;
 
 pub(crate) const BIT_WIDTH_32: u8 = 32;
 pub(crate) const BIT_WIDTH_64: u8 = 64;
@@ -75,20 +78,34 @@ pub(crate) const PERMS_LEN: usize = 3;
 pub struct ParseOptions {
     pub compute_section_entropy: bool,
     pub parse_symbols: bool,
+    pub max_entropy_sections: usize,
+    pub max_entropy_bytes: usize,
 }
 
 impl ParseOptions {
     pub const FULL: Self = Self {
         compute_section_entropy: true,
         parse_symbols: true,
+        max_entropy_sections: MAX_SECTIONS,
+        max_entropy_bytes: FULL_SECTION_ENTROPY_BYTES,
+    };
+    pub const VIEWPORT: Self = Self {
+        compute_section_entropy: true,
+        parse_symbols: true,
+        max_entropy_sections: VIEWPORT_SECTION_ENTROPY_SECTIONS,
+        max_entropy_bytes: VIEWPORT_SECTION_ENTROPY_BYTES,
     };
     pub const LAYOUT_ONLY: Self = Self {
         compute_section_entropy: false,
         parse_symbols: false,
+        max_entropy_sections: 0,
+        max_entropy_bytes: 0,
     };
     pub const INSPECT_SUMMARY: Self = Self {
         compute_section_entropy: false,
         parse_symbols: true,
+        max_entropy_sections: 0,
+        max_entropy_bytes: 0,
     };
 }
 
@@ -577,7 +594,7 @@ fn populate_elf_symbols(elf: &Elf<'_>, info: &mut ContainerInfo) {
     }
 }
 
-fn elf_machine_name(machine: u16) -> &'static str {
+pub(crate) fn elf_machine_name(machine: u16) -> &'static str {
     match machine {
         elf_hdr::EM_386 => "x86",
         elf_hdr::EM_X86_64 => "x86_64",
@@ -592,7 +609,7 @@ fn elf_machine_name(machine: u16) -> &'static str {
     }
 }
 
-fn elf_type_name(et: u16) -> &'static str {
+pub(crate) fn elf_type_name(et: u16) -> &'static str {
     match et {
         elf_hdr::ET_REL => "ET_REL (relocatable)",
         elf_hdr::ET_EXEC => "ET_EXEC (executable)",
@@ -602,7 +619,7 @@ fn elf_type_name(et: u16) -> &'static str {
     }
 }
 
-fn elf_pt_name(pt: u32) -> &'static str {
+pub(crate) fn elf_pt_name(pt: u32) -> &'static str {
     match pt {
         elf_ph::PT_LOAD => "PT_LOAD",
         elf_ph::PT_DYNAMIC => "PT_DYNAMIC",
@@ -616,7 +633,7 @@ fn elf_pt_name(pt: u32) -> &'static str {
     }
 }
 
-fn elf_ph_perms(flags: u32) -> String {
+pub(crate) fn elf_ph_perms(flags: u32) -> String {
     let mut s = String::with_capacity(PERMS_LEN);
     s.push(if (flags & elf_ph::PF_R) != 0 { 'R' } else { '-' });
     s.push(if (flags & elf_ph::PF_W) != 0 { 'W' } else { '-' });
@@ -925,7 +942,7 @@ fn populate_pe_symbols(pe: &PE<'_>, info: &mut ContainerInfo) {
     }
 }
 
-fn pe_machine_name(machine: u16) -> &'static str {
+pub(crate) fn pe_machine_name(machine: u16) -> &'static str {
     match machine {
         pe_hdr::COFF_MACHINE_X86 => "x86",
         pe_hdr::COFF_MACHINE_X86_64 => "x86_64",
@@ -936,7 +953,7 @@ fn pe_machine_name(machine: u16) -> &'static str {
     }
 }
 
-fn pe_sec_perms(chars: u32) -> String {
+pub(crate) fn pe_sec_perms(chars: u32) -> String {
     let mut s = String::with_capacity(PERMS_LEN);
     s.push(if (chars & PE_SEC_MEM_READ) != 0 { 'R' } else { '-' });
     s.push(if (chars & PE_SEC_MEM_WRITE) != 0 { 'W' } else { '-' });

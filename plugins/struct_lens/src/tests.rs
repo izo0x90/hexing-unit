@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod unit {
-    use hexing_plugin_sdk::{HexingPlugin, TransformContext};
+    use hexing_plugin_sdk::{ByteSource, HexingPlugin, ToolContext, TransformContext};
     use serde_json::{Value, json};
 
     use crate::StructLensPlugin;
@@ -11,6 +11,22 @@ mod unit {
     };
     use crate::templates::{builtin_templates, detect_template, find_template};
     use crate::validate::validate_schema;
+
+    fn call_tool(
+        plugin: &StructLensPlugin,
+        bytes: &[u8],
+        offset: u64,
+        tool_name: &str,
+        args_json: &str,
+    ) -> Result<String, String> {
+        plugin.invoke_tool(ToolContext {
+            bytes,
+            offset,
+            tool_name,
+            args_json,
+            source: ByteSource::empty(),
+        })
+    }
 
     fn make_sqlite_header() -> Vec<u8> {
         let mut buf = vec![0u8; 100];
@@ -411,7 +427,7 @@ mod unit {
         // 7. Pre-parse args_json size guard
         let plugin = StructLensPlugin::default();
         let huge_args = " ".repeat(MAX_TOOL_ARGS_BYTES + 16);
-        let err = plugin.invoke_tool(&[], 0, "list_templates", &huge_args).unwrap_err();
+        let err = call_tool(&plugin, &[], 0, "list_templates", &huge_args).unwrap_err();
         assert!(err.contains("exceeds limit"));
     }
 
@@ -420,7 +436,7 @@ mod unit {
         let mut plugin = StructLensPlugin::default();
 
         // list_templates succeeds with empty slice (zero-file MCP!)
-        let list_raw = plugin.invoke_tool(&[], 0, "list_templates", "{}").unwrap();
+        let list_raw = call_tool(&plugin, &[], 0, "list_templates", "{}").unwrap();
         let list_val: Value = serde_json::from_str(&list_raw).unwrap();
         assert_eq!(list_val["template_count"].as_u64(), Some(8));
         assert_eq!(list_val["matched_templates"].as_array().unwrap().len(), 0);
@@ -435,6 +451,7 @@ mod unit {
                 cols: 64,
                 matches: &[],
                 active_match_idx: None,
+                source: ByteSource::empty(),
             })
             .unwrap();
         assert!(plugin.line_count() >= 20);
@@ -456,6 +473,7 @@ mod unit {
                 cols: 64,
                 matches: &[],
                 active_match_idx: None,
+                source: ByteSource::empty(),
             })
             .unwrap();
         assert!(plugin.get_agent_representation().contains("template: raw_probe"));
@@ -498,20 +516,20 @@ mod unit {
         // Tool contract checks: list_templates(template_id), validate_schema invalid, apply_schema XOR
         let plugin = StructLensPlugin::default();
         let tpl_resp: Value = serde_json::from_str(
-            &plugin.invoke_tool(&[], 0, "list_templates", r#"{"template_id":"pe_header"}"#).unwrap()
+            &call_tool(&plugin, &[], 0, "list_templates", r#"{"template_id":"pe_header"}"#).unwrap()
         ).unwrap();
         let compact = tpl_resp["schema_json"].as_str().unwrap();
         assert!(!compact.contains('\n'));
-        assert!(plugin.invoke_tool(&[], 0, "list_templates", r#"{"template_id":"nope"}"#).is_err());
+        assert!(call_tool(&plugin, &[], 0, "list_templates", r#"{"template_id":"nope"}"#).is_err());
 
         let val_resp: Value = serde_json::from_str(
-            &plugin.invoke_tool(&[], 0, "validate_schema", r#"{"schema":"not valid toml ===["}"#).unwrap()
+            &call_tool(&plugin, &[], 0, "validate_schema", r#"{"schema":"not valid toml ===["}"#).unwrap()
         ).unwrap();
         assert_eq!(val_resp["valid"].as_bool(), Some(false));
         assert!(!val_resp["errors"].as_array().unwrap().is_empty());
 
         // XOR: both template and schema rejected
-        let both_err = plugin.invoke_tool(
+        let both_err = call_tool(&plugin, 
             &[0; 16],
             0,
             "apply_schema",
@@ -521,7 +539,7 @@ mod unit {
 
         // endian override accepts "big" / "little"
         let big_resp: Value = serde_json::from_str(
-            &plugin.invoke_tool(
+            &call_tool(&plugin, 
                 &[0x12, 0x34],
                 0,
                 "apply_schema",
@@ -609,7 +627,7 @@ mod unit {
 
         // 4. Null schema/max_rows in apply_schema accepted cleanly
         let plugin = StructLensPlugin::default();
-        let resp = plugin.invoke_tool(
+        let resp = call_tool(&plugin, 
             &make_sqlite_header(),
             0,
             "apply_schema",
@@ -653,6 +671,7 @@ mod unit {
                 cols: 64,
                 matches: &[],
                 active_match_idx: None,
+                source: ByteSource::empty(),
             })
             .unwrap();
         assert_eq!(plugin.get_pane_line(3, 1), Some("aa"));
@@ -667,6 +686,7 @@ mod unit {
                 cols: 64,
                 matches: &[],
                 active_match_idx: None,
+                source: ByteSource::empty(),
             })
             .unwrap();
         assert_eq!(plugin.get_pane_line(3, 1), Some("bb"));
@@ -680,6 +700,7 @@ mod unit {
                 cols: 64,
                 matches: &[],
                 active_match_idx: None,
+                source: ByteSource::empty(),
             })
             .unwrap();
         let rep = plugin.get_agent_representation();

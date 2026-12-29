@@ -3,20 +3,26 @@
 
 pub mod arch;
 pub mod cfg;
+pub mod cfg_stream;
 pub mod container;
 pub(crate) mod container_macho;
+pub mod container_source;
 pub mod decode;
 pub mod view;
 
-use hexing_plugin_sdk::{HexingPlugin, PluginManifestSpec, TransformContext, export_plugin};
+use hexing_plugin_sdk::{
+    HexingPlugin, PluginManifestSpec, ToolContext, TransformContext, export_plugin,
+};
 use serde_json::{Value, json};
 
 use crate::arch::{ArchKind, SyntaxKind};
 use crate::cfg::{
     DEFAULT_CFG_BLOCKS, DEFAULT_PROLOGUE_LIMIT, MAX_CFG_BLOCKS, MAX_PROLOGUE_LIMIT,
-    build_basic_blocks, find_prologues,
+    build_basic_blocks,
 };
-use crate::container::{DetectedContainer, detect_container};
+use crate::cfg_stream::find_prologues_from_source;
+use crate::container::DetectedContainer;
+use crate::container_source::detect_container_from_source;
 use crate::decode::{DEFAULT_DISASM_COUNT, MAX_DISASM_COUNT, disassemble_slice};
 use crate::view::{DISASSEMBLER_PANES, DisasmViewportState, VIEW_COLS};
 
@@ -181,19 +187,13 @@ impl HexingPlugin for DisassemblerPlugin {
         self.viewport.get_agent_representation()
     }
 
-    fn invoke_tool(
-        &self,
-        bytes: &[u8],
-        offset: u64,
-        tool_name: &str,
-        args_json: &str,
-    ) -> Result<String, String> {
-        let args = parse_args_object(args_json)?;
-        let val = match tool_name {
-            "detect_arch" => handle_detect_arch(bytes, offset, &args)?,
-            "disasm_at" => handle_disasm_at(bytes, offset, &args)?,
-            "find_prologues" => handle_find_prologues(bytes, offset, &args)?,
-            "basic_blocks" => handle_basic_blocks(bytes, offset, &args)?,
+    fn invoke_tool(&self, ctx: ToolContext<'_>) -> Result<String, String> {
+        let args = parse_args_object(ctx.args_json)?;
+        let val = match ctx.tool_name {
+            "detect_arch" => handle_detect_arch(&ctx, &args)?,
+            "disasm_at" => handle_disasm_at(&ctx, &args)?,
+            "find_prologues" => handle_find_prologues(&ctx, &args)?,
+            "basic_blocks" => handle_basic_blocks(&ctx, &args)?,
             other => {
                 return Err(format!(
                     "unknown tool '{}' on '{}': expected detect_arch, disasm_at, find_prologues, or basic_blocks",
@@ -372,15 +372,22 @@ fn merge_warnings(a: Option<String>, b: Option<String>) -> String {
     }
 }
 
+fn effective_file_size(ctx: &ToolContext<'_>) -> u64 {
+    if ctx.source.is_available() {
+        ctx.source.total_len()
+    } else {
+        ctx.bytes.len() as u64
+    }
+}
+
 // ---------- Tool Handlers ----------
 
 fn handle_detect_arch(
-    bytes: &[u8],
-    offset: u64,
+    ctx: &ToolContext<'_>,
     args: &serde_json::Map<String, Value>,
 ) -> Result<Value, String> {
     reject_unknown_keys(args, &[], "detect_arch")?;
-    let det = detect_container(bytes, offset);
+    let det = detect_container_from_source(ctx.source, ctx.bytes, ctx.offset);
     let regions: Vec<Value> = det
         .code_regions
         .iter()
@@ -402,16 +409,16 @@ fn handle_detect_arch(
         "entry_va": det.entry_va.map(|v| format!("0x{:x}", v)).unwrap_or_default(),
         "entry_file_offset": det.entry_file_offset.map(|v| format!("0x{:x}", v)).unwrap_or_default(),
         "thumb_entry": det.thumb_entry,
-        "slice_offset": format!("0x{:x}", offset),
-        "slice_len": bytes.len(),
+        "file_size": effective_file_size(ctx),
+        "slice_offset": format!("0x{:x}", ctx.offset),
+        "slice_len": ctx.bytes.len(),
         "warning": det.warning.unwrap_or_default(),
         "code_regions": regions,
     }))
 }
 
 fn handle_disasm_at(
-    bytes: &[u8],
-    offset: u64,
+    ctx: &ToolContext<'_>,
     args: &serde_json::Map<String, Value>,
 ) -> Result<Value, String> {
     reject_unknown_keys(
@@ -419,16 +426,16 @@ fn handle_disasm_at(
         &["arch", "count", "base_va", "syntax", "skip_data"],
         "disasm_at",
     )?;
-    let det = detect_container(bytes, offset);
+    let det = detect_container_from_source(ctx.source, ctx.bytes, ctx.offset);
     let (arch, arch_source) = resolve_arch_arg(args, &det)?;
     let count = parse_optional_usize(args, "count", DEFAULT_DISASM_COUNT, 1, MAX_DISASM_COUNT)?;
     let explicit_va = parse_optional_u64_addr(args, "base_va")?;
     let syntax = resolve_syntax_arg(args, arch)?;
     let skip_data = parse_optional_bool(args, "skip_data", true)?;
-    let (base_va, va_source) = resolve_base_va(explicit_va, &det, offset);
+    let (base_va, va_source) = resolve_base_va(explicit_va, &det, ctx.offset);
 
-    let dis = disassemble_slice(bytes, offset, base_va, arch, syntax, count, skip_data)?;
-    let next_offset = offset.saturating_add(dis.bytes_consumed as u64);
+    let dis = disassemble_slice(ctx.bytes, ctx.offset, base_va, arch, syntax, count, skip_data)?;
+    let next_offset = ctx.offset.saturating_add(dis.bytes_consumed as u64);
     let effective_base = if arch.is_thumb() { base_va & !1 } else { base_va };
     let next_va = effective_base.saturating_add(dis.bytes_consumed as u64);
     let warn = merge_warnings(
@@ -441,7 +448,7 @@ fn handle_disasm_at(
         "arch": arch.as_str(),
         "arch_source": arch_source,
         "syntax": syntax.as_str(),
-        "slice_offset": format!("0x{:x}", offset),
+        "slice_offset": format!("0x{:x}", ctx.offset),
         "base_va": format!("0x{:x}", effective_base),
         "va_source": va_source,
         "next_offset": format!("0x{:x}", next_offset),
@@ -455,12 +462,11 @@ fn handle_disasm_at(
 }
 
 fn handle_find_prologues(
-    bytes: &[u8],
-    offset: u64,
+    ctx: &ToolContext<'_>,
     args: &serde_json::Map<String, Value>,
 ) -> Result<Value, String> {
     reject_unknown_keys(args, &["arch", "base_va", "max_results"], "find_prologues")?;
-    let det = detect_container(bytes, offset);
+    let det = detect_container_from_source(ctx.source, ctx.bytes, ctx.offset);
     let (arch, arch_source) = resolve_arch_arg(args, &det)?;
     let explicit_va = parse_optional_u64_addr(args, "base_va")?;
     let max_results = parse_optional_usize(
@@ -470,7 +476,15 @@ fn handle_find_prologues(
         1,
         MAX_PROLOGUE_LIMIT,
     )?;
-    let scan = find_prologues(bytes, offset, arch, &det, explicit_va, max_results)?;
+    let scan = find_prologues_from_source(
+        ctx.source,
+        ctx.bytes,
+        ctx.offset,
+        arch,
+        &det,
+        explicit_va,
+        max_results,
+    )?;
     let warn = merge_warnings(
         if arch_source == "explicit" { None } else { det.warning },
         scan.warning,
@@ -478,7 +492,7 @@ fn handle_find_prologues(
     Ok(json!({
         "arch": arch.as_str(),
         "arch_source": arch_source,
-        "slice_offset": format!("0x{:x}", offset),
+        "slice_offset": format!("0x{:x}", ctx.offset),
         "scanned_bytes": scan.scanned_bytes,
         "hit_count": scan.hits.len(),
         "truncated": scan.truncated,
@@ -488,12 +502,11 @@ fn handle_find_prologues(
 }
 
 fn handle_basic_blocks(
-    bytes: &[u8],
-    offset: u64,
+    ctx: &ToolContext<'_>,
     args: &serde_json::Map<String, Value>,
 ) -> Result<Value, String> {
     reject_unknown_keys(args, &["arch", "base_va", "max_blocks", "syntax"], "basic_blocks")?;
-    let det = detect_container(bytes, offset);
+    let det = detect_container_from_source(ctx.source, ctx.bytes, ctx.offset);
     let (arch, arch_source) = resolve_arch_arg(args, &det)?;
     let explicit_va = parse_optional_u64_addr(args, "base_va")?;
     let max_blocks = parse_optional_usize(
@@ -504,9 +517,9 @@ fn handle_basic_blocks(
         MAX_CFG_BLOCKS,
     )?;
     let syntax = resolve_syntax_arg(args, arch)?;
-    let (base_va, va_source) = resolve_base_va(explicit_va, &det, offset);
+    let (base_va, va_source) = resolve_base_va(explicit_va, &det, ctx.offset);
 
-    let cfg_out = build_basic_blocks(bytes, offset, base_va, arch, syntax, max_blocks)?;
+    let cfg_out = build_basic_blocks(ctx.bytes, ctx.offset, base_va, arch, syntax, max_blocks)?;
     let effective_base = if arch.is_thumb() { base_va & !1 } else { base_va };
     let warn = merge_warnings(
         if arch_source == "explicit" { None } else { det.warning },
@@ -516,7 +529,7 @@ fn handle_basic_blocks(
         "arch": arch.as_str(),
         "arch_source": arch_source,
         "syntax": syntax.as_str(),
-        "slice_offset": format!("0x{:x}", offset),
+        "slice_offset": format!("0x{:x}", ctx.offset),
         "base_va": format!("0x{:x}", effective_base),
         "va_source": va_source,
         "block_count": cfg_out.blocks.len(),

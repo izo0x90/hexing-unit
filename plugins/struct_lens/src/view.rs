@@ -2,11 +2,11 @@
 //! auto-template detection, cursor-anchored Raw Scalar Probe fallback, content-hash caching,
 //! narrowest-span linear cursor tracking, and tab-delimited Pure-TOON agent representation.
 
-use hexing_plugin_sdk::TransformContext;
+use hexing_plugin_sdk::{ByteSource, TransformContext};
 use hexing_plugin_sdk::abi::FFIPaneMetadata;
 use hexing_plugin_sdk::text::{encode_toon_scalar, sanitize_single_line_text};
 
-use crate::eval::{EvalOutput, EvaluatedField, evaluate_schema};
+use crate::eval::{EvalOutput, EvaluatedField, evaluate_schema_with_source};
 use crate::format::{
     FieldStatus, clamp_display_text, format_ascii_str, format_f32, format_f64, format_hex_preview,
 };
@@ -19,6 +19,7 @@ const PROBE_U16_LEN: usize = 2;
 const PROBE_U32_LEN: usize = 4;
 const PROBE_U64_LEN: usize = 8;
 const PROBE_INITIAL_ROWS: usize = 14;
+const SOURCE_HEAD_HASH_LEN: usize = 64;
 
 const PANE_WEIGHT_FIELD: u64 = 3;
 const PANE_WIDTH_OFFSET: u64 = 12;
@@ -47,6 +48,9 @@ struct CacheKey {
     start_offset: u64,
     len: usize,
     content_hash: u64,
+    source_available: bool,
+    source_total_len: u64,
+    source_head_hash: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -91,13 +95,16 @@ impl StructLensViewportState {
             start_offset: ctx.start_offset,
             len: ctx.bytes.len(),
             content_hash: slice_hash(hash_window),
+            source_available: ctx.source.is_available(),
+            source_total_len: ctx.source.total_len(),
+            source_head_hash: compute_source_head_hash(ctx.source),
         };
         let mut rebuilt = false;
         let (anchor, cursor_in_window) = compute_probe_anchor(ctx.start_offset, ctx.bytes.len(), ctx.cursor_offset);
 
         if self.cache_key != Some(key) {
             if let Some(tpl) = detect_template(ctx.bytes, ctx.start_offset) {
-                let eval = evaluate_schema(&tpl.schema, ctx.bytes, ctx.start_offset, None, MAX_EVAL_ROWS);
+                let eval = evaluate_schema_with_source(&tpl.schema, ctx.bytes, ctx.start_offset, None, MAX_EVAL_ROWS, ctx.source);
                 self.rows = build_template_rows(tpl.id, &eval);
                 self.meta = CachedMeta {
                     template_id: tpl.id.to_string(),
@@ -453,4 +460,13 @@ fn slice_hash(bytes: &[u8]) -> u64 {
         h = (h.rotate_left(HASH_ROTATE_BITS) ^ u64::from(b)).wrapping_mul(FXHASH_K);
     }
     h
+}
+
+fn compute_source_head_hash(source: ByteSource<'_>) -> u64 {
+    if !source.is_available() {
+        return 0;
+    }
+    let mut buf = [0u8; SOURCE_HEAD_HASH_LEN];
+    let n = source.read_at(0, &mut buf).unwrap_or(0);
+    slice_hash(&buf[..n])
 }

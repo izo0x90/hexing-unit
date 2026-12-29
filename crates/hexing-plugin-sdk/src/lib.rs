@@ -1,6 +1,7 @@
-//! Safe Rust SDK and C-ABI vtable export macro for `hexing-unit` dynamic plugins.
+//! Safe Rust SDK and C-ABI v3 vtable export macro for `hexing-unit` dynamic plugins.
 
 pub mod abi;
+pub mod byte_source;
 pub mod ownership;
 pub mod text;
 
@@ -8,9 +9,10 @@ use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use crate::abi::{
-    FFIMatchRange, FFIPaneMetadata, FFIPluginManifest, FFIPluginVTable, FFISlice, FFIStatus,
-    HEXING_ABI_VERSION,
+    FFIByteSource, FFIMatchRange, FFIPaneMetadata, FFIPluginManifest, FFIPluginVTable, FFISlice,
+    FFIStatus, HEXING_ABI_VERSION,
 };
+pub use crate::byte_source::{ByteSource, ByteSourceError};
 use crate::ownership::{ffi_raw_slice, free_owned_ffi_slice, into_owned_ffi_string};
 
 /// Static metadata describing a `hexing-unit` plugin, its TUI/MCP panes, and its tool schema.
@@ -32,6 +34,17 @@ pub struct TransformContext<'a> {
     pub cursor_offset: u64,
     pub matches: &'a [FFIMatchRange],
     pub active_match_idx: Option<usize>,
+    pub source: ByteSource<'a>,
+}
+
+/// Tool invocation parameters passed to [`HexingPlugin::invoke_tool`].
+#[derive(Debug, Copy, Clone)]
+pub struct ToolContext<'a> {
+    pub bytes: &'a [u8],
+    pub offset: u64,
+    pub tool_name: &'a str,
+    pub args_json: &'a str,
+    pub source: ByteSource<'a>,
 }
 
 /// Safe Rust trait implemented by all dynamic `hexing-unit` C-ABI plugins.
@@ -69,15 +82,9 @@ pub trait HexingPlugin: Default + Send + Sync + 'static {
 
     fn get_agent_representation(&self) -> &str;
 
-    /// Pure tool invocation on an explicit byte slice. Takes `&self` so tool calls
-    /// never corrupt cached viewport buffers.
-    fn invoke_tool(
-        &self,
-        bytes: &[u8],
-        offset: u64,
-        tool_name: &str,
-        args_json: &str,
-    ) -> Result<String, String>;
+    /// Pure tool invocation on an explicit byte slice plus optional host random-access
+    /// [`ByteSource`]. Takes `&self` so tool calls never corrupt cached viewport buffers.
+    fn invoke_tool(&self, ctx: ToolContext<'_>) -> Result<String, String>;
 }
 
 /// Builds a complete, panic-safe [`FFIPluginVTable`] for any `P: HexingPlugin`.
@@ -236,6 +243,7 @@ unsafe extern "C" fn trampoline_transform<P: HexingPlugin>(
     matches_ptr: *const FFIMatchRange,
     matches_len: u64,
     active_match_idx: i64,
+    source_ptr: *const FFIByteSource,
 ) -> FFIStatus {
     if !is_valid_mut_ptr(inst as *mut P) {
         return FFIStatus::INVALID_ARG;
@@ -245,6 +253,9 @@ unsafe extern "C" fn trampoline_transform<P: HexingPlugin>(
             return FFIStatus::INVALID_ARG;
         };
         let Ok(matches) = (unsafe { ffi_raw_slice(matches_ptr, matches_len) }) else {
+            return FFIStatus::INVALID_ARG;
+        };
+        let Ok(source) = (unsafe { ByteSource::from_raw_ptr(source_ptr) }) else {
             return FFIStatus::INVALID_ARG;
         };
         let active_idx = if active_match_idx >= 0 {
@@ -261,6 +272,7 @@ unsafe extern "C" fn trampoline_transform<P: HexingPlugin>(
             cursor_offset,
             matches,
             active_match_idx: active_idx,
+            source,
         };
         match plugin.transform(ctx) {
             Ok(()) => FFIStatus::OK,
@@ -335,6 +347,7 @@ unsafe extern "C" fn trampoline_get_agent_representation<P: HexingPlugin>(
     .unwrap_or(FFIStatus::PANIC)
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe extern "C" fn trampoline_invoke_tool<P: HexingPlugin>(
     inst: *mut c_void,
     bytes_ptr: *const u8,
@@ -343,6 +356,7 @@ unsafe extern "C" fn trampoline_invoke_tool<P: HexingPlugin>(
     tool_name: FFISlice,
     args_json: FFISlice,
     out: *mut FFISlice,
+    source_ptr: *const FFIByteSource,
 ) -> FFIStatus {
     if !is_valid_ptr(inst as *const P) || !is_valid_mut_ptr(out) {
         return FFIStatus::INVALID_ARG;
@@ -357,8 +371,18 @@ unsafe extern "C" fn trampoline_invoke_tool<P: HexingPlugin>(
         let Ok(args_str) = (unsafe { args_json.as_str() }) else {
             return FFIStatus::INVALID_ARG;
         };
+        let Ok(source) = (unsafe { ByteSource::from_raw_ptr(source_ptr) }) else {
+            return FFIStatus::INVALID_ARG;
+        };
         let plugin = unsafe { &*(inst as *const P) };
-        match plugin.invoke_tool(bytes, offset, name_str, args_str) {
+        let ctx = ToolContext {
+            bytes,
+            offset,
+            tool_name: name_str,
+            args_json: args_str,
+            source,
+        };
+        match plugin.invoke_tool(ctx) {
             Ok(result) => {
                 unsafe {
                     *out = into_owned_ffi_string(result);

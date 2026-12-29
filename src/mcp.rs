@@ -205,24 +205,36 @@ impl McpViewComponent for PluginMcpView {
         let args_json =
             serde_json::to_string(&args).map_err(|e| McpError::InvalidArgs(e.to_string()))?;
         let slot_id = parse_optional_slot_id(&args)?;
-        let (bytes, cursor_offset) = if let Some(sid) = slot_id {
+        let (bytes, start_offset, source) = if let Some(sid) = slot_id {
             let slot = engine
                 .slots
                 .resolve_target(Some(sid))
                 .map_err(|e| McpError::ExecutionFailed(e.to_string()))?;
-            (slot.active_viewport_bytes(), slot.cursor_offset)
+            (
+                slot.active_viewport_bytes(),
+                slot.view.viewport_start_offset(),
+                Some(slot.read_handle()),
+            )
+        } else if let Some(slot) = engine.slots.focus_slot_ref() {
+            (
+                slot.active_viewport_bytes(),
+                slot.view.viewport_start_offset(),
+                Some(slot.read_handle()),
+            )
         } else {
-            let bytes = engine
-                .slots
-                .focus_slot_ref()
-                .map(|slot| slot.active_viewport_bytes())
-                .unwrap_or(&[]);
-            (bytes, engine.cursor_offset)
+            (&[][..], 0, None)
         };
 
         let output = self
             .plugin
-            .invoke_tool_with_bytes(bytes, cursor_offset, matched_raw, &args_json)
+            .invoke_tool_with_source(
+                bytes,
+                start_offset,
+                matched_raw,
+                &args_json,
+                source.as_ref(),
+                false,
+            )
             .map_err(|e| McpError::ExecutionFailed(e.to_string()))?;
 
         match serde_json::from_str::<serde_json::Value>(&output) {

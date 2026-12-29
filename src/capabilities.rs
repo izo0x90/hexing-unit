@@ -148,7 +148,7 @@ const CORE_CAPABILITIES: &[CapabilityMeta] = &[
     },
     CapabilityMeta {
         id: "plugin_tool",
-        cli_command: Some("hexing-unit plugin <plugin_or_view> <tool> <file> [--offset N] [--length N] [--arg k=v | --args-json JSON]"),
+        cli_command: Some("hexing-unit plugin <plugin_or_view> <tool> [file] [--offset N] [--length N] [--arg k=v | --args-json JSON]"),
         mcp_tool: Some("<plugin_id>__<tool_name>"),
         tui_action: None,
         summary: "Invoke a loaded C-ABI plugin tool directly on a bounded file slice",

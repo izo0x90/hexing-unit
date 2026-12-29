@@ -44,6 +44,7 @@ pub(crate) mod mcp_transport;
 pub mod os_io;
 pub mod picker;
 pub mod plugin;
+pub mod plugin_source;
 pub mod plugin_tools;
 pub mod search;
 pub mod search_context;

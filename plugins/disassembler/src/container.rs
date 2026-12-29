@@ -6,13 +6,15 @@ use serde::Serialize;
 
 use crate::arch::{ArchKind, guess_arch_from_prologues};
 
-const MAX_PHDRS: usize = 256;
-const MAX_SECTIONS: usize = 128;
+pub(crate) const MAX_PHDRS: usize = 256;
+pub(crate) const MAX_SECTIONS: usize = 4096;
+pub(crate) const MAX_PE_SECTIONS: usize = 512;
 pub(crate) const MAX_CODE_REGIONS: usize = 32;
+pub(crate) const MAX_VA_MAPPINGS: usize = 256;
 
 pub(crate) const BITS_32: u8 = 32;
 pub(crate) const BITS_64: u8 = 64;
-const U16_BYTES: usize = 2;
+pub(crate) const U16_BYTES: usize = 2;
 pub(crate) const U32_BYTES: usize = 4;
 pub(crate) const U64_BYTES: usize = 8;
 
@@ -23,8 +25,8 @@ const ELF_CLASS_32: u8 = 1;
 const ELF_CLASS_64: u8 = 2;
 const ELF_DATA_LE: u8 = 1;
 const ELF_DATA_BE: u8 = 2;
-const ELF_HDR32_SIZE: usize = 52;
-const ELF_HDR64_SIZE: usize = 64;
+pub(crate) const ELF_HDR32_SIZE: usize = 52;
+pub(crate) const ELF_HDR64_SIZE: usize = 64;
 const ELF_MACHINE_OFF: usize = 18;
 const ELF_ENTRY_OFF: usize = 24;
 const ELF32_PHOFF_OFF: usize = 28;
@@ -39,10 +41,10 @@ const ELF64_PHENTSIZE_OFF: usize = 54;
 const ELF64_PHNUM_OFF: usize = 56;
 const ELF64_SHENTSIZE_OFF: usize = 58;
 const ELF64_SHNUM_OFF: usize = 60;
-const ELF_PHDR32_MIN: usize = 32;
-const ELF_PHDR64_MIN: usize = 56;
-const ELF_SHDR32_MIN: usize = 40;
-const ELF_SHDR64_MIN: usize = 64;
+pub(crate) const ELF_PHDR32_MIN: usize = 32;
+pub(crate) const ELF_PHDR64_MIN: usize = 56;
+pub(crate) const ELF_SHDR32_MIN: usize = 40;
+pub(crate) const ELF_SHDR64_MIN: usize = 64;
 const ELF32_PH_OFFSET_OFF: usize = 4;
 const ELF32_PH_VADDR_OFF: usize = 8;
 const ELF32_PH_FILESZ_OFF: usize = 16;
@@ -56,17 +58,17 @@ const ELF_SHT_NOBITS: u32 = 8;
 const ELF32_SH_FLAGS_OFF: usize = 8;
 const ELF32_SH_ADDR_OFF: usize = 12;
 const ELF32_SH_OFFSET_OFF: usize = 16;
-const ELF32_SH_SIZE_OFF: usize = 20;
-const ELF32_SH_INFO_OFF: usize = 28;
+pub(crate) const ELF32_SH_SIZE_OFF: usize = 20;
+pub(crate) const ELF32_SH_INFO_OFF: usize = 28;
 const ELF64_SH_FLAGS_OFF: usize = 8;
 const ELF64_SH_ADDR_OFF: usize = 16;
 const ELF64_SH_OFFSET_OFF: usize = 24;
-const ELF64_SH_SIZE_OFF: usize = 32;
-const ELF64_SH_INFO_OFF: usize = 44;
+pub(crate) const ELF64_SH_SIZE_OFF: usize = 32;
+pub(crate) const ELF64_SH_INFO_OFF: usize = 44;
 const ELF_PT_LOAD: u32 = 1;
 const ELF_PF_X: u32 = 1;
 const ELF_SHF_EXECINSTR: u64 = 0x4;
-const ELF_PN_XNUM: u16 = 0xFFFF;
+pub(crate) const ELF_PN_XNUM: u16 = 0xFFFF;
 const ELF_EM_386: u16 = 3;
 const ELF_EM_MIPS: u16 = 8;
 const ELF_EM_ARM: u16 = 40;
@@ -74,12 +76,12 @@ const ELF_EM_X86_64: u16 = 62;
 const ELF_EM_AARCH64: u16 = 183;
 const ELF_EM_RISCV: u16 = 243;
 
-const PE_DOS_MIN_SIZE: usize = 64;
-const PE_LFANEW_OFF: usize = 60;
-const PE_SIG_LEN: usize = 4;
-const PE_COFF_SIZE: usize = 20;
-const PE_COFF_NUM_SEC_OFF: usize = 2;
-const PE_COFF_OPT_SIZE_OFF: usize = 16;
+pub(crate) const PE_DOS_MIN_SIZE: usize = 64;
+pub(crate) const PE_LFANEW_OFF: usize = 60;
+pub(crate) const PE_SIG_LEN: usize = 4;
+pub(crate) const PE_COFF_SIZE: usize = 20;
+pub(crate) const PE_COFF_NUM_SEC_OFF: usize = 2;
+pub(crate) const PE_COFF_OPT_SIZE_OFF: usize = 16;
 const PE_OPT_ENTRY_RVA_OFF: usize = 16;
 const PE_OPT64_IMAGEBASE_OFF: usize = 24;
 const PE_OPT32_IMAGEBASE_OFF: usize = 28;
@@ -87,7 +89,7 @@ const PE_OPT_HDR_SIZE_OFF: usize = 60;
 const PE_OPT32_MIN_BASE_LEN: usize = PE_OPT32_IMAGEBASE_OFF + U32_BYTES;
 const PE_OPT64_MIN_BASE_LEN: usize = PE_OPT64_IMAGEBASE_OFF + U64_BYTES;
 const PE_OPT_HDR_SIZE_END: usize = PE_OPT_HDR_SIZE_OFF + U32_BYTES;
-const PE_SECTION_SIZE: usize = 40;
+pub(crate) const PE_SECTION_SIZE: usize = 40;
 const PE_SEC_NAME_LEN: usize = 8;
 const PE_SEC_VSIZE_OFF: usize = 8;
 const PE_SEC_VADDR_OFF: usize = 12;
@@ -127,6 +129,7 @@ pub struct DetectedContainer {
     pub entry_file_offset: Option<u64>,
     pub thumb_entry: bool,
     pub code_regions: Vec<CodeRegion>,
+    pub va_mappings: Vec<CodeRegion>,
     pub warning: Option<String>,
 }
 
@@ -136,7 +139,7 @@ impl DetectedContainer {
     }
 
     pub fn map_file_offset_to_va(&self, file_offset: u64) -> Option<u64> {
-        for r in &self.code_regions {
+        for r in self.code_regions.iter().chain(self.va_mappings.iter()) {
             let end = r.file_offset.saturating_add(r.size);
             if file_offset >= r.file_offset && file_offset < end {
                 return r.va.checked_add(file_offset - r.file_offset);
@@ -159,6 +162,10 @@ pub fn detect_container(bytes: &[u8], slice_offset: u64) -> DetectedContainer {
             return det;
         }
     }
+    detect_raw_fallback(bytes, slice_offset)
+}
+
+pub(crate) fn detect_raw_fallback(bytes: &[u8], slice_offset: u64) -> DetectedContainer {
     if let Some(arch) = guess_arch_from_prologues(bytes) {
         return DetectedContainer {
             format: "raw".to_string(),
@@ -170,6 +177,7 @@ pub fn detect_container(bytes: &[u8], slice_offset: u64) -> DetectedContainer {
             entry_file_offset: None,
             thumb_entry: false,
             code_regions: Vec::new(),
+            va_mappings: Vec::new(),
             warning: None,
         };
     }
@@ -188,13 +196,14 @@ pub fn detect_container(bytes: &[u8], slice_offset: u64) -> DetectedContainer {
         entry_file_offset: None,
         thumb_entry: false,
         code_regions: Vec::new(),
+        va_mappings: Vec::new(),
         warning: warn,
     }
 }
 
 // ---------- Byte reading helpers (bounds-checked, zero-copy) ----------
 
-fn read_u16(bytes: &[u8], off: usize, le: bool) -> Option<u16> {
+pub(crate) fn read_u16(bytes: &[u8], off: usize, le: bool) -> Option<u16> {
     let arr: [u8; U16_BYTES] = bytes.get(off..off.checked_add(U16_BYTES)?)?.try_into().ok()?;
     Some(if le { u16::from_le_bytes(arr) } else { u16::from_be_bytes(arr) })
 }
@@ -231,20 +240,20 @@ pub(crate) fn push_warning(dst: &mut Option<String>, msg: &str) {
 
 // ---------- ELF32/64 LE/BE ----------
 
-struct ElfHeader {
-    is_64: bool,
-    le: bool,
-    e_machine: u16,
-    e_entry: u64,
-    e_phoff: u64,
-    e_shoff: u64,
-    e_phentsize: usize,
-    e_phnum: u16,
-    e_shentsize: usize,
-    e_shnum: u16,
+pub(crate) struct ElfHeader {
+    pub(crate) is_64: bool,
+    pub(crate) le: bool,
+    pub(crate) e_machine: u16,
+    pub(crate) e_entry: u64,
+    pub(crate) e_phoff: u64,
+    pub(crate) e_shoff: u64,
+    pub(crate) e_phentsize: usize,
+    pub(crate) e_phnum: u16,
+    pub(crate) e_shentsize: usize,
+    pub(crate) e_shnum: u16,
 }
 
-fn parse_elf_header(bytes: &[u8]) -> Option<ElfHeader> {
+pub(crate) fn parse_elf_header(bytes: &[u8]) -> Option<ElfHeader> {
     if bytes.len() < ELF_HDR32_SIZE || !bytes.starts_with(ELF_MAGIC) {
         return None;
     }
@@ -291,7 +300,7 @@ fn parse_elf_header(bytes: &[u8]) -> Option<ElfHeader> {
     }
 }
 
-fn map_elf_arch(hdr: &ElfHeader, warning: &mut Option<String>) -> (ArchKind, u64, bool) {
+pub(crate) fn map_elf_arch(hdr: &ElfHeader, warning: &mut Option<String>) -> (ArchKind, u64, bool) {
     let mut thumb_entry = false;
     let mut entry_va = hdr.e_entry;
     let arch = match hdr.e_machine {
@@ -357,33 +366,33 @@ fn elf_effective_counts(bytes: &[u8], hdr: &ElfHeader) -> (usize, usize) {
     (phnum, shnum)
 }
 
-fn collect_elf_phdrs(
-    bytes: &[u8],
+pub(crate) struct ElfPhdrScan {
+    pub(crate) code_regions: Vec<CodeRegion>,
+    pub(crate) va_mappings: Vec<CodeRegion>,
+    pub(crate) entry_off: Option<u64>,
+}
+
+pub(crate) fn collect_elf_phdrs_from_table(
+    table: &[u8],
+    base: usize,
     hdr: &ElfHeader,
     phnum: usize,
     entry_va: u64,
     has_entry: bool,
     warning: &mut Option<String>,
-) -> (Vec<CodeRegion>, Option<u64>) {
-    let min_ent = if hdr.is_64 { ELF_PHDR64_MIN } else { ELF_PHDR32_MIN };
-    if phnum == 0 || hdr.e_phoff == 0 || hdr.e_phentsize < min_ent {
-        return (Vec::new(), None);
-    }
-    let Ok(base) = usize::try_from(hdr.e_phoff) else {
-        push_warning(warning, "ELF e_phoff overflows address space");
-        return (Vec::new(), None);
-    };
+) -> ElfPhdrScan {
     let count = phnum.min(MAX_PHDRS);
     if phnum > MAX_PHDRS {
         push_warning(warning, "ELF program headers capped at 256");
     }
     let mut regions = Vec::new();
+    let mut va_mappings = Vec::new();
     let mut entry_off = None;
     for idx in 0..count {
         let Some(off) = idx.checked_mul(hdr.e_phentsize).and_then(|d| base.checked_add(d)) else {
             break;
         };
-        let Some((p_type, p_flags, p_offset, p_vaddr, p_filesz)) = read_elf_phdr(bytes, off, hdr)
+        let Some((p_type, p_flags, p_offset, p_vaddr, p_filesz)) = read_elf_phdr(table, off, hdr)
         else {
             break;
         };
@@ -394,16 +403,50 @@ fn collect_elf_phdrs(
         if has_entry && entry_off.is_none() && entry_va >= p_vaddr && entry_va < end_va {
             entry_off = p_offset.checked_add(entry_va - p_vaddr);
         }
+        let seg = CodeRegion {
+            name: format!("PT_LOAD#{}", idx),
+            file_offset: p_offset,
+            va: p_vaddr,
+            size: p_filesz,
+        };
         if (p_flags & ELF_PF_X) != 0 && regions.len() < MAX_CODE_REGIONS {
-            regions.push(CodeRegion {
-                name: format!("PT_LOAD#{}", idx),
-                file_offset: p_offset,
-                va: p_vaddr,
-                size: p_filesz,
-            });
+            regions.push(seg);
+        } else if va_mappings.len() < MAX_VA_MAPPINGS {
+            va_mappings.push(seg);
         }
     }
-    (regions, entry_off)
+    ElfPhdrScan {
+        code_regions: regions,
+        va_mappings,
+        entry_off,
+    }
+}
+
+fn collect_elf_phdrs(
+    bytes: &[u8],
+    hdr: &ElfHeader,
+    phnum: usize,
+    entry_va: u64,
+    has_entry: bool,
+    warning: &mut Option<String>,
+) -> ElfPhdrScan {
+    let min_ent = if hdr.is_64 { ELF_PHDR64_MIN } else { ELF_PHDR32_MIN };
+    if phnum == 0 || hdr.e_phoff == 0 || hdr.e_phentsize < min_ent {
+        return ElfPhdrScan {
+            code_regions: Vec::new(),
+            va_mappings: Vec::new(),
+            entry_off: None,
+        };
+    }
+    let Ok(base) = usize::try_from(hdr.e_phoff) else {
+        push_warning(warning, "ELF e_phoff overflows address space");
+        return ElfPhdrScan {
+            code_regions: Vec::new(),
+            va_mappings: Vec::new(),
+            entry_off: None,
+        };
+    };
+    collect_elf_phdrs_from_table(bytes, base, hdr, phnum, entry_va, has_entry, warning)
 }
 
 fn read_elf_phdr(bytes: &[u8], off: usize, hdr: &ElfHeader) -> Option<(u32, u32, u64, u64, u64)> {
@@ -427,22 +470,15 @@ fn read_elf_phdr(bytes: &[u8], off: usize, hdr: &ElfHeader) -> Option<(u32, u32,
     }
 }
 
-fn collect_elf_exec_sections(
-    bytes: &[u8],
+pub(crate) fn collect_elf_exec_sections_from_table(
+    table: &[u8],
+    base: usize,
     hdr: &ElfHeader,
     shnum: usize,
     warning: &mut Option<String>,
 ) -> Vec<CodeRegion> {
-    let min_ent = if hdr.is_64 { ELF_SHDR64_MIN } else { ELF_SHDR32_MIN };
-    if shnum == 0 || hdr.e_shoff == 0 || hdr.e_shentsize < min_ent {
-        return Vec::new();
-    }
-    let Ok(base) = usize::try_from(hdr.e_shoff) else {
-        push_warning(warning, "ELF e_shoff overflows address space");
-        return Vec::new();
-    };
     if shnum > MAX_SECTIONS {
-        push_warning(warning, "ELF section headers capped at 128");
+        push_warning(warning, "ELF section headers capped at 4096");
     }
     let count = shnum.min(MAX_SECTIONS);
     let mut regions = Vec::new();
@@ -450,7 +486,7 @@ fn collect_elf_exec_sections(
         let Some(off) = idx.checked_mul(hdr.e_shentsize).and_then(|d| base.checked_add(d)) else {
             break;
         };
-        let Some((sh_type, sh_flags, sh_addr, sh_offset, sh_size)) = read_elf_shdr(bytes, off, hdr)
+        let Some((sh_type, sh_flags, sh_addr, sh_offset, sh_size)) = read_elf_shdr(table, off, hdr)
         else {
             break;
         };
@@ -467,6 +503,23 @@ fn collect_elf_exec_sections(
         }
     }
     regions
+}
+
+fn collect_elf_exec_sections(
+    bytes: &[u8],
+    hdr: &ElfHeader,
+    shnum: usize,
+    warning: &mut Option<String>,
+) -> Vec<CodeRegion> {
+    let min_ent = if hdr.is_64 { ELF_SHDR64_MIN } else { ELF_SHDR32_MIN };
+    if shnum == 0 || hdr.e_shoff == 0 || hdr.e_shentsize < min_ent {
+        return Vec::new();
+    }
+    let Ok(base) = usize::try_from(hdr.e_shoff) else {
+        push_warning(warning, "ELF e_shoff overflows address space");
+        return Vec::new();
+    };
+    collect_elf_exec_sections_from_table(bytes, base, hdr, shnum, warning)
 }
 
 fn read_elf_shdr(bytes: &[u8], off: usize, hdr: &ElfHeader) -> Option<(u32, u64, u64, u64, u64)> {
@@ -497,8 +550,8 @@ fn try_parse_elf(bytes: &[u8]) -> Option<DetectedContainer> {
     let (arch, entry_va, thumb_entry) = map_elf_arch(&hdr, &mut warning);
     let (phnum, shnum) = elf_effective_counts(bytes, &hdr);
     let has_entry = hdr.e_entry != 0;
-    let (mut regions, entry_off) =
-        collect_elf_phdrs(bytes, &hdr, phnum, entry_va, has_entry, &mut warning);
+    let ph_scan = collect_elf_phdrs(bytes, &hdr, phnum, entry_va, has_entry, &mut warning);
+    let mut regions = ph_scan.code_regions;
     if regions.is_empty() {
         regions = collect_elf_exec_sections(bytes, &hdr, shnum, &mut warning);
     }
@@ -510,16 +563,17 @@ fn try_parse_elf(bytes: &[u8]) -> Option<DetectedContainer> {
         bits: if hdr.is_64 { BITS_64 } else { BITS_32 },
         endian: if hdr.le { "little" } else { "big" },
         entry_va: has_entry.then_some(entry_va),
-        entry_file_offset: entry_off,
+        entry_file_offset: ph_scan.entry_off,
         thumb_entry,
         code_regions: regions,
+        va_mappings: ph_scan.va_mappings,
         warning,
     })
 }
 
 // ---------- PE32 / PE32+ ----------
 
-fn map_pe_arch(machine: u16, warning: &mut Option<String>) -> ArchKind {
+pub(crate) fn map_pe_arch(machine: u16, warning: &mut Option<String>) -> ArchKind {
     match machine {
         PE_MACHINE_AMD64 => ArchKind::X86_64,
         PE_MACHINE_I386 => ArchKind::X86,
@@ -535,14 +589,18 @@ fn map_pe_arch(machine: u16, warning: &mut Option<String>) -> ArchKind {
     }
 }
 
-struct PeOptFields {
-    is_64: bool,
-    entry_rva: u64,
-    image_base: u64,
-    size_of_headers: u64,
+pub(crate) struct PeOptFields {
+    pub(crate) is_64: bool,
+    pub(crate) entry_rva: u64,
+    pub(crate) image_base: u64,
+    pub(crate) size_of_headers: u64,
 }
 
-fn parse_pe_optional_header(bytes: &[u8], opt_off: usize, opt_size: usize) -> Option<PeOptFields> {
+pub(crate) fn parse_pe_optional_header(
+    bytes: &[u8],
+    opt_off: usize,
+    opt_size: usize,
+) -> Option<PeOptFields> {
     if opt_size < U16_BYTES {
         return None;
     }
@@ -590,25 +648,41 @@ fn try_parse_pe(bytes: &[u8]) -> Option<DetectedContainer> {
     let opt_size = read_u16(bytes, coff_off.checked_add(PE_COFF_OPT_SIZE_OFF)?, true)? as usize;
     let opt_off = coff_off.checked_add(PE_COFF_SIZE)?;
     let opt = parse_pe_optional_header(bytes, opt_off, opt_size)?;
+    let sec_table_off = opt_off.checked_add(opt_size)?;
+    Some(finalize_pe_container(
+        bytes,
+        sec_table_off,
+        machine,
+        num_sections,
+        &opt,
+        bytes.len() as u64,
+    ))
+}
 
+pub(crate) fn finalize_pe_container(
+    bytes: &[u8],
+    sec_table_off: usize,
+    machine: u16,
+    num_sections: usize,
+    opt: &PeOptFields,
+    total_file_len: u64,
+) -> DetectedContainer {
     let mut warning = None;
-    if num_sections > MAX_SECTIONS {
-        push_warning(&mut warning, "PE section headers capped at 128");
+    if num_sections > MAX_PE_SECTIONS {
+        push_warning(&mut warning, "PE section headers capped at 512");
     }
     let arch = map_pe_arch(machine, &mut warning);
     let effective_rva = if arch.is_thumb() { opt.entry_rva & !1 } else { opt.entry_rva };
-    let sec_table_off = opt_off.checked_add(opt_size)?;
-    let (regions, mut entry_off) =
+    let (regions, va_mappings, mut entry_off) =
         collect_pe_sections(bytes, sec_table_off, num_sections, opt.image_base, effective_rva);
-    let hdr_limit = opt.size_of_headers.min(bytes.len() as u64);
+    let hdr_limit = opt.size_of_headers.min(total_file_len);
     if entry_off.is_none() && effective_rva != 0 && effective_rva < hdr_limit {
         entry_off = Some(effective_rva);
     }
     let entry_va = (effective_rva != 0)
         .then(|| opt.image_base.checked_add(effective_rva))
         .flatten();
-
-    Some(DetectedContainer {
+    DetectedContainer {
         format: if opt.is_64 { "PE32+" } else { "PE32" }.to_string(),
         arch,
         arch_source: "container_header",
@@ -618,20 +692,22 @@ fn try_parse_pe(bytes: &[u8]) -> Option<DetectedContainer> {
         entry_file_offset: entry_off,
         thumb_entry: arch == ArchKind::Thumb,
         code_regions: regions,
+        va_mappings,
         warning,
-    })
+    }
 }
 
-fn collect_pe_sections(
+pub(crate) fn collect_pe_sections(
     bytes: &[u8],
     sec_table_off: usize,
     num_sections: usize,
     image_base: u64,
     entry_rva: u64,
-) -> (Vec<CodeRegion>, Option<u64>) {
+) -> (Vec<CodeRegion>, Vec<CodeRegion>, Option<u64>) {
     let mut regions = Vec::new();
+    let mut va_mappings = Vec::new();
     let mut entry_off = None;
-    let count = num_sections.min(MAX_SECTIONS);
+    let count = num_sections.min(MAX_PE_SECTIONS);
     for idx in 0..count {
         let Some(off) = idx.checked_mul(PE_SECTION_SIZE).and_then(|d| sec_table_off.checked_add(d))
         else {
@@ -657,18 +733,21 @@ fn collect_pe_sections(
                 entry_off = raw_ptr.checked_add(delta);
             }
         }
-        if (chars & (PE_SCN_MEM_EXECUTE | PE_SCN_CNT_CODE)) != 0
-            && regions.len() < MAX_CODE_REGIONS
-            && let Some(va) = image_base.checked_add(virt_addr)
-        {
-            regions.push(CodeRegion {
+        if let Some(va) = image_base.checked_add(virt_addr) {
+            let reg = CodeRegion {
                 name: if name.is_empty() { format!("SEC#{}", idx) } else { name },
                 file_offset: raw_ptr,
                 va,
                 size: file_span,
-            });
+            };
+            if (chars & (PE_SCN_MEM_EXECUTE | PE_SCN_CNT_CODE)) != 0
+                && regions.len() < MAX_CODE_REGIONS
+            {
+                regions.push(reg);
+            } else if va_mappings.len() < MAX_VA_MAPPINGS {
+                va_mappings.push(reg);
+            }
         }
     }
-    (regions, entry_off)
+    (regions, va_mappings, entry_off)
 }
-

@@ -592,6 +592,7 @@ impl<'ast, 'a> Visit<'ast> for ASTGovernanceVisitor<'a> {
             file_name,
             Some(
                 "plugin.rs"
+                    | "plugin_source.rs"
                     | "backing.rs"
                     | "slots.rs"
                     | "slot_derived.rs"

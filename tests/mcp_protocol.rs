@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use hexing_unit::abi::{
-    FFIMatchRange, FFIPluginManifest, FFIPluginVTable, FFISlice, FFIStatus, HEXING_ABI_VERSION,
+    FFIByteSource, FFIMatchRange, FFIPluginManifest, FFIPluginVTable, FFISlice, FFIStatus, HEXING_ABI_VERSION,
 };
 use hexing_unit::config::{
     DEFAULT_MCP_COLS, DEFAULT_MCP_ROWS, JSONRPC_ERR_INVALID_PARAMS, JSONRPC_ERR_METHOD_NOT_FOUND,
@@ -96,6 +96,7 @@ fn make_mock_plugin_vtable() -> FFIPluginVTable {
         _: *const FFIMatchRange,
         _: u64,
         _: i64,
+        _: *const FFIByteSource,
     ) -> FFIStatus {
         FFIStatus::OK
     }
@@ -119,6 +120,7 @@ fn make_mock_plugin_vtable() -> FFIPluginVTable {
         _: FFISlice,
         _: FFISlice,
         _: *mut FFISlice,
+        _: *const FFIByteSource,
     ) -> FFIStatus {
         FFIStatus::OK
     }
@@ -351,6 +353,7 @@ fn test_dynamic_plugin_mcp_view_tools_list_changed_and_live_bytes() {
         tool_name: FFISlice,
         args_json: FFISlice,
         out_slice: *mut FFISlice,
+        _: *const FFIByteSource,
     ) -> FFIStatus {
         let bytes = if bytes_ptr.is_null() {
             &[]
@@ -504,11 +507,11 @@ fn test_dynamic_plugin_mcp_view_tools_list_changed_and_live_bytes() {
         .iter()
         .any(|t| t["name"] == "com_acme_elf__decode_header"));
 
-    // Invoking plugin tool (idx 6) receives REAL viewport bytes (\x7fELF) and cursor_offset (4)
+    // Invoking plugin tool (idx 6) receives REAL viewport bytes (\x7fELF) and viewport_start_offset (0)
     assert_eq!(responses[6]["id"], 6);
     let sc = &responses[6]["result"]["structuredContent"];
     assert_eq!(sc["tool"], "decode.header");
-    assert_eq!(sc["cursor_offset"], 4);
+    assert_eq!(sc["cursor_offset"], 0);
     assert_eq!(sc["viewport_len"], 20);
     assert_eq!(sc["first_four_hex"], "7f454c46");
 

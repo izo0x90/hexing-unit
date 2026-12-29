@@ -349,8 +349,13 @@ impl FileSlot {
         } else {
             self.view.active_bytes()
         };
+        let source = self
+            .transformer
+            .as_ref()
+            .is_some_and(|t| t.wants_byte_source())
+            .then(|| self.read_handle());
         if let Some(transformer) = self.transformer.as_deref_mut() {
-            transformer.transform_bounded(
+            transformer.transform_bounded_with_source(
                 bytes,
                 eff_cols,
                 eff_rows,
@@ -358,6 +363,7 @@ impl FileSlot {
                 self.cursor_offset,
                 &self.grep_state.matches,
                 self.grep_state.active_match_index,
+                source.as_ref(),
             )?;
             return Ok(transformer.get_agent_representation());
         }

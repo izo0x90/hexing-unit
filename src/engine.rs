@@ -676,7 +676,11 @@ impl FileEngine {
             self.sync_diff_highlights_for_viewport(start_offset, bytes_len);
             if let Some(slot) = self.slots.focus_slot_ref() {
                 let bytes = slot.active_viewport_bytes();
-                if let Err(e) = self.transformer.transform_bounded(
+                let source = self
+                    .transformer
+                    .wants_byte_source()
+                    .then(|| slot.read_handle());
+                if let Err(e) = self.transformer.transform_bounded_with_source(
                     bytes,
                     cols,
                     rows,
@@ -684,6 +688,7 @@ impl FileEngine {
                     self.cursor_offset,
                     &self.grep_state.matches,
                     self.grep_state.active_match_index,
+                    source.as_ref(),
                 ) {
                     self.status = EngineStatus::ErrorBanner(e.to_string());
                 }

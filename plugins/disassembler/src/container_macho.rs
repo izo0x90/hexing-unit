@@ -2,21 +2,21 @@
 
 use crate::arch::ArchKind;
 use crate::container::{
-    BITS_32, BITS_64, CodeRegion, DetectedContainer, MAX_CODE_REGIONS, U32_BYTES, U64_BYTES,
-    push_warning, read_cstr_bounded, read_u32, read_u64,
+    BITS_32, BITS_64, CodeRegion, DetectedContainer, MAX_CODE_REGIONS, MAX_VA_MAPPINGS, U32_BYTES,
+    U64_BYTES, push_warning, read_cstr_bounded, read_u32, read_u64,
 };
 
 const MAX_MACHO_CMDS: usize = 512;
-const MAX_FAT_ARCHS: usize = 32;
+pub(crate) const MAX_FAT_ARCHS: usize = 32;
 const MAX_FAT_ALIGN_POW2: u32 = 31;
 
-const MH_MAGIC: u32 = 0xFEED_FACE;
-const MH_CIGAM: u32 = 0xCEFA_EDFE;
-const MH_MAGIC_64: u32 = 0xFEED_FACF;
-const MH_CIGAM_64: u32 = 0xCFFA_EDFE;
-const FAT_MAGIC: u32 = 0xCAFE_BABE;
-const FAT_MAGIC_64: u32 = 0xCAFE_BABF;
-const FAT_NFAT_OFF: usize = 4;
+pub(crate) const MH_MAGIC: u32 = 0xFEED_FACE;
+pub(crate) const MH_CIGAM: u32 = 0xCEFA_EDFE;
+pub(crate) const MH_MAGIC_64: u32 = 0xFEED_FACF;
+pub(crate) const MH_CIGAM_64: u32 = 0xCFFA_EDFE;
+pub(crate) const FAT_MAGIC: u32 = 0xCAFE_BABE;
+pub(crate) const FAT_MAGIC_64: u32 = 0xCAFE_BABF;
+pub(crate) const FAT_NFAT_OFF: usize = 4;
 const FAT_HEADER_SIZE: usize = 8;
 const FAT_ARCH32_SIZE: usize = 20;
 const FAT_ARCH64_SIZE: usize = 32;
@@ -25,11 +25,11 @@ const FAT_ARCH32_SIZE_OFF: usize = 12;
 const FAT_ARCH32_ALIGN_OFF: usize = 16;
 const FAT_ARCH64_SIZE_OFF: usize = 16;
 const FAT_ARCH64_ALIGN_OFF: usize = 24;
-const MACHO_HDR32_SIZE: usize = 28;
-const MACHO_HDR64_SIZE: usize = 32;
+pub(crate) const MACHO_HDR32_SIZE: usize = 28;
+pub(crate) const MACHO_HDR64_SIZE: usize = 32;
 const MACHO_CPUTYPE_OFF: usize = 4;
 const MACHO_NCMDS_OFF: usize = 16;
-const MACHO_SIZEOFCMDS_OFF: usize = 20;
+pub(crate) const MACHO_SIZEOFCMDS_OFF: usize = 20;
 const MACHO_CMD_MIN_SIZE: usize = 8;
 const MACHO_CMDSIZE_OFF: usize = 4;
 const MACHO_LC_MAIN_MIN_SIZE: usize = 16;
@@ -66,11 +66,11 @@ const CPU_TYPE_X86_64: u32 = 0x0100_0007;
 const CPU_TYPE_ARM: u32 = 12;
 const CPU_TYPE_ARM64: u32 = 0x0100_000C;
 
-fn is_thin_macho_magic(magic_be: u32) -> bool {
+pub(crate) fn is_thin_macho_magic(magic_be: u32) -> bool {
     matches!(magic_be, MH_MAGIC | MH_CIGAM | MH_MAGIC_64 | MH_CIGAM_64)
 }
 
-fn is_known_macho_cpu(cputype: u32) -> bool {
+pub(crate) fn is_known_macho_cpu(cputype: u32) -> bool {
     matches!(cputype, CPU_TYPE_X86 | CPU_TYPE_X86_64 | CPU_TYPE_ARM | CPU_TYPE_ARM64)
 }
 
@@ -85,13 +85,17 @@ pub(crate) fn try_parse_macho_or_fat(bytes: &[u8]) -> Option<DetectedContainer> 
     None
 }
 
-struct FatArchEntry {
-    cputype: u32,
-    offset: u64,
-    size: u64,
+pub(crate) struct FatArchEntry {
+    pub(crate) cputype: u32,
+    pub(crate) offset: u64,
+    pub(crate) size: u64,
 }
 
-fn read_fat_arch_table(bytes: &[u8], nfat: usize, is_fat64: bool) -> Option<Vec<FatArchEntry>> {
+pub(crate) fn read_fat_arch_table(
+    bytes: &[u8],
+    nfat: usize,
+    is_fat64: bool,
+) -> Option<Vec<FatArchEntry>> {
     let entry_size = if is_fat64 { FAT_ARCH64_SIZE } else { FAT_ARCH32_SIZE };
     let header_end = FAT_HEADER_SIZE.checked_add(nfat.checked_mul(entry_size)?)?;
     if header_end > bytes.len() {
@@ -173,11 +177,12 @@ fn try_parse_fat_macho(bytes: &[u8], is_fat64: bool) -> Option<DetectedContainer
         entry_file_offset: None,
         thumb_entry: false,
         code_regions: Vec::new(),
+        va_mappings: Vec::new(),
         warning: warn,
     })
 }
 
-fn map_macho_cpu(cputype: u32, warning: &mut Option<String>) -> ArchKind {
+pub(crate) fn map_macho_cpu(cputype: u32, warning: &mut Option<String>) -> ArchKind {
     match cputype {
         CPU_TYPE_X86_64 => ArchKind::X86_64,
         CPU_TYPE_X86 => ArchKind::X86,
@@ -198,7 +203,7 @@ struct MachoSeg {
     exec: bool,
 }
 
-fn parse_thin_macho(
+pub(crate) fn parse_thin_macho(
     bytes: &[u8],
     fat_offset: u64,
     format_override: Option<String>,
@@ -227,7 +232,7 @@ fn parse_thin_macho(
     let cmds_end = hdr_size.saturating_add(sizeofcmds).min(bytes.len());
     let (segs, lc_main_off, unixthread_va) =
         parse_macho_load_cmds(bytes, hdr_size, cmds_end, ncmds, le, arch, &mut warning);
-    let (regions, entry_va, entry_file_off) =
+    let (regions, va_mappings, entry_va, entry_file_off) =
         finalize_macho_regions(&segs, fat_offset, lc_main_off, unixthread_va);
 
     let format = format_override
@@ -242,6 +247,7 @@ fn parse_thin_macho(
         entry_file_offset: entry_file_off,
         thumb_entry: false,
         code_regions: regions,
+        va_mappings,
         warning,
     })
 }
@@ -410,20 +416,22 @@ fn finalize_macho_regions(
     fat_offset: u64,
     lc_main_off: Option<u64>,
     unixthread_va: Option<u64>,
-) -> (Vec<CodeRegion>, Option<u64>, Option<u64>) {
+) -> (Vec<CodeRegion>, Vec<CodeRegion>, Option<u64>, Option<u64>) {
     let mut regions = Vec::new();
+    let mut va_mappings = Vec::new();
     for seg in segs {
-        if seg.exec
-            && seg.filesize > 0
-            && regions.len() < MAX_CODE_REGIONS
-            && let Some(abs_off) = fat_offset.checked_add(seg.fileoff)
-        {
-            regions.push(CodeRegion {
+        if seg.filesize > 0 && let Some(abs_off) = fat_offset.checked_add(seg.fileoff) {
+            let reg = CodeRegion {
                 name: if seg.name.is_empty() { "__TEXT".to_string() } else { seg.name.clone() },
                 file_offset: abs_off,
                 va: seg.vmaddr,
                 size: seg.filesize,
-            });
+            };
+            if seg.exec && regions.len() < MAX_CODE_REGIONS {
+                regions.push(reg);
+            } else if va_mappings.len() < MAX_VA_MAPPINGS {
+                va_mappings.push(reg);
+            }
         }
     }
     if let Some(entryoff) = lc_main_off {
@@ -436,7 +444,7 @@ fn finalize_macho_regions(
                 None
             }
         });
-        return (regions, entry_va, entry_file_off);
+        return (regions, va_mappings, entry_va, entry_file_off);
     }
     if let Some(va) = unixthread_va {
         let entry_file_off = segs.iter().find_map(|s| {
@@ -447,7 +455,7 @@ fn finalize_macho_regions(
                 None
             }
         });
-        return (regions, Some(va), entry_file_off);
+        return (regions, va_mappings, Some(va), entry_file_off);
     }
-    (regions, None, None)
+    (regions, va_mappings, None, None)
 }

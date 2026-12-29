@@ -6,31 +6,36 @@
 //! multi-encoding (ASCII / UTF-16LE / UTF-16BE) section-tagged string extraction.
 
 pub mod container;
+pub mod container_source;
+mod container_source_pe_macho;
 pub mod entropy;
 pub mod macho_ar;
 pub mod magic;
 pub mod strings;
+pub mod strings_stream;
 pub mod va_map;
 pub mod view;
 
 use hexing_plugin_sdk::text::parse_offset_or_size;
-use hexing_plugin_sdk::{HexingPlugin, PluginManifestSpec, TransformContext, export_plugin};
+use hexing_plugin_sdk::{
+    ByteSource, HexingPlugin, PluginManifestSpec, ToolContext, TransformContext, export_plugin,
+};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use crate::container::{
-    ContainerInfo, MAX_SYMBOLS, ParseOptions, SectionEntry, SegmentEntry,
-    parse_container_with_options,
-};
+use crate::container::{ContainerInfo, MAX_SYMBOLS, ParseOptions, SectionEntry, SegmentEntry};
+use crate::container_source::parse_container_from_source;
 use crate::entropy::{
     DEFAULT_ANOMALY_THRESHOLD, DEFAULT_ENTROPY_WINDOW, DEFAULT_MAX_WINDOWS, MAX_ENTROPY_VALUE,
-    MAX_ENTROPY_WINDOW, MAX_ENTROPY_WINDOWS, MIN_ENTROPY_WINDOW, analyze_entropy,
+    MAX_ENTROPY_WINDOW, MAX_ENTROPY_WINDOWS, MIN_ENTROPY_WINDOW, analyze_entropy_from_source,
+    analyze_entropy_from_source_capped,
 };
-use crate::magic::detect_magic;
+use crate::magic::{MagicDetection, detect_magic};
 use crate::strings::{
     DEFAULT_MAX_STRINGS, DEFAULT_MIN_STRING_LEN, MAX_MIN_STRING_LEN, MAX_STRINGS_LIMIT,
-    MIN_STRING_LEN_FLOOR, StringEncoding, extract_strings,
+    MIN_STRING_LEN_FLOOR, StringEncoding,
 };
+use crate::strings_stream::{extract_strings_from_source, extract_strings_from_source_capped};
 use crate::va_map::{file_offset_to_va, va_to_file_offset};
 use crate::view::{FILE_INSPECTOR_PANES, InspectorViewportState, VIEW_COLS};
 
@@ -42,6 +47,9 @@ const MAX_INSPECT_SLICE_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_MAX_SECTIONS_SYMBOLS: usize = 64;
 const INSPECT_ENTROPY_WINDOWS: usize = 64;
 const INSPECT_SAMPLE_STRINGS: usize = 32;
+const MAGIC_SOURCE_PROBE_LEN: usize = 4096;
+const INSPECT_ENTROPY_SCAN_CAP: u64 = 8 * 1024 * 1024;
+const INSPECT_STRINGS_SCAN_CAP: u64 = 4 * 1024 * 1024;
 
 const MCP_TOOL_JSON_SCHEMA: &str = r#"{
   "tools": [
@@ -123,7 +131,7 @@ const MCP_TOOL_JSON_SCHEMA: &str = r#"{
             "type": "integer",
             "minimum": 1,
             "maximum": 512,
-            "description": "Maximum peak-aggregated windows returned (1..=512, default 128)"
+            "description": "Maximum peak-aggregated windows returned (1..=512, default 32)"
           },
           "anomaly_threshold": {
             "type": "number",
@@ -213,27 +221,21 @@ impl HexingPlugin for FileInspectorPlugin {
         self.view.get_agent_representation()
     }
 
-    fn invoke_tool(
-        &self,
-        bytes: &[u8],
-        offset: u64,
-        tool_name: &str,
-        args_json: &str,
-    ) -> Result<String, String> {
-        if bytes.len() > MAX_INSPECT_SLICE_BYTES {
+    fn invoke_tool(&self, ctx: ToolContext<'_>) -> Result<String, String> {
+        if ctx.bytes.len() > MAX_INSPECT_SLICE_BYTES {
             return Err(format!(
                 "input slice ({} bytes) exceeds plugin safety ceiling ({} bytes)",
-                bytes.len(),
+                ctx.bytes.len(),
                 MAX_INSPECT_SLICE_BYTES
             ));
         }
-        let args = parse_args_object(args_json)?;
-        match tool_name {
-            "inspect" => run_inspect(bytes, offset, &args),
-            "sections" => run_sections(bytes, offset, &args),
-            "va_to_offset" => run_va_to_offset(bytes, offset, &args),
-            "entropy" => run_entropy(bytes, offset, &args),
-            "strings" => run_strings(bytes, offset, &args),
+        let args = parse_args_object(ctx.args_json)?;
+        match ctx.tool_name {
+            "inspect" => run_inspect(&ctx, &args),
+            "sections" => run_sections(&ctx, &args),
+            "va_to_offset" => run_va_to_offset(&ctx, &args),
+            "entropy" => run_entropy(&ctx, &args),
+            "strings" => run_strings(&ctx, &args),
             other => Err(format!("unknown tool '{}' on {}", other, PLUGIN_ID)),
         }
     }
@@ -283,11 +285,13 @@ struct InspectResponse {
     mime: &'static str,
     slice_offset: String,
     slice_bytes: usize,
+    file_size: u64,
     container: InspectContainerSummary,
     entropy: InspectEntropySummary,
     crypto_hit_count: usize,
     crypto_hit_names: Vec<&'static str>,
     string_sample_count: usize,
+    strings_truncated: bool,
 }
 
 #[derive(Serialize)]
@@ -296,6 +300,7 @@ struct SectionsResponse {
     container_kind: &'static str,
     slice_offset: String,
     slice_bytes: usize,
+    file_size: u64,
     parse_warning: Option<String>,
     sections_truncated: bool,
     segments_truncated: bool,
@@ -407,25 +412,62 @@ fn to_json_string<T: Serialize>(value: &T) -> Result<String, String> {
     serde_json::to_string(value).map_err(|e| format!("failed to serialize tool response: {}", e))
 }
 
-fn run_inspect(bytes: &[u8], offset: u64, args: &Map<String, Value>) -> Result<String, String> {
+fn detect_magic_with_source(source: ByteSource<'_>, bytes: &[u8], offset: u64) -> MagicDetection {
+    if offset == 0 || !source.is_available() {
+        return detect_magic(bytes);
+    }
+    if let Ok(head) = source.read_vec_at(0, MAGIC_SOURCE_PROBE_LEN, MAGIC_SOURCE_PROBE_LEN) {
+        return detect_magic(&head);
+    }
+    detect_magic(bytes)
+}
+
+fn effective_file_size(ctx: &ToolContext<'_>) -> u64 {
+    if ctx.source.is_available() {
+        ctx.source.total_len()
+    } else {
+        ctx.bytes.len() as u64
+    }
+}
+
+fn effective_container_base(ctx: &ToolContext<'_>) -> u64 {
+    if ctx.source.is_available() {
+        0
+    } else {
+        ctx.offset
+    }
+}
+
+fn run_inspect(ctx: &ToolContext<'_>, args: &Map<String, Value>) -> Result<String, String> {
     reject_unknown_keys(args, &[])?;
-    let magic = detect_magic(bytes);
-    let container = parse_container_with_options(bytes, ParseOptions::INSPECT_SUMMARY);
-    let ent = analyze_entropy(
-        bytes,
-        offset,
+    let magic = detect_magic_with_source(ctx.source, ctx.bytes, ctx.offset);
+    let container = parse_container_from_source(
+        ctx.source,
+        ctx.bytes,
+        ctx.offset,
+        ParseOptions::INSPECT_SUMMARY,
+    );
+    let ent = analyze_entropy_from_source_capped(
+        ctx.source,
+        ctx.bytes,
+        ctx.offset,
         DEFAULT_ENTROPY_WINDOW,
         INSPECT_ENTROPY_WINDOWS,
         DEFAULT_ANOMALY_THRESHOLD,
+        INSPECT_ENTROPY_SCAN_CAP,
     );
-    let str_rep = extract_strings(
-        bytes,
-        offset,
+    let container_base = effective_container_base(ctx);
+    let str_rep = extract_strings_from_source_capped(
+        ctx.source,
+        ctx.bytes,
+        ctx.offset,
         &container,
+        container_base,
         StringEncoding::All,
         DEFAULT_MIN_STRING_LEN,
         INSPECT_SAMPLE_STRINGS,
         None,
+        INSPECT_STRINGS_SCAN_CAP,
     );
 
     let mut crypto_names: Vec<&'static str> = Vec::new();
@@ -438,8 +480,9 @@ fn run_inspect(bytes: &[u8], offset: u64, args: &Map<String, Value>) -> Result<S
     let response = InspectResponse {
         format: magic.format,
         mime: magic.mime,
-        slice_offset: format!("0x{:x}", offset),
-        slice_bytes: bytes.len(),
+        slice_offset: format!("0x{:x}", ctx.offset),
+        slice_bytes: ent.slice_bytes,
+        file_size: effective_file_size(ctx),
         container: summarize_container(&container),
         entropy: InspectEntropySummary {
             overall: ent.overall_entropy,
@@ -452,6 +495,7 @@ fn run_inspect(bytes: &[u8], offset: u64, args: &Map<String, Value>) -> Result<S
         crypto_hit_count: ent.crypto_constants.len(),
         crypto_hit_names: crypto_names,
         string_sample_count: str_rep.count,
+        strings_truncated: str_rep.truncated,
     };
     to_json_string(&response)
 }
@@ -479,7 +523,7 @@ fn summarize_container(c: &ContainerInfo) -> InspectContainerSummary {
     }
 }
 
-fn run_sections(bytes: &[u8], offset: u64, args: &Map<String, Value>) -> Result<String, String> {
+fn run_sections(ctx: &ToolContext<'_>, args: &Map<String, Value>) -> Result<String, String> {
     reject_unknown_keys(args, &["include_symbols", "max_symbols"])?;
     let include_symbols = parse_opt_bool(args, "include_symbols", true)?;
     let max_symbols = parse_opt_usize_range(
@@ -490,12 +534,13 @@ fn run_sections(bytes: &[u8], offset: u64, args: &Map<String, Value>) -> Result<
         MAX_SYMBOLS,
     )?;
 
-    let magic = detect_magic(bytes);
+    let magic = detect_magic_with_source(ctx.source, ctx.bytes, ctx.offset);
     let opts = ParseOptions {
         compute_section_entropy: true,
         parse_symbols: include_symbols,
+        ..ParseOptions::FULL
     };
-    let mut c = parse_container_with_options(bytes, opts);
+    let mut c = parse_container_from_source(ctx.source, ctx.bytes, ctx.offset, opts);
     let (imports, imports_truncated) = if include_symbols {
         let trunc = c.imports_truncated || c.imports.len() > max_symbols;
         c.imports.truncate(max_symbols);
@@ -514,8 +559,9 @@ fn run_sections(bytes: &[u8], offset: u64, args: &Map<String, Value>) -> Result<
     let response = SectionsResponse {
         format: magic.format,
         container_kind: c.kind.as_str(),
-        slice_offset: format!("0x{:x}", offset),
-        slice_bytes: bytes.len(),
+        slice_offset: format!("0x{:x}", ctx.offset),
+        slice_bytes: ctx.bytes.len(),
+        file_size: effective_file_size(ctx),
         parse_warning: c.parse_warning,
         sections_truncated: c.sections_truncated,
         segments_truncated: c.segments_truncated,
@@ -530,14 +576,15 @@ fn run_sections(bytes: &[u8], offset: u64, args: &Map<String, Value>) -> Result<
     to_json_string(&response)
 }
 
-fn run_va_to_offset(bytes: &[u8], offset: u64, args: &Map<String, Value>) -> Result<String, String> {
+fn run_va_to_offset(ctx: &ToolContext<'_>, args: &Map<String, Value>) -> Result<String, String> {
     reject_unknown_keys(args, &["va", "file_offset"])?;
     let va_opt = parse_opt_u64_addr(args, "va")?;
     let off_opt = parse_opt_u64_addr(args, "file_offset")?;
-    let container = parse_container_with_options(bytes, ParseOptions::LAYOUT_ONLY);
+    let container = parse_container_from_source(ctx.source, ctx.bytes, ctx.offset, ParseOptions::LAYOUT_ONLY);
+    let base = effective_container_base(ctx);
     match (va_opt, off_opt) {
-        (Some(va), None) => to_json_string(&va_to_file_offset(&container, va, offset)),
-        (None, Some(file_off)) => to_json_string(&file_offset_to_va(&container, file_off, offset)),
+        (Some(va), None) => to_json_string(&va_to_file_offset(&container, va, base)),
+        (None, Some(file_off)) => to_json_string(&file_offset_to_va(&container, file_off, base)),
         (Some(_), Some(_)) => {
             Err("provide exactly one of 'va' or 'file_offset', not both".to_string())
         }
@@ -545,7 +592,7 @@ fn run_va_to_offset(bytes: &[u8], offset: u64, args: &Map<String, Value>) -> Res
     }
 }
 
-fn run_entropy(bytes: &[u8], offset: u64, args: &Map<String, Value>) -> Result<String, String> {
+fn run_entropy(ctx: &ToolContext<'_>, args: &Map<String, Value>) -> Result<String, String> {
     reject_unknown_keys(args, &["window_size", "max_windows", "anomaly_threshold"])?;
     let window_size = parse_opt_usize_range(
         args,
@@ -568,11 +615,18 @@ fn run_entropy(bytes: &[u8], offset: u64, args: &Map<String, Value>) -> Result<S
         0.0,
         MAX_ENTROPY_VALUE,
     )?;
-    let report = analyze_entropy(bytes, offset, window_size, max_windows, threshold);
+    let report = analyze_entropy_from_source(
+        ctx.source,
+        ctx.bytes,
+        ctx.offset,
+        window_size,
+        max_windows,
+        threshold,
+    );
     to_json_string(&report)
 }
 
-fn run_strings(bytes: &[u8], offset: u64, args: &Map<String, Value>) -> Result<String, String> {
+fn run_strings(ctx: &ToolContext<'_>, args: &Map<String, Value>) -> Result<String, String> {
     reject_unknown_keys(args, &["encoding", "min_len", "max_strings", "filter"])?;
     let encoding = match args.get("encoding") {
         None | Some(Value::Null) => StringEncoding::All,
@@ -598,14 +652,35 @@ fn run_strings(bytes: &[u8], offset: u64, args: &Map<String, Value>) -> Result<S
         Some(Value::String(s)) => Some(s.as_str()),
         Some(_) => return Err("argument 'filter' must be a string".to_string()),
     };
-    let container = parse_container_with_options(bytes, ParseOptions::LAYOUT_ONLY);
-    let report = extract_strings(bytes, offset, &container, encoding, min_len, max_strings, filter);
+    let container = parse_container_from_source(ctx.source, ctx.bytes, ctx.offset, ParseOptions::LAYOUT_ONLY);
+    let container_base = effective_container_base(ctx);
+    let report = extract_strings_from_source(
+        ctx.source,
+        ctx.bytes,
+        ctx.offset,
+        &container,
+        container_base,
+        encoding,
+        min_len,
+        max_strings,
+        filter,
+    );
     to_json_string(&report)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn call_tool(plugin: &FileInspectorPlugin, bytes: &[u8], offset: u64, tool_name: &str, args_json: &str) -> Result<String, String> {
+        plugin.invoke_tool(ToolContext {
+            bytes,
+            offset,
+            tool_name,
+            args_json,
+            source: ByteSource::empty(),
+        })
+    }
 
     fn synthetic_pe64_bytes() -> Vec<u8> {
         let mut buf = vec![0u8; 0x600];
@@ -674,20 +749,20 @@ mod tests {
         let small_elf = std::fs::read("/bin/true")
             .or_else(|_| std::fs::read("/usr/bin/true"))
             .unwrap_or_else(|_| bytes[..bytes.len().min(1024 * 1024)].to_vec());
-        let inspect_json = plugin.invoke_tool(&small_elf, 0, "inspect", "{}").unwrap();
+        let inspect_json = call_tool(&plugin, &small_elf, 0, "inspect", "{}").unwrap();
         let v: Value = serde_json::from_str(&inspect_json).unwrap();
         assert_eq!(v["format"], "ELF");
         assert_eq!(v["container"]["kind"], "elf");
         assert_eq!(v["container"]["bits"], 64);
 
         let prefix = &bytes[..bytes.len().min(4096)];
-        let trunc_json = plugin.invoke_tool(prefix, 0, "inspect", "{}").unwrap();
+        let trunc_json = call_tool(&plugin, prefix, 0, "inspect", "{}").unwrap();
         let tv: Value = serde_json::from_str(&trunc_json).unwrap();
         assert_eq!(tv["container"]["kind"], "elf");
         assert!(tv["container"]["segment_count"].as_u64().unwrap() >= 1);
         assert!(tv["container"]["parse_warning"].as_str().is_some());
 
-        let secs_json = plugin.invoke_tool(prefix, 0, "sections", "{}").unwrap();
+        let secs_json = call_tool(&plugin, prefix, 0, "sections", "{}").unwrap();
         let sv: Value = serde_json::from_str(&secs_json).unwrap();
         let first_load_va = sv["segments"]
             .as_array()
@@ -697,8 +772,7 @@ mod tests {
             .unwrap()["va"]
             .as_str()
             .unwrap();
-        let map_json = plugin
-            .invoke_tool(
+        let map_json = call_tool(&plugin, 
                 prefix,
                 0,
                 "va_to_offset",
@@ -715,15 +789,14 @@ mod tests {
         let plugin = FileInspectorPlugin::default();
 
         let insp: Value =
-            serde_json::from_str(&plugin.invoke_tool(&pe, 0, "inspect", "{}").unwrap()).unwrap();
+            serde_json::from_str(&call_tool(&plugin, &pe, 0, "inspect", "{}").unwrap()).unwrap();
         assert_eq!(insp["format"], "PE/COFF");
         assert_eq!(insp["container"]["arch"], "x86_64");
         assert_eq!(insp["container"]["nx"], true);
         assert_eq!(insp["container"]["aslr"], true);
 
         let va_res: Value = serde_json::from_str(
-            &plugin
-                .invoke_tool(&pe, 0, "va_to_offset", r#"{"va":"0x140001004"}"#)
+            &call_tool(&plugin, &pe, 0, "va_to_offset", r#"{"va":"0x140001004"}"#)
                 .unwrap(),
         )
         .unwrap();
@@ -732,8 +805,7 @@ mod tests {
         assert_eq!(va_res["section"], ".text");
 
         let rva_res: Value = serde_json::from_str(
-            &plugin
-                .invoke_tool(&pe, 0, "va_to_offset", r#"{"va":"0x1004"}"#)
+            &call_tool(&plugin, &pe, 0, "va_to_offset", r#"{"va":"0x1004"}"#)
                 .unwrap(),
         )
         .unwrap();
@@ -742,8 +814,7 @@ mod tests {
 
         // Unbacked zero-filled tail (VirtualSize 0x400 > SizeOfRawData 0x200) -> found=false
         let tail_res: Value = serde_json::from_str(
-            &plugin
-                .invoke_tool(&pe, 0, "va_to_offset", r#"{"va":"0x140001250"}"#)
+            &call_tool(&plugin, &pe, 0, "va_to_offset", r#"{"va":"0x140001250"}"#)
                 .unwrap(),
         )
         .unwrap();
@@ -751,16 +822,14 @@ mod tests {
 
         // .bss has PointerToRawData == 0 even with non-zero SizeOfRawData -> unbacked!
         let bss_res: Value = serde_json::from_str(
-            &plugin
-                .invoke_tool(&pe, 0, "va_to_offset", r#"{"va":"0x140002010"}"#)
+            &call_tool(&plugin, &pe, 0, "va_to_offset", r#"{"va":"0x140002010"}"#)
                 .unwrap(),
         )
         .unwrap();
         assert_eq!(bss_res["found"], false);
 
         let rev_res: Value = serde_json::from_str(
-            &plugin
-                .invoke_tool(&pe, 0, "va_to_offset", r#"{"file_offset":"0x204"}"#)
+            &call_tool(&plugin, &pe, 0, "va_to_offset", r#"{"file_offset":"0x204"}"#)
                 .unwrap(),
         )
         .unwrap();
@@ -774,8 +843,7 @@ mod tests {
         let plugin = FileInspectorPlugin::default();
 
         let va_res: Value = serde_json::from_str(
-            &plugin
-                .invoke_tool(&fat, 0, "va_to_offset", r#"{"va":"0x100000100"}"#)
+            &call_tool(&plugin, &fat, 0, "va_to_offset", r#"{"va":"0x100000100"}"#)
                 .unwrap(),
         )
         .unwrap();
@@ -783,8 +851,7 @@ mod tests {
         assert_eq!(va_res["mapped"], "0x1100");
 
         let rev_res: Value = serde_json::from_str(
-            &plugin
-                .invoke_tool(&fat, 0, "va_to_offset", r#"{"file_offset":"0x1100"}"#)
+            &call_tool(&plugin, &fat, 0, "va_to_offset", r#"{"file_offset":"0x1100"}"#)
                 .unwrap(),
         )
         .unwrap();
@@ -801,7 +868,7 @@ mod tests {
         bomb[60..62].copy_from_slice(&65000u16.to_le_bytes());
         let plugin = FileInspectorPlugin::default();
         let res: Value =
-            serde_json::from_str(&plugin.invoke_tool(&bomb, 0, "inspect", "{}").unwrap()).unwrap();
+            serde_json::from_str(&call_tool(&plugin, &bomb, 0, "inspect", "{}").unwrap()).unwrap();
         assert_eq!(res["container"]["kind"], "elf");
         assert!(res["container"]["parse_warning"].as_str().unwrap().contains("safety cap"));
 
@@ -814,7 +881,7 @@ mod tests {
         ext_bomb[60..62].copy_from_slice(&0u16.to_le_bytes()); // e_shnum = 0 -> check shdr[0].sh_size
         ext_bomb[64 + 32..64 + 40].copy_from_slice(&999_999u64.to_le_bytes());
         let ext_res: Value =
-            serde_json::from_str(&plugin.invoke_tool(&ext_bomb, 0, "inspect", "{}").unwrap())
+            serde_json::from_str(&call_tool(&plugin, &ext_bomb, 0, "inspect", "{}").unwrap())
                 .unwrap();
         assert!(ext_res["container"]["parse_warning"].as_str().unwrap().contains("extended"));
     }
@@ -836,7 +903,7 @@ mod tests {
         }
         let mut plugin = FileInspectorPlugin::default();
         let secs: Value =
-            serde_json::from_str(&plugin.invoke_tool(&ar, 0, "sections", "{}").unwrap()).unwrap();
+            serde_json::from_str(&call_tool(&plugin, &ar, 0, "sections", "{}").unwrap()).unwrap();
         assert_eq!(secs["container_kind"], "archive");
         assert_eq!(secs["archive_members"], serde_json::json!(["foo.o", "bar.o"]));
 
@@ -850,6 +917,7 @@ mod tests {
                 cursor_offset: 0,
                 matches: &[],
                 active_match_idx: None,
+                source: ByteSource::empty(),
             })
             .unwrap();
         let total_lines = plugin.line_count();
@@ -867,6 +935,7 @@ mod tests {
                 cursor_offset: VIEW_COLS as u64,
                 matches: &[],
                 active_match_idx: None,
+                source: ByteSource::empty(),
             })
             .unwrap();
         assert_eq!(plugin.line_count(), total_lines - 1);
@@ -883,24 +952,23 @@ mod tests {
                 cursor_offset: 0x4000,
                 matches: &[],
                 active_match_idx: None,
+                source: ByteSource::empty(),
             })
             .unwrap();
         assert_eq!(plugin.get_pane_line(0, 0), Some("Window"));
         assert!(plugin.get_pane_line(2, 0).unwrap().contains("PNG image"));
 
         // Strict argument errors
-        assert!(plugin.invoke_tool(&pe, 0, "va_to_offset", "{}").is_err());
+        assert!(call_tool(&plugin, &pe, 0, "va_to_offset", "{}").is_err());
         assert!(
-            plugin
-                .invoke_tool(&pe, 0, "va_to_offset", r#"{"va":1,"file_offset":2}"#)
+            call_tool(&plugin, &pe, 0, "va_to_offset", r#"{"va":1,"file_offset":2}"#)
                 .is_err()
         );
-        assert!(plugin.invoke_tool(&pe, 0, "inspect", r#"{"bogus":1}"#).is_err());
+        assert!(call_tool(&plugin, &pe, 0, "inspect", r#"{"bogus":1}"#).is_err());
         assert!(
-            plugin
-                .invoke_tool(&pe, 0, "strings", r#"{"encoding":"ebcdic"}"#)
+            call_tool(&plugin, &pe, 0, "strings", r#"{"encoding":"ebcdic"}"#)
                 .is_err()
         );
-        assert!(plugin.invoke_tool(&pe, 0, "nope", "{}").is_err());
+        assert!(call_tool(&plugin, &pe, 0, "nope", "{}").is_err());
     }
 }

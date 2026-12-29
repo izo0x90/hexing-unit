@@ -19,11 +19,13 @@ mod tests {
         assert_eq!(FFIStatus::PANIC.0, 1);
         assert_eq!(FFIStatus::ERROR.0, 2);
         assert_eq!(FFIStatus::INVALID_ARG.0, 3);
+        assert_eq!(FFIStatus::BUDGET_EXCEEDED.0, 4);
 
         assert_eq!(FFIStatus::Ok.0, 0);
         assert_eq!(FFIStatus::Panic.0, 1);
         assert_eq!(FFIStatus::Error.0, 2);
         assert_eq!(FFIStatus::InvalidArg.0, 3);
+        assert_eq!(FFIStatus::BudgetExceeded.0, 4);
     }
 
     #[test]
@@ -48,11 +50,11 @@ mod tests {
         unsafe extern "C" fn dummy_calculate_cols(_: *const std::ffi::c_void, t: u64, out: *mut u64) -> FFIStatus { unsafe { *out = t; }; FFIStatus::OK }
         unsafe extern "C" fn dummy_align_to_row_start(_: *const std::ffi::c_void, o: u64, _: u64, out: *mut u64) -> FFIStatus { unsafe { *out = o; }; FFIStatus::OK }
         unsafe extern "C" fn dummy_offset_to_local_coords(_: *const std::ffi::c_void, _: u64, _: u64, _: u64, r: *mut u64, c: *mut u64) -> FFIStatus { unsafe { *r = 0; *c = 0; }; FFIStatus::OK }
-        unsafe extern "C" fn dummy_transform(_: *mut std::ffi::c_void, _: *const u8, _: u64, _: u64, _: u64, _: u64, _: *const FFIMatchRange, _: u64, _: i64) -> FFIStatus { FFIStatus::OK }
+        unsafe extern "C" fn dummy_transform(_: *mut std::ffi::c_void, _: *const u8, _: u64, _: u64, _: u64, _: u64, _: *const FFIMatchRange, _: u64, _: i64, _: *const FFIByteSource) -> FFIStatus { FFIStatus::OK }
         unsafe extern "C" fn dummy_line_count(_: *const std::ffi::c_void, out: *mut u64) -> FFIStatus { unsafe { *out = 0; }; FFIStatus::OK }
         unsafe extern "C" fn dummy_get_pane_line(_: *const std::ffi::c_void, _: u64, _: u64, _: *mut FFISlice) -> FFIStatus { FFIStatus::OK }
         unsafe extern "C" fn dummy_get_agent_representation(_: *const std::ffi::c_void, _: *mut FFISlice) -> FFIStatus { FFIStatus::OK }
-        unsafe extern "C" fn dummy_invoke_tool(_: *mut std::ffi::c_void, _: *const u8, _: u64, _: u64, _: FFISlice, _: FFISlice, _: *mut FFISlice) -> FFIStatus { FFIStatus::OK }
+        unsafe extern "C" fn dummy_invoke_tool(_: *mut std::ffi::c_void, _: *const u8, _: u64, _: u64, _: FFISlice, _: FFISlice, _: *mut FFISlice, _: *const FFIByteSource) -> FFIStatus { FFIStatus::OK }
         unsafe extern "C" fn dummy_free_slice(_: *mut FFISlice) {}
 
         FFIPluginVTable {
@@ -166,6 +168,9 @@ mod tests {
     fn test_struct_sizes_and_alignments() {
         assert_eq!(std::mem::size_of::<FFISlice>(), 16);
         assert_eq!(std::mem::align_of::<FFISlice>(), 8);
+
+        assert_eq!(std::mem::size_of::<FFIByteSource>(), 32);
+        assert_eq!(std::mem::align_of::<FFIByteSource>(), 8);
 
         assert_eq!(std::mem::size_of::<FFIMatchRange>(), 24);
         assert_eq!(std::mem::align_of::<FFIMatchRange>(), 8);

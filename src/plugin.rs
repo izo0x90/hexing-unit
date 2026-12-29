@@ -9,14 +9,18 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 
 use crate::abi::{
-    FFIMatchRange, FFIPluginManifest, FFIPluginVTable,
+    FFIByteSource, FFIMatchRange, FFIPluginVTable,
     FFISlice, FFISliceGuard, FFIStatus, MATCH_RANGE_PADDING_LEN,
 };
+use crate::backing::BackingReadHandle;
+use crate::plugin_source::HostByteSourceCtx;
 use crate::config::{
     PaneMetadata, TRANSFORMER_ID_HEX_SYMBOL, TRANSFORMER_ID_PLAIN_TEXT,
 };
 use crate::engine::FileEngine;
 use crate::transformer::{HexSymbolTransformer, PlainTextTransformer, ViewTransformer};
+
+const MAX_PLUGIN_VIEWPORT_LINES: usize = 65_536;
 
 #[derive(Debug, Clone)]
 pub struct PluginDescriptor {
@@ -88,13 +92,16 @@ impl NativePlugin {
         res.unwrap_or(default)
     }
 
-    /// Invokes a plugin MCP tool across the C-ABI boundary with real viewport bytes and cursor offset.
-    pub fn invoke_tool_with_bytes(
+    /// Invokes a plugin MCP tool across the C-ABI v3 boundary with optional random-access
+    /// [`BackingReadHandle`] source.
+    pub fn invoke_tool_with_source(
         &self,
         bytes: &[u8],
         offset: u64,
         tool_name: &str,
         args_json: &str,
+        source: Option<&BackingReadHandle>,
+        explicit_range: bool,
     ) -> crate::Result<String> {
         let tool_slice = FFISlice::from_str_borrowed(tool_name);
         let args_slice = FFISlice::from_str_borrowed(args_json);
@@ -103,6 +110,11 @@ impl NativePlugin {
         } else {
             bytes.as_ptr()
         };
+        let host_ctx = source.map(|handle| HostByteSourceCtx::for_tool(handle, explicit_range));
+        let ffi_source = host_ctx.as_ref().map(HostByteSourceCtx::as_ffi);
+        let source_ptr: *const FFIByteSource = ffi_source
+            .as_ref()
+            .map_or(std::ptr::null(), |src| src as *const FFIByteSource);
 
         self.call_ffi(
             Err(crate::Error::InvalidOperation("FFI call failed".into())),
@@ -117,6 +129,7 @@ impl NativePlugin {
                         tool_slice,
                         args_slice,
                         &mut out_slice,
+                        source_ptr,
                     )
                 };
                 let guard = FFISliceGuard::new(out_slice, vtable);
@@ -135,6 +148,17 @@ impl NativePlugin {
                 }
             },
         )
+    }
+
+    /// Invokes a plugin MCP tool across the C-ABI boundary with real viewport bytes and cursor offset.
+    pub fn invoke_tool_with_bytes(
+        &self,
+        bytes: &[u8],
+        offset: u64,
+        tool_name: &str,
+        args_json: &str,
+    ) -> crate::Result<String> {
+        self.invoke_tool_with_source(bytes, offset, tool_name, args_json, None, false)
     }
 }
 
@@ -186,11 +210,36 @@ impl PluginTransformer {
         }
     }
 
+    fn prepare_transform_buffers(
+        &mut self,
+        matches: &[crate::buffered_file::GrepMatch],
+        active_match_idx: Option<usize>,
+    ) {
+        for buf in &mut self.pane_buffers {
+            buf.clear();
+        }
+        for ranges in &mut self.pane_line_span_ranges {
+            ranges.clear();
+        }
+        self.agent_buffer.clear();
+        self.ffi_matches_buf.clear();
+        for (idx, m) in matches.iter().enumerate() {
+            self.ffi_matches_buf.push(FFIMatchRange {
+                start: m.start,
+                end: m.end,
+                is_active: if active_match_idx == Some(idx) { 1 } else { 0 },
+                _padding: [0; MATCH_RANGE_PADDING_LEN],
+            });
+        }
+    }
+
     fn populate_buffers_locked(&mut self, inst: *mut c_void, vtable: &FFIPluginVTable) {
         let mut count_u64 = 0u64;
         let count_status = unsafe { (vtable.line_count)(inst, &mut count_u64) };
         let line_count = if count_status == FFIStatus::OK {
-            usize::try_from(count_u64).unwrap_or(0)
+            usize::try_from(count_u64)
+                .unwrap_or(MAX_PLUGIN_VIEWPORT_LINES)
+                .min(MAX_PLUGIN_VIEWPORT_LINES)
         } else {
             0
         };
@@ -318,6 +367,10 @@ impl ViewTransformer for PluginTransformer {
         })
     }
 
+    fn wants_byte_source(&self) -> bool {
+        true
+    }
+
     fn transform(
         &mut self,
         bytes: &[u8],
@@ -327,23 +380,30 @@ impl ViewTransformer for PluginTransformer {
         matches: &[crate::buffered_file::GrepMatch],
         active_match_idx: Option<usize>,
     ) -> crate::Result<()> {
-        for buf in &mut self.pane_buffers {
-            buf.clear();
-        }
-        for ranges in &mut self.pane_line_span_ranges {
-            ranges.clear();
-        }
-        self.agent_buffer.clear();
+        self.transform_bounded_with_source(
+            bytes,
+            cols,
+            usize::MAX,
+            start_offset,
+            cursor_offset,
+            matches,
+            active_match_idx,
+            None,
+        )
+    }
 
-        self.ffi_matches_buf.clear();
-        for (idx, m) in matches.iter().enumerate() {
-            self.ffi_matches_buf.push(FFIMatchRange {
-                start: m.start,
-                end: m.end,
-                is_active: if active_match_idx == Some(idx) { 1 } else { 0 },
-                _padding: [0; MATCH_RANGE_PADDING_LEN],
-            });
-        }
+    fn transform_bounded_with_source(
+        &mut self,
+        bytes: &[u8],
+        cols: usize,
+        _max_rows: usize,
+        start_offset: u64,
+        cursor_offset: u64,
+        matches: &[crate::buffered_file::GrepMatch],
+        active_match_idx: Option<usize>,
+        source: Option<&BackingReadHandle>,
+    ) -> crate::Result<()> {
+        self.prepare_transform_buffers(matches, active_match_idx);
 
         let bytes_ptr = if bytes.is_empty() {
             std::ptr::null()
@@ -357,6 +417,11 @@ impl ViewTransformer for PluginTransformer {
         };
         let matches_len = self.ffi_matches_buf.len() as u64;
         let active_idx_i64 = active_match_idx.map(|i| i as i64).unwrap_or(-1);
+        let host_ctx = source.map(HostByteSourceCtx::for_viewport);
+        let ffi_source = host_ctx.as_ref().map(HostByteSourceCtx::as_ffi);
+        let source_ptr: *const FFIByteSource = ffi_source
+            .as_ref()
+            .map_or(std::ptr::null(), |src| src as *const FFIByteSource);
 
         let plugin_arc = Arc::clone(&self.plugin);
         let status = plugin_arc.call_ffi(FFIStatus::PANIC, |inst, vtable| {
@@ -371,6 +436,7 @@ impl ViewTransformer for PluginTransformer {
                     matches_ptr,
                     matches_len,
                     active_idx_i64,
+                    source_ptr,
                 )
             };
             if st == FFIStatus::OK {
@@ -597,12 +663,25 @@ impl PluginManager {
         offset: u64,
         args: &PluginToolArgs,
     ) -> Result<String, String> {
+        self.invoke_plugin_tool_on_slice_with_source(tool_name, bytes, offset, args, None, false)
+    }
+
+    /// Invokes any loaded plugin tool by `tool_name` with an optional C-ABI v3 [`BackingReadHandle`].
+    pub fn invoke_plugin_tool_on_slice_with_source(
+        &self,
+        tool_name: &str,
+        bytes: &[u8],
+        offset: u64,
+        args: &PluginToolArgs,
+        source: Option<&BackingReadHandle>,
+        explicit_range: bool,
+    ) -> Result<String, String> {
         let spec = self
             .all_plugin_tool_specs()
             .into_iter()
             .find(|s| s.tool_name == tool_name)
             .ok_or_else(|| format!("unknown plugin tool '{}'", tool_name))?;
-        self.invoke_plugin_spec_on_slice(&spec, bytes, offset, args)
+        self.invoke_plugin_spec_on_slice(&spec, bytes, offset, args, source, explicit_range)
     }
 
     /// Invokes a specific plugin tool matched by `(plugin_or_view, tool_name)` for CLI dispatch.
@@ -613,6 +692,30 @@ impl PluginManager {
         bytes: &[u8],
         offset: u64,
         args: &PluginToolArgs,
+    ) -> Result<String, String> {
+        self.invoke_plugin_tool_for_view_on_slice_with_source(
+            plugin_or_view,
+            tool_name,
+            bytes,
+            offset,
+            args,
+            None,
+            false,
+        )
+    }
+
+    /// Invokes a specific plugin tool matched by `(plugin_or_view, tool_name)` with an optional
+    /// C-ABI v3 [`BackingReadHandle`] random-access byte source.
+    #[allow(clippy::too_many_arguments)]
+    pub fn invoke_plugin_tool_for_view_on_slice_with_source(
+        &self,
+        plugin_or_view: &str,
+        tool_name: &str,
+        bytes: &[u8],
+        offset: u64,
+        args: &PluginToolArgs,
+        source: Option<&BackingReadHandle>,
+        explicit_range: bool,
     ) -> Result<String, String> {
         let spec = self
             .all_plugin_tool_specs()
@@ -627,7 +730,7 @@ impl PluginManager {
                     plugin_or_view, tool_name
                 )
             })?;
-        self.invoke_plugin_spec_on_slice(&spec, bytes, offset, args)
+        self.invoke_plugin_spec_on_slice(&spec, bytes, offset, args, source, explicit_range)
     }
 
     fn invoke_plugin_spec_on_slice(
@@ -636,6 +739,8 @@ impl PluginManager {
         bytes: &[u8],
         offset: u64,
         args: &PluginToolArgs,
+        source: Option<&BackingReadHandle>,
+        explicit_range: bool,
     ) -> Result<String, String> {
         let sanitized = validate_plugin_tool_args(spec, args)?;
         let plugin = self
@@ -644,7 +749,7 @@ impl PluginManager {
             .ok_or_else(|| format!("plugin '{}' is not loaded", spec.plugin_id))?;
         let args_json = sanitized.to_json_string()?;
         plugin
-            .invoke_tool_with_bytes(bytes, offset, &spec.tool_name, &args_json)
+            .invoke_tool_with_source(bytes, offset, &spec.tool_name, &args_json, source, explicit_range)
             .map_err(|e| e.to_string())
     }
 
@@ -695,63 +800,14 @@ impl PluginManager {
     }
 }
 
-pub fn load_plugin_manifest(
-    path: &Path,
-) -> crate::Result<(PluginDescriptor, FFIPluginVTable, Arc<libloading::Library>)> {
-    let lib_raw = unsafe { libloading::Library::new(path) }.map_err(|e| {
-        crate::Error::InvalidOperation(format!("Failed to load library {:?}: {}", path, e))
-    })?;
-    let lib = Arc::new(lib_raw);
-
-    let vtable_symbol: libloading::Symbol<*const FFIPluginVTable> = unsafe {
-        lib.get(b"HEXING_PLUGIN_VTABLE\0").map_err(|e| {
-            crate::Error::InvalidOperation(format!("VTable symbol not found in {:?}: {}", path, e))
-        })?
-    };
-
-    let vtable = unsafe { crate::plugin_tools::validate_and_read_vtable(*vtable_symbol) }?;
-
-    let mut manifest = FFIPluginManifest {
-        plugin_id: FFISlice::empty(),
-        plugin_name: FFISlice::empty(),
-        plugin_description: FFISlice::empty(),
-        panes_ptr: std::ptr::null(),
-        panes_len: 0,
-        mcp_tool_json_schema: FFISlice::empty(),
-    };
-
-    let status = catch_unwind(AssertUnwindSafe(|| unsafe { (vtable.manifest)(&mut manifest) }))
-        .unwrap_or(FFIStatus::PANIC);
-
-    if status != FFIStatus::OK {
-        return Err(crate::Error::InvalidOperation(format!(
-            "Manifest function failed with status {:?}",
-            status
-        )));
-    }
-
-    let (id, name, description, schema) = unsafe { crate::plugin_tools::extract_manifest_metadata(&manifest) }?;
-    let panes = unsafe { crate::plugin_tools::extract_manifest_panes(&manifest) }?;
-
-    let descriptor = PluginDescriptor {
-        id,
-        name,
-        description,
-        file_path: path.to_path_buf(),
-        mcp_tool_json_schema: schema,
-        panes,
-        is_builtin: false,
-    };
-
-    Ok((descriptor, vtable, lib))
-}
+pub use crate::plugin_tools::load_plugin_manifest;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::borrow::Cow;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use crate::abi::{FFIPaneMetadata, FFIPaneWidthKind, HEXING_ABI_VERSION};
+    use crate::abi::{FFIPaneMetadata, FFIPaneWidthKind, FFIPluginManifest, HEXING_ABI_VERSION};
     use crate::plugin_tools::ffi_pane_to_pane_metadata;
     use crate::transformer::{PaneKind, PaneWidth};
 
@@ -762,11 +818,11 @@ mod tests {
         unsafe extern "C" fn dummy_calculate_cols(_: *const c_void, t: u64, out: *mut u64) -> FFIStatus { unsafe { *out = t; }; FFIStatus::OK }
         unsafe extern "C" fn dummy_align_to_row_start(_: *const c_void, o: u64, _: u64, out: *mut u64) -> FFIStatus { unsafe { *out = o; }; FFIStatus::OK }
         unsafe extern "C" fn dummy_offset_to_local_coords(_: *const c_void, _: u64, _: u64, _: u64, r: *mut u64, c: *mut u64) -> FFIStatus { unsafe { *r = 0; *c = 0; }; FFIStatus::OK }
-        unsafe extern "C" fn dummy_transform(_: *mut c_void, _: *const u8, _: u64, _: u64, _: u64, _: u64, _: *const FFIMatchRange, _: u64, _: i64) -> FFIStatus { FFIStatus::OK }
+        unsafe extern "C" fn dummy_transform(_: *mut c_void, _: *const u8, _: u64, _: u64, _: u64, _: u64, _: *const FFIMatchRange, _: u64, _: i64, _: *const FFIByteSource) -> FFIStatus { FFIStatus::OK }
         unsafe extern "C" fn dummy_line_count(_: *const c_void, out: *mut u64) -> FFIStatus { unsafe { *out = 0; }; FFIStatus::OK }
         unsafe extern "C" fn dummy_get_pane_line(_: *const c_void, _: u64, _: u64, _: *mut FFISlice) -> FFIStatus { FFIStatus::OK }
         unsafe extern "C" fn dummy_get_agent_representation(_: *const c_void, _: *mut FFISlice) -> FFIStatus { FFIStatus::OK }
-        unsafe extern "C" fn dummy_invoke_tool(_: *mut c_void, _: *const u8, _: u64, _: u64, _: FFISlice, _: FFISlice, _: *mut FFISlice) -> FFIStatus { FFIStatus::OK }
+        unsafe extern "C" fn dummy_invoke_tool(_: *mut c_void, _: *const u8, _: u64, _: u64, _: FFISlice, _: FFISlice, _: *mut FFISlice, _: *const FFIByteSource) -> FFIStatus { FFIStatus::OK }
         unsafe extern "C" fn dummy_free_slice(_: *mut FFISlice) {}
 
         FFIPluginVTable {
@@ -929,6 +985,7 @@ mod tests {
             _: *const FFIMatchRange,
             _: u64,
             _: i64,
+            _: *const FFIByteSource,
         ) -> FFIStatus {
             FFIStatus::PANIC
         }
@@ -1043,6 +1100,7 @@ mod tests {
             tool_name: FFISlice,
             args_json: FFISlice,
             out_slice: *mut FFISlice,
+            _: *const FFIByteSource,
         ) -> FFIStatus {
             let slice = if bytes_ptr.is_null() {
                 &[]

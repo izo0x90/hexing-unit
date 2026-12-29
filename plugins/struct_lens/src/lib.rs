@@ -15,11 +15,13 @@ pub mod view;
 mod tests;
 
 use hexing_plugin_sdk::text::sanitize_single_line_text;
-use hexing_plugin_sdk::{HexingPlugin, PluginManifestSpec, TransformContext, export_plugin};
+use hexing_plugin_sdk::{
+    HexingPlugin, PluginManifestSpec, ToolContext, TransformContext, export_plugin,
+};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::eval::{FieldDto, evaluate_schema};
+use crate::eval::{FieldDto, evaluate_schema_with_source};
 use crate::format::clamp_display_text;
 use crate::schema::{
     DEFAULT_MAX_ROWS, Endian, MAX_EVAL_ROWS, MAX_TOOL_ARGS_BYTES, StructSchema,
@@ -57,7 +59,7 @@ pub const MCP_TOOL_SCHEMA: &str = r#"{
     },
     {
       "name": "apply_schema",
-      "description": "Evaluate a built-in template or custom declarative binary struct schema (JSON object, JSON string, or TOML string) at the cursor or explicit offset.",
+      "description": "Evaluate a built-in template or custom declarative binary struct schema (JSON object, JSON string, or TOML string) at the cursor or explicit offset. Types: u8/i8/u16/i16/u32/i32/u64/i64/f32/f64 (+le/be), bytes, ascii, utf8, cstr, utf16le, utf16be, padding, struct, array; field keys: name, type, count, count_field, repeat_until_eof, max_len, null_terminated, trim_nul, endian, endian_switch, offset (int|±N|{from_field,add?,base?:slice_start|struct_start|here|file_start}), restore_cursor, when, enum_ref, flags_ref, display, expect, struct_ref, fields, element, element_type.",
       "human_hint": "Apply a built-in template (--arg template=sqlite_header) or inline JSON/TOML schema (--args-json '{\"schema\": ...}') at any --offset.",
       "agent_hint": "Uses cursor_slice; pass exactly one of template or schema. Returns tabular fields[] plus bytes_remaining, next_offset, and tail_preview_* for iterative refinement.",
       "slice_policy": "cursor_slice",
@@ -89,10 +91,10 @@ pub const MCP_TOOL_SCHEMA: &str = r#"{
     },
     {
       "name": "validate_schema",
-      "description": "Parse and statically validate a declarative JSON/TOML struct schema (cycles, depth, scope refs, enums/bitflags, display/expect types) without touching binary bytes.",
+      "description": "Parse and statically validate a declarative JSON/TOML struct schema (cycles, depth, scope refs, enums/bitflags, display/expect types) without touching binary bytes. Types: u8/i8/u16/i16/u32/i32/u64/i64/f32/f64 (+le/be), bytes, ascii, utf8, cstr, utf16le, utf16be, padding, struct, array; field keys: name, type, count, count_field, repeat_until_eof, max_len, null_terminated, trim_nul, endian, endian_switch, offset (int|±N|{from_field,add?,base?:slice_start|struct_start|here|file_start}), restore_cursor, when, enum_ref, flags_ref, display, expect, struct_ref, fields, element, element_type.",
       "human_hint": "Check a custom JSON or TOML schema for errors before running apply_schema.",
-      "agent_hint": "Always returns structured { valid, errors[] } diagnostics so schema typos or cycle/scope issues can be fixed in one turn.",
-      "slice_policy": "viewport",
+      "agent_hint": "Stateless (no slot required); returns structured { valid, errors[] } diagnostics so schema typos or cycle/scope issues can be fixed in one turn.",
+      "slice_policy": "none",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -149,24 +151,18 @@ impl HexingPlugin for StructLensPlugin {
         self.viewport.get_agent_representation()
     }
 
-    fn invoke_tool(
-        &self,
-        bytes: &[u8],
-        offset: u64,
-        tool_name: &str,
-        args_json: &str,
-    ) -> Result<String, String> {
-        if args_json.len() > MAX_TOOL_ARGS_BYTES {
+    fn invoke_tool(&self, ctx: ToolContext<'_>) -> Result<String, String> {
+        if ctx.args_json.len() > MAX_TOOL_ARGS_BYTES {
             return Err(format!(
                 "tool arguments size ({} bytes) exceeds limit ({} bytes)",
-                args_json.len(),
+                ctx.args_json.len(),
                 MAX_TOOL_ARGS_BYTES
             ));
         }
-        let args = parse_args_object(args_json)?;
-        match tool_name {
-            "list_templates" => handle_list_templates(bytes, offset, &args),
-            "apply_schema" => handle_apply_schema(bytes, offset, &args),
+        let args = parse_args_object(ctx.args_json)?;
+        match ctx.tool_name {
+            "list_templates" => handle_list_templates(ctx.bytes, ctx.offset, &args),
+            "apply_schema" => handle_apply_schema(&ctx, &args),
             "validate_schema" => handle_validate_schema(&args),
             other => Err(format!(
                 "unknown tool '{}' on '{}': expected list_templates, apply_schema, or validate_schema",
@@ -287,8 +283,7 @@ fn handle_list_templates(
 }
 
 fn handle_apply_schema(
-    bytes: &[u8],
-    offset: u64,
+    ctx: &ToolContext<'_>,
     args: &serde_json::Map<String, Value>,
 ) -> Result<String, String> {
     reject_unknown_keys(
@@ -304,7 +299,14 @@ fn handle_apply_schema(
     let resolved = resolve_schema_source(template_arg, schema_arg)?;
     let schema_ref = resolved.as_ref();
 
-    let eval = evaluate_schema(schema_ref, bytes, offset, endian_override, max_rows);
+    let eval = evaluate_schema_with_source(
+        schema_ref,
+        ctx.bytes,
+        ctx.offset,
+        endian_override,
+        max_rows,
+        ctx.source,
+    );
     let fields: Vec<FieldDto> = eval.fields.iter().map(crate::eval::EvaluatedField::to_dto).collect();
     let resp = ApplySchemaResponse {
         schema_name: eval.schema_name,

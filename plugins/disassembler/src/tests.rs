@@ -1,12 +1,12 @@
 //! Comprehensive unit & adversarial regression tests for `plugin.disassembler`.
 
-use hexing_plugin_sdk::{HexingPlugin, TransformContext};
+use hexing_plugin_sdk::{ByteSource, HexingPlugin, ToolContext, TransformContext};
 use serde_json::Value;
 
 use crate::DisassemblerPlugin;
 
 fn call(plugin: &DisassemblerPlugin, bytes: &[u8], off: u64, tool: &str, args: &str) -> Value {
-    let raw = match plugin.invoke_tool(bytes, off, tool, args) {
+    let raw = match plugin.invoke_tool(ToolContext { bytes, offset: off, tool_name: tool, args_json: args, source: ByteSource::empty() }) {
         Ok(s) => s,
         Err(e) => panic!("plugin tool '{}' failed: {}", tool, e),
     };
@@ -65,7 +65,7 @@ fn test_x86_64_att_syntax_and_non_x86_syntax_rejection() {
     );
 
     let err = plugin
-        .invoke_tool(&[0xc0, 0x03, 0x5f, 0xd6], 0, "disasm_at", r#"{"arch":"arm64","syntax":"att"}"#)
+        .invoke_tool(ToolContext { bytes: &[0xc0, 0x03, 0x5f, 0xd6], offset: 0, tool_name: "disasm_at", args_json: r#"{"arch":"arm64","syntax":"att"}"#, source: ByteSource::empty() })
         .expect_err("syntax=att on arm64 must fail cleanly");
     assert!(err.contains("only supported for x86"));
 
@@ -94,12 +94,12 @@ fn test_x86_int3_int1_int80_and_signed_base_va_rejection() {
 
     assert!(
         plugin
-            .invoke_tool(&code, 0, "disasm_at", r#"{"arch":"x86_64","base_va":"+4096"}"#)
+            .invoke_tool(ToolContext { bytes: &code, offset: 0, tool_name: "disasm_at", args_json: r#"{"arch":"x86_64","base_va":"+4096"}"#, source: ByteSource::empty() })
             .is_err()
     );
     assert!(
         plugin
-            .invoke_tool(&code, 0, "disasm_at", r#"{"arch":"x86_64","base_va":"0x+100"}"#)
+            .invoke_tool(ToolContext { bytes: &code, offset: 0, tool_name: "disasm_at", args_json: r#"{"arch":"x86_64","base_va":"0x+100"}"#, source: ByteSource::empty() })
             .is_err()
     );
 }
@@ -487,6 +487,7 @@ fn test_find_prologues_cet_dedup_4096_budget_and_viewport_tab_toon() {
             cursor_offset: 0x1002,
             matches: &[],
             active_match_idx: None,
+            source: ByteSource::empty(),
         })
         .expect("transform must succeed");
     assert_eq!(vp_plugin.line_count(), 257);
@@ -506,6 +507,7 @@ fn test_find_prologues_cet_dedup_4096_budget_and_viewport_tab_toon() {
             cursor_offset: 0x1200,
             matches: &[],
             active_match_idx: None,
+            source: ByteSource::empty(),
         })
         .expect("transform with out-of-window cursor must succeed");
     assert!(vp_plugin.get_agent_representation().contains("cursor_offset: 0x1200"));

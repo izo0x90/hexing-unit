@@ -1,8 +1,11 @@
 //! Bounded, panic-free declarative binary struct evaluator with lexical scoping, dynamic
-//! endianness, conditional fields, pointer jumps, decoupled preview caps, and tail previews.
+//! endianness, conditional fields, pointer jumps (including full-file `ByteSource` hops),
+//! decoupled preview caps, and tail previews.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
+use hexing_plugin_sdk::ByteSource;
 use serde::Serialize;
 
 use crate::eval_strings::{eval_counted_bytes_field, eval_cstr_field, eval_utf16_field};
@@ -12,8 +15,8 @@ use crate::format::{
 };
 use crate::schema::{
     BaseType, ConditionOp, ConditionValue, Endian, EndianSwitch, FieldSpec, MAX_ARRAY_ELEMENTS,
-    MAX_EVAL_DEPTH, MAX_EVAL_ROWS, MAX_EVAL_STEPS, MAX_SLICE_BYTES, MAX_TOTAL_DECODED_BYTES,
-    OffsetBase, OffsetSpec, StructSchema, WhenSpec,
+    MAX_EVAL_DEPTH, MAX_EVAL_ROWS, MAX_EVAL_STEPS, MAX_RAW_HEX_PREVIEW_BYTES, MAX_SLICE_BYTES,
+    MAX_TOTAL_DECODED_BYTES, OffsetBase, OffsetSpec, StructSchema, WhenSpec,
 };
 
 const BITS_PER_BYTE: usize = 8;
@@ -108,10 +111,14 @@ enum OffsetErr {
 pub(crate) struct EvalCtx<'a> {
     pub(crate) schema: &'a StructSchema,
     pub(crate) bytes: &'a [u8],
+    pub(crate) source: ByteSource<'a>,
     pub(crate) slice_offset: u64,
+    pub(crate) slice_end: u64,
     pub(crate) effective_endian: Endian,
-    pub(crate) cursor: usize,
+    pub(crate) cursor: u64,
     pub(crate) high_water: usize,
+    pub(crate) seq_high_water: u64,
+    pub(crate) restore_depth: usize,
     pub(crate) max_rows: usize,
     pub(crate) steps: usize,
     pub(crate) total_decoded: usize,
@@ -177,6 +184,10 @@ impl<'a> EvalCtx<'a> {
         }
     }
 
+    pub(crate) fn remaining_decode_budget(&self) -> usize {
+        MAX_TOTAL_DECODED_BYTES.saturating_sub(self.total_decoded)
+    }
+
     pub(crate) fn account_decoded(&mut self, len: usize) -> bool {
         self.total_decoded = self.total_decoded.saturating_add(len);
         if self.total_decoded > MAX_TOTAL_DECODED_BYTES {
@@ -188,8 +199,66 @@ impl<'a> EvalCtx<'a> {
         true
     }
 
-    pub(crate) fn advance_high_water(&mut self, end_local: usize) {
-        self.high_water = self.high_water.max(end_local.min(self.bytes.len()));
+    pub(crate) fn jump_end(&self) -> u64 {
+        if self.source.is_available() {
+            self.source.total_len().max(self.slice_end)
+        } else {
+            self.slice_end
+        }
+    }
+
+    pub(crate) fn effective_end_for(&self, abs_off: u64) -> u64 {
+        if !self.source.is_available() {
+            return self.slice_end;
+        }
+        if self.source.is_explicit_range()
+            && abs_off >= self.slice_offset
+            && abs_off <= self.slice_end
+        {
+            return self.slice_end;
+        }
+        self.source.total_len().max(self.slice_end)
+    }
+
+    pub(crate) fn avail_from(&self, abs_off: u64) -> u64 {
+        self.effective_end_for(abs_off).saturating_sub(abs_off)
+    }
+
+    pub(crate) fn read_window(&self, abs_off: u64, len: usize) -> Result<Cow<'a, [u8]>, String> {
+        if len == 0 {
+            return Ok(Cow::Borrowed(&[]));
+        }
+        if abs_off >= self.slice_offset {
+            let local = abs_off - self.slice_offset;
+            if let Ok(local_us) = usize::try_from(local)
+                && let Some(end_us) = local_us.checked_add(len)
+                && end_us <= self.bytes.len()
+            {
+                return Ok(Cow::Borrowed(&self.bytes[local_us..end_us]));
+            }
+        }
+        if self.source.is_available() {
+            return self
+                .source
+                .read_vec_at(abs_off, len, len)
+                .map(Cow::Owned)
+                .map_err(|_| format!("byte source read failed at 0x{:x}", abs_off));
+        }
+        Err(format!("offset 0x{:x}+{}B outside slice", abs_off, len))
+    }
+
+    pub(crate) fn advance_high_water(&mut self, abs_start: u64, abs_end: u64) {
+        if self.restore_depth > 0 || abs_start < self.slice_offset {
+            return;
+        }
+        self.seq_high_water = self.seq_high_water.max(abs_end);
+        if abs_end <= self.slice_end {
+            if let Ok(end_local) = usize::try_from(abs_end - self.slice_offset) {
+                self.high_water = self.high_water.max(end_local.min(self.bytes.len()));
+            }
+        } else if abs_start < self.slice_end {
+            self.high_water = self.bytes.len();
+        }
     }
 
     pub(crate) fn record_expect_status(&mut self, status: FieldStatus) {
@@ -201,11 +270,11 @@ impl<'a> EvalCtx<'a> {
         }
     }
 
-    pub(crate) fn emit_error_row(&mut self, path: &str, start: usize, ty: &str, reason: String) {
+    pub(crate) fn emit_error_row(&mut self, path: &str, start_off: u64, ty: &str, reason: String) {
         self.parse_errors += 1;
         self.push_row(
             path.to_string(),
-            start,
+            start_off,
             0,
             ty,
             String::new(),
@@ -219,7 +288,7 @@ impl<'a> EvalCtx<'a> {
     pub(crate) fn push_row(
         &mut self,
         path: String,
-        local_start: usize,
+        start_off: u64,
         size: usize,
         field_type: &str,
         raw_hex: String,
@@ -227,7 +296,6 @@ impl<'a> EvalCtx<'a> {
         status: FieldStatus,
         note: String,
     ) {
-        let start_off = self.slice_offset.saturating_add(local_start as u64);
         let end_off = start_off.saturating_add(size as u64);
         self.rows.push(EvaluatedField {
             path: clamp_display_text(&path),
@@ -251,16 +319,41 @@ pub fn evaluate_schema(
     endian_override: Option<Endian>,
     max_rows: usize,
 ) -> EvalOutput {
+    evaluate_schema_with_source(
+        schema,
+        bytes,
+        slice_offset,
+        endian_override,
+        max_rows,
+        ByteSource::empty(),
+    )
+}
+
+/// Evaluates `schema` over `bytes` starting at `slice_offset`, using `source` for out-of-slice
+/// pointer jumps and reads beyond the initial slice window.
+pub fn evaluate_schema_with_source(
+    schema: &StructSchema,
+    bytes: &[u8],
+    slice_offset: u64,
+    endian_override: Option<Endian>,
+    max_rows: usize,
+    source: ByteSource<'_>,
+) -> EvalOutput {
     let capped_len = bytes.len().min(MAX_SLICE_BYTES);
     let work = &bytes[..capped_len];
     let default_endian = endian_override.unwrap_or(schema.endian);
+    let slice_end = slice_offset.saturating_add(work.len() as u64);
     let mut ctx = EvalCtx {
         schema,
         bytes: work,
+        source,
         slice_offset,
+        slice_end,
         effective_endian: default_endian,
-        cursor: 0,
+        cursor: slice_offset,
         high_water: 0,
+        seq_high_water: slice_offset,
+        restore_depth: 0,
         max_rows: max_rows.clamp(1, MAX_EVAL_ROWS),
         steps: 0,
         total_decoded: 0,
@@ -278,7 +371,7 @@ pub fn evaluate_schema(
         ctx.push_warn("input slice clamped at 16 MiB");
     }
 
-    eval_field_list(&mut ctx, &schema.fields, "", 0, default_endian, 0);
+    eval_field_list(&mut ctx, &schema.fields, "", slice_offset, default_endian, 0);
 
     let consumed = ctx.high_water.min(work.len());
     let tail = &work[consumed..];
@@ -289,7 +382,7 @@ pub fn evaluate_schema(
         bytes_available: work.len(),
         bytes_consumed: consumed,
         bytes_remaining: work.len().saturating_sub(consumed),
-        next_offset: slice_offset.saturating_add(consumed as u64),
+        next_offset: ctx.seq_high_water.max(slice_offset.saturating_add(consumed as u64)),
         tail_preview_hex: if tail.is_empty() {
             String::new()
         } else {
@@ -309,7 +402,7 @@ fn eval_field_list(
     ctx: &mut EvalCtx<'_>,
     fields: &[FieldSpec],
     prefix: &str,
-    struct_start: usize,
+    struct_start: u64,
     endian: Endian,
     depth: usize,
 ) {
@@ -356,42 +449,48 @@ fn eval_when(ctx: &EvalCtx<'_>, when: &WhenSpec) -> bool {
 fn resolve_offset_jump(
     ctx: &EvalCtx<'_>,
     spec: &OffsetSpec,
-    struct_start: usize,
-) -> Result<usize, OffsetErr> {
+    struct_start: u64,
+) -> Result<u64, OffsetErr> {
     let target_i128: i128 = match spec {
-        OffsetSpec::Absolute(abs) => i128::from(struct_start as u64) + i128::from(*abs),
-        OffsetSpec::Relative(delta) => i128::from(ctx.cursor as u64) + i128::from(*delta),
+        OffsetSpec::Absolute(abs) => i128::from(struct_start) + i128::from(*abs),
+        OffsetSpec::Relative(delta) => i128::from(ctx.cursor) + i128::from(*delta),
         OffsetSpec::FromField(ff) => {
             let scoped = ctx.lookup_int(&ff.from_field).ok_or_else(|| {
                 OffsetErr::Unresolved(format!("unresolved offset field '{}'", ff.from_field))
             })?;
             let base = match ff.base {
-                OffsetBase::SliceStart => 0i128,
-                OffsetBase::StructStart => i128::from(struct_start as u64),
-                OffsetBase::Here => i128::from(ctx.cursor as u64),
+                OffsetBase::SliceStart => i128::from(ctx.slice_offset),
+                OffsetBase::StructStart => i128::from(struct_start),
+                OffsetBase::Here => i128::from(ctx.cursor),
+                OffsetBase::FileStart => 0i128,
             };
             base.checked_add(scoped.val)
                 .and_then(|v| v.checked_add(i128::from(ff.add)))
                 .ok_or_else(|| OffsetErr::Oob("offset arithmetic overflow".to_string()))?
         }
     };
-    if target_i128 < 0 || target_i128 > ctx.bytes.len() as i128 {
+    let lower = if ctx.source.is_available() {
+        0i128
+    } else {
+        i128::from(ctx.slice_offset)
+    };
+    let upper = i128::from(ctx.jump_end());
+    if target_i128 < lower || target_i128 > upper {
         return Err(OffsetErr::Oob(format!(
-            "target offset {} outside slice [0..={}]",
-            target_i128,
-            ctx.bytes.len()
+            "target offset {} outside bounds [{}..={}]",
+            target_i128, lower, upper
         )));
     }
-    usize::try_from(target_i128)
-        .map_err(|_| OffsetErr::Oob("target offset out of usize range".to_string()))
+    u64::try_from(target_i128)
+        .map_err(|_| OffsetErr::Oob("target offset out of u64 range".to_string()))
 }
 
 fn apply_field_offset(
     ctx: &mut EvalCtx<'_>,
     field: &FieldSpec,
     path: &str,
-    struct_start: usize,
-    saved_cursor: usize,
+    struct_start: u64,
+    saved_cursor: u64,
 ) -> bool {
     let Some(off_spec) = &field.offset else {
         return true;
@@ -458,7 +557,7 @@ fn eval_single_field(
     ctx: &mut EvalCtx<'_>,
     field: &FieldSpec,
     path: &str,
-    struct_start: usize,
+    struct_start: u64,
     inherited_endian: Endian,
     depth: usize,
 ) {
@@ -483,6 +582,25 @@ fn eval_single_field(
         eff_endian = apply_endian_switch(ctx, sw, eff_endian, depth);
     }
 
+    if field.restore_cursor {
+        ctx.restore_depth = ctx.restore_depth.saturating_add(1);
+    }
+    dispatch_field_type(ctx, field, ty, path, struct_start, eff_endian, depth);
+    if field.restore_cursor {
+        ctx.restore_depth = ctx.restore_depth.saturating_sub(1);
+        ctx.cursor = saved_cursor;
+    }
+}
+
+fn dispatch_field_type(
+    ctx: &mut EvalCtx<'_>,
+    field: &FieldSpec,
+    ty: BaseType,
+    path: &str,
+    struct_start: u64,
+    eff_endian: Endian,
+    depth: usize,
+) {
     match ty {
         BaseType::U8
         | BaseType::I8
@@ -501,10 +619,57 @@ fn eval_single_field(
         BaseType::Struct => eval_struct_field(ctx, field, path, eff_endian, depth),
         BaseType::Array => eval_array_field(ctx, field, path, struct_start, eff_endian, depth),
     }
+}
 
-    if field.restore_cursor {
-        ctx.cursor = saved_cursor;
+fn read_scalar_raw<'a>(
+    ctx: &mut EvalCtx<'a>,
+    field: &FieldSpec,
+    path: &str,
+    byte_len: usize,
+) -> Option<(u64, Cow<'a, [u8]>)> {
+    let start = ctx.cursor;
+    let Some(end) = start.checked_add(byte_len as u64) else {
+        emit_truncated(ctx, path, start, 0, &field.field_type, "offset overflow");
+        return None;
+    };
+    let avail = ctx.avail_from(start);
+    if (byte_len as u64) > avail {
+        let avail_us = usize::try_from(avail).unwrap_or(0);
+        emit_truncated(
+            ctx,
+            path,
+            start,
+            avail_us,
+            &field.field_type,
+            &format!("need {}B, only {}B available", byte_len, avail),
+        );
+        ctx.cursor = ctx.effective_end_for(start);
+        return None;
     }
+    if !ctx.account_decoded(byte_len) {
+        return None;
+    }
+    let raw = match ctx.read_window(start, byte_len) {
+        Ok(buf) if buf.len() == byte_len => buf,
+        Ok(buf) => {
+            emit_truncated(
+                ctx,
+                path,
+                start,
+                buf.len(),
+                &field.field_type,
+                &format!("need {}B, only {}B read", byte_len, buf.len()),
+            );
+            return None;
+        }
+        Err(reason) => {
+            ctx.emit_error_row(path, start, &field.field_type, reason);
+            return None;
+        }
+    };
+    ctx.cursor = end;
+    ctx.advance_high_water(start, end);
+    Some((start, raw))
 }
 
 fn eval_int_field(
@@ -519,32 +684,10 @@ fn eval_int_field(
     }
     let bits = ty.int_bits().unwrap_or(BITS_PER_BYTE as u8);
     let byte_len = usize::from(bits) / BITS_PER_BYTE;
-    let start = ctx.cursor;
-    let Some(end) = start.checked_add(byte_len) else {
-        emit_truncated(ctx, path, start, 0, &field.field_type, "offset overflow");
+    let Some((start, raw)) = read_scalar_raw(ctx, field, path, byte_len) else {
         return;
     };
-    if end > ctx.bytes.len() {
-        let avail = ctx.bytes.len().saturating_sub(start);
-        emit_truncated(
-            ctx,
-            path,
-            start,
-            avail,
-            &field.field_type,
-            &format!("need {}B, only {}B available", byte_len, avail),
-        );
-        ctx.cursor = ctx.bytes.len();
-        return;
-    }
-    if !ctx.account_decoded(byte_len) {
-        return;
-    }
-    let raw = &ctx.bytes[start..end];
-    ctx.cursor = end;
-    ctx.advance_high_water(end);
-
-    let Some(val) = decode_int(raw, ty, endian) else {
+    let Some(val) = decode_int(raw.as_ref(), ty, endian) else {
         return;
     };
     let (status, note) = match &field.expect {
@@ -564,7 +707,7 @@ fn eval_int_field(
         start,
         byte_len,
         &field.field_type,
-        format_hex_preview(raw, byte_len),
+        format_hex_preview(raw.as_ref(), byte_len),
         formatted,
         status,
         note,
@@ -582,34 +725,13 @@ fn eval_float_field(
         return;
     }
     let byte_len = if ty == BaseType::F32 { F32_BYTES } else { F64_BYTES };
-    let start = ctx.cursor;
-    let Some(end) = start.checked_add(byte_len) else {
-        emit_truncated(ctx, path, start, 0, &field.field_type, "offset overflow");
+    let Some((start, raw)) = read_scalar_raw(ctx, field, path, byte_len) else {
         return;
     };
-    if end > ctx.bytes.len() {
-        let avail = ctx.bytes.len().saturating_sub(start);
-        emit_truncated(
-            ctx,
-            path,
-            start,
-            avail,
-            &field.field_type,
-            &format!("need {}B, only {}B available", byte_len, avail),
-        );
-        ctx.cursor = ctx.bytes.len();
-        return;
-    }
-    if !ctx.account_decoded(byte_len) {
-        return;
-    }
-    let raw = &ctx.bytes[start..end];
-    ctx.cursor = end;
-    ctx.advance_high_water(end);
     let formatted = if ty == BaseType::F32 {
-        format_f32(raw, endian).unwrap_or_default()
+        format_f32(raw.as_ref(), endian).unwrap_or_default()
     } else {
-        format_f64(raw, endian).unwrap_or_default()
+        format_f64(raw.as_ref(), endian).unwrap_or_default()
     };
     let (status, note) = check_str_expect(ctx, &formatted, field.expect.as_deref());
     ctx.push_row(
@@ -617,7 +739,7 @@ fn eval_float_field(
         start,
         byte_len,
         &field.field_type,
-        format_hex_preview(raw, byte_len),
+        format_hex_preview(raw.as_ref(), byte_len),
         formatted,
         status,
         note,
@@ -666,7 +788,7 @@ fn eval_array_field(
     ctx: &mut EvalCtx<'_>,
     field: &FieldSpec,
     path: &str,
-    struct_start: usize,
+    struct_start: u64,
     endian: Endian,
     depth: usize,
 ) {
@@ -694,7 +816,7 @@ fn eval_array_field(
         if ctx.should_halt() || !ctx.bump_step() {
             break;
         }
-        if ctx.cursor >= ctx.bytes.len() {
+        if ctx.avail_from(ctx.cursor) == 0 {
             if field.repeat_until_eof {
                 break;
             }
@@ -722,7 +844,8 @@ fn eval_array_field(
             break;
         }
     }
-    if field.repeat_until_eof && ctx.cursor < ctx.bytes.len() && iters_done == MAX_ARRAY_ELEMENTS {
+    if field.repeat_until_eof && ctx.avail_from(ctx.cursor) > 0 && iters_done == MAX_ARRAY_ELEMENTS
+    {
         ctx.truncated = true;
         ctx.push_warn("repeat_until_eof capped at 256 elements");
     }
@@ -782,20 +905,24 @@ pub(crate) fn check_str_expect(
 pub(crate) fn emit_truncated(
     ctx: &mut EvalCtx<'_>,
     path: &str,
-    start: usize,
+    start: u64,
     avail: usize,
     ty: &str,
     note: &str,
 ) {
     ctx.truncated = true;
     ctx.parse_errors += 1;
-    let raw = &ctx.bytes[start..start.saturating_add(avail).min(ctx.bytes.len())];
+    let preview_len = avail.min(MAX_RAW_HEX_PREVIEW_BYTES);
+    let raw_hex = match ctx.read_window(start, preview_len) {
+        Ok(buf) => format_hex_preview(buf.as_ref(), avail),
+        Err(_) => String::new(),
+    };
     ctx.push_row(
         path.to_string(),
         start,
         avail,
         ty,
-        format_hex_preview(raw, avail),
+        raw_hex,
         String::new(),
         FieldStatus::Truncated,
         note.to_string(),

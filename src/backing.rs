@@ -480,7 +480,11 @@ impl BackingReadHandle {
     /// `SIGBUS`-guarded positional read over `&self`: checks `Mmap` truncation via
     /// [`Self::guard_before_read_shared`] before reading, falling back to `pread` if revoked.
     pub fn read_at_guarded(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
-        self.guard_before_read_shared()?;
+        if let ReadHandleInner::Mmap { revoked, .. } = &self.inner
+            && !revoked.load(Ordering::Acquire)
+        {
+            self.guard_before_read_shared()?;
+        }
         self.read_at(offset, dst)
     }
 }

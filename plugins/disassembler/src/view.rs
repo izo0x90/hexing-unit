@@ -2,12 +2,13 @@
 //! content-hash caching, truthful disassembly from `ctx.start_offset`, exact cursor-row tracking
 //! via `partition_point`, and tab-delimited Pure-TOON agent representation.
 
-use hexing_plugin_sdk::TransformContext;
 use hexing_plugin_sdk::abi::FFIPaneMetadata;
 use hexing_plugin_sdk::text::{encode_toon_scalar, sanitize_single_line_text};
+use hexing_plugin_sdk::{ByteSource, TransformContext};
 
 use crate::arch::SyntaxKind;
-use crate::container::{DetectedContainer, detect_container};
+use crate::container::DetectedContainer;
+use crate::container_source::detect_container_from_source;
 use crate::decode::{DecodedInsn, disassemble_slice};
 
 pub const VIEW_COLS: usize = 8;
@@ -15,6 +16,7 @@ const MAX_VIEW_INSNS: usize = 256;
 // At `start_offset > 0`, neither container heuristic scanning (4096 B) nor `MAX_VIEW_INSNS`
 // (<= 256 * 15 = 3840 B) inspects bytes past 4096 B.
 const VIEW_NONZERO_HASH_BYTES: usize = 4096;
+const SOURCE_HEAD_HASH_LEN: usize = 64;
 
 const PANE_WIDTH_ADDRESS: u64 = 16;
 const PANE_WIDTH_BYTES_WEIGHT: u64 = 1;
@@ -41,6 +43,9 @@ struct CacheKey {
     start_offset: u64,
     len: usize,
     content_hash: u64,
+    source_available: bool,
+    source_total_len: u64,
+    source_head_hash: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -87,10 +92,13 @@ impl DisasmViewportState {
             start_offset: ctx.start_offset,
             len: ctx.bytes.len(),
             content_hash: slice_hash(hash_window),
+            source_available: ctx.source.is_available(),
+            source_total_len: ctx.source.total_len(),
+            source_head_hash: compute_source_head_hash(ctx.source),
         };
         let mut rebuilt = false;
         if self.cache_key != Some(key) {
-            let detected = detect_container(ctx.bytes, ctx.start_offset);
+            let detected = detect_container_from_source(ctx.source, ctx.bytes, ctx.start_offset);
             let syntax = SyntaxKind::resolve(detected.arch, None)?;
             let base_va = detected
                 .map_file_offset_to_va(ctx.start_offset)
@@ -153,6 +161,15 @@ impl DisasmViewportState {
     pub fn get_agent_representation(&self) -> &str {
         &self.agent_rep
     }
+}
+
+fn compute_source_head_hash(source: ByteSource<'_>) -> u64 {
+    if !source.is_available() {
+        return 0;
+    }
+    let mut buf = [0u8; SOURCE_HEAD_HASH_LEN];
+    let n = source.read_at(0, &mut buf).unwrap_or(0);
+    slice_hash(&buf[..n])
 }
 
 fn merge_opt_warn(a: Option<String>, b: Option<String>) -> Option<String> {

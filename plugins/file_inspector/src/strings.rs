@@ -67,6 +67,7 @@ pub struct StringEntry {
 pub struct StringsReport {
     pub slice_offset: String,
     pub slice_bytes: usize,
+    pub file_size: u64,
     pub encoding: &'static str,
     pub min_len: usize,
     pub count: usize,
@@ -75,16 +76,16 @@ pub struct StringsReport {
 }
 
 #[derive(Debug, Clone)]
-struct RawCandidate {
-    rel_start: usize,
-    rel_end: usize,
-    char_count: usize,
-    encoding: &'static str,
-    value: String,
-    value_truncated: bool,
+pub(crate) struct RawCandidate {
+    pub(crate) abs_start: u64,
+    pub(crate) abs_end: u64,
+    pub(crate) char_count: usize,
+    pub(crate) encoding: &'static str,
+    pub(crate) value: String,
+    pub(crate) value_truncated: bool,
 }
 
-struct SectionSpan<'a> {
+pub(crate) struct SectionSpan<'a> {
     start: u64,
     end: u64,
     name: &'a str,
@@ -95,6 +96,31 @@ pub fn extract_strings(
     bytes: &[u8],
     base_offset: u64,
     container: &ContainerInfo,
+    encoding: StringEncoding,
+    min_len: usize,
+    max_strings: usize,
+    filter: Option<&str>,
+) -> StringsReport {
+    extract_strings_with_container_base(
+        bytes,
+        base_offset,
+        bytes.len() as u64,
+        container,
+        base_offset,
+        encoding,
+        min_len,
+        max_strings,
+        filter,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn extract_strings_with_container_base(
+    bytes: &[u8],
+    base_offset: u64,
+    file_size: u64,
+    container: &ContainerInfo,
+    container_base_offset: u64,
     encoding: StringEncoding,
     min_len: usize,
     max_strings: usize,
@@ -116,6 +142,7 @@ pub fn extract_strings(
         let record_ranges = encoding == StringEncoding::All;
         let cutoff = scan_ascii(
             bytes,
+            base_offset,
             min_chars,
             max_out,
             filter_bytes.as_deref(),
@@ -133,6 +160,7 @@ pub fn extract_strings(
         let mut utf16_pool = Vec::new();
         collect_utf16_pool(
             &bytes[..utf16_scan_limit],
+            base_offset,
             encoding,
             min_chars,
             max_out,
@@ -144,18 +172,49 @@ pub fn extract_strings(
         resolve_utf16_shadows(utf16_pool, &mut candidates);
     }
 
-    candidates.sort_by_key(|c| (c.rel_start, c.encoding));
+    finalize_strings_report(
+        candidates,
+        base_offset,
+        bytes.len(),
+        file_size,
+        container,
+        container_base_offset,
+        encoding,
+        min_chars,
+        max_out,
+        truncated,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_strings_report(
+    mut candidates: Vec<RawCandidate>,
+    base_offset: u64,
+    slice_bytes: usize,
+    file_size: u64,
+    container: &ContainerInfo,
+    container_base_offset: u64,
+    encoding: StringEncoding,
+    min_chars: usize,
+    max_out: usize,
+    mut truncated: bool,
+) -> StringsReport {
+    candidates.sort_by_key(|c| (c.abs_start, c.encoding));
     if candidates.len() > max_out {
         candidates.truncate(max_out);
         truncated = true;
     }
-
     let section_spans = build_section_spans(container);
-    let entries = materialize_entries(candidates, base_offset, container, &section_spans);
-
+    let entries = materialize_entries_abs(
+        candidates,
+        container,
+        container_base_offset,
+        &section_spans,
+    );
     StringsReport {
         slice_offset: format!("0x{:x}", base_offset),
-        slice_bytes: bytes.len(),
+        slice_bytes,
+        file_size,
         encoding: encoding.as_str(),
         min_len: min_chars,
         count: entries.len(),
@@ -167,6 +226,7 @@ pub fn extract_strings(
 #[allow(clippy::too_many_arguments)]
 fn collect_utf16_pool(
     bytes: &[u8],
+    base_offset: u64,
     encoding: StringEncoding,
     min_chars: usize,
     per_pass_cap: usize,
@@ -181,6 +241,7 @@ fn collect_utf16_pool(
         if want_le {
             scan_utf16_parity(
                 bytes,
+                base_offset,
                 true,
                 parity,
                 min_chars,
@@ -194,6 +255,7 @@ fn collect_utf16_pool(
         if want_be {
             scan_utf16_parity(
                 bytes,
+                base_offset,
                 false,
                 parity,
                 min_chars,
@@ -211,25 +273,25 @@ fn collect_utf16_pool(
 /// 1) Strictly longer character runs win,
 /// 2) Even 2-byte alignment wins equal-length ties,
 /// 3) `utf16le` as final deterministic tie-breaker.
-fn resolve_utf16_shadows(mut pool: Vec<RawCandidate>, out: &mut Vec<RawCandidate>) {
+pub(crate) fn resolve_utf16_shadows(mut pool: Vec<RawCandidate>, out: &mut Vec<RawCandidate>) {
     pool.sort_by(|a, b| {
         b.char_count
             .cmp(&a.char_count)
-            .then_with(|| (a.rel_start % UTF16_UNIT_BYTES).cmp(&(b.rel_start % UTF16_UNIT_BYTES)))
+            .then_with(|| (a.abs_start % UTF16_UNIT_BYTES as u64).cmp(&(b.abs_start % UTF16_UNIT_BYTES as u64)))
             .then_with(|| (a.encoding != "utf16le").cmp(&(b.encoding != "utf16le")))
-            .then_with(|| a.rel_start.cmp(&b.rel_start))
+            .then_with(|| a.abs_start.cmp(&b.abs_start))
     });
-    let mut accepted: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut accepted: BTreeMap<u64, u64> = BTreeMap::new();
     for cand in pool {
-        if overlaps_interval_tree(&accepted, cand.rel_start, cand.rel_end) {
+        if overlaps_interval_tree(&accepted, cand.abs_start, cand.abs_end) {
             continue;
         }
-        accepted.insert(cand.rel_start, cand.rel_end);
+        accepted.insert(cand.abs_start, cand.abs_end);
         out.push(cand);
     }
 }
 
-fn overlaps_interval_tree(accepted: &BTreeMap<usize, usize>, start: usize, end: usize) -> bool {
+fn overlaps_interval_tree(accepted: &BTreeMap<u64, u64>, start: u64, end: u64) -> bool {
     if let Some((&prev_start, &prev_end)) = accepted.range(..end).next_back()
         && prev_start < end
         && start < prev_end
@@ -239,13 +301,14 @@ fn overlaps_interval_tree(accepted: &BTreeMap<usize, usize>, start: usize, end: 
     false
 }
 
-fn is_printable_ascii(b: u8) -> bool {
+pub(crate) fn is_printable_ascii(b: u8) -> bool {
     (ASCII_PRINTABLE_MIN..=ASCII_PRINTABLE_MAX).contains(&b)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn scan_ascii(
     bytes: &[u8],
+    base_offset: u64,
     min_chars: usize,
     max_out: usize,
     filter_bytes: Option<&[u8]>,
@@ -285,8 +348,8 @@ fn scan_ascii(
             .map(|&b| b as char)
             .collect();
         out.push(RawCandidate {
-            rel_start: start,
-            rel_end: end,
+            abs_start: base_offset.saturating_add(start as u64),
+            abs_end: base_offset.saturating_add(end as u64),
             char_count,
             encoding: "ascii",
             value,
@@ -307,6 +370,7 @@ fn next_with_parity(min_pos: usize, parity: usize) -> usize {
 #[allow(clippy::too_many_arguments)]
 fn scan_utf16_parity(
     bytes: &[u8],
+    base_offset: u64,
     little_endian: bool,
     parity: usize,
     min_chars: usize,
@@ -354,8 +418,8 @@ fn scan_utf16_parity(
             break;
         }
         out.push(RawCandidate {
-            rel_start: start,
-            rel_end: end,
+            abs_start: base_offset.saturating_add(start as u64),
+            abs_end: base_offset.saturating_add(end as u64),
             char_count,
             encoding: enc_name,
             value: materialize_utf16_run(&bytes[start..end], little_endian),
@@ -388,7 +452,7 @@ fn materialize_utf16_run(slice: &[u8], little_endian: bool) -> String {
     out
 }
 
-fn decode_utf16_ascii_unit(b0: u8, b1: u8, little_endian: bool) -> Option<char> {
+pub(crate) fn decode_utf16_ascii_unit(b0: u8, b1: u8, little_endian: bool) -> Option<char> {
     let (lo, hi) = if little_endian { (b0, b1) } else { (b1, b0) };
     if hi == 0 && is_printable_ascii(lo) {
         Some(lo as char)
@@ -397,7 +461,7 @@ fn decode_utf16_ascii_unit(b0: u8, b1: u8, little_endian: bool) -> Option<char> 
     }
 }
 
-fn ascii_slice_contains_ci(haystack: &[u8], needle_lower: Option<&[u8]>) -> bool {
+pub(crate) fn ascii_slice_contains_ci(haystack: &[u8], needle_lower: Option<&[u8]>) -> bool {
     let Some(needle) = needle_lower else {
         return true;
     };
@@ -444,7 +508,7 @@ fn utf16_slice_contains_ci(
     false
 }
 
-fn build_section_spans(container: &ContainerInfo) -> Vec<SectionSpan<'_>> {
+pub(crate) fn build_section_spans(container: &ContainerInfo) -> Vec<SectionSpan<'_>> {
     let mut spans: Vec<SectionSpan<'_>> = container
         .sections
         .iter()
@@ -472,31 +536,23 @@ fn lookup_section<'a>(spans: &[SectionSpan<'a>], rel_offset: u64) -> Option<Stri
     }
 }
 
-fn materialize_entries(
+pub(crate) fn materialize_entries_abs(
     candidates: Vec<RawCandidate>,
-    base_offset: u64,
     container: &ContainerInfo,
+    container_base_offset: u64,
     section_spans: &[SectionSpan<'_>],
 ) -> Vec<StringEntry> {
     let mut entries = Vec::with_capacity(candidates.len());
     for cand in candidates {
-        let abs_off = base_offset.saturating_add(cand.rel_start as u64);
-        let rel_off = cand.rel_start as u64;
-        let section = if base_offset == 0 {
-            lookup_section(section_spans, rel_off)
-        } else {
-            None
-        };
-        let va = if base_offset == 0 {
-            quick_offset_to_va(container, rel_off)
-        } else {
-            None
-        };
+        let abs_off = cand.abs_start;
+        let rel_opt = abs_off.checked_sub(container_base_offset);
+        let section = rel_opt.and_then(|rel| lookup_section(section_spans, rel));
+        let va = rel_opt.and_then(|rel| quick_offset_to_va(container, rel));
         entries.push(StringEntry {
             offset: format!("0x{:x}", abs_off),
             va,
             encoding: cand.encoding,
-            byte_len: cand.rel_end.saturating_sub(cand.rel_start),
+            byte_len: usize::try_from(cand.abs_end.saturating_sub(cand.abs_start)).unwrap_or(0),
             section,
             value: cand.value,
             value_truncated: cand.value_truncated,

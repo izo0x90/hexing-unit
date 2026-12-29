@@ -815,6 +815,44 @@ impl FileEngine {
         Ok((resolved_id, start, cursor))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn render_focus_agent_view(
+        &mut self,
+        resolved_id: SlotId,
+        bytes: &[u8],
+        eff_cols: usize,
+        eff_rows: usize,
+        start_offset: u64,
+        cursor_offset: u64,
+        stale: bool,
+    ) -> Result<(String, String, bool)> {
+        let source = if self.transformer.wants_byte_source() {
+            self.slots
+                .resolve_target(Some(resolved_id))
+                .ok()
+                .map(|s| s.read_handle())
+        } else {
+            None
+        };
+        self.transformer.set_diff_highlights(&[]);
+        self.transformer.transform_bounded_with_source(
+            bytes,
+            eff_cols,
+            eff_rows,
+            start_offset,
+            cursor_offset,
+            &self.grep_state.matches,
+            self.grep_state.active_match_index,
+            source.as_ref(),
+        )?;
+        self.is_dirty = true;
+        Ok((
+            self.transformer.id().to_string(),
+            self.active_agent_representation().to_string(),
+            stale,
+        ))
+    }
+
     /// Renders a bounded, SIGBUS-safe TOON viewport for either Focus or Ambient slot.
     pub fn render_slot_agent_view(
         &mut self,
@@ -839,29 +877,27 @@ impl FileEngine {
             crate::config::MAX_MCP_VIEWPORT_BYTES,
         )?;
         if is_focus {
-            self.transformer.set_diff_highlights(&[]);
-            self.transformer.transform_bounded(
+            return self.render_focus_agent_view(
+                resolved_id,
                 &slice.bytes,
                 eff_cols,
                 eff_rows,
                 start_offset,
                 cursor_offset,
-                &self.grep_state.matches,
-                self.grep_state.active_match_index,
-            )?;
-            self.is_dirty = true;
-            return Ok((
-                self.transformer.id().to_string(),
-                self.active_agent_representation().to_string(),
                 slice.stale,
-            ));
+            );
         }
         let width_mode = self.hex_width_mode;
         let slot = self.slots.resolve_target_mut(Some(resolved_id))?;
         let _ = slot.ensure_transformer_with_width_mode(width_mode);
         let view_id = slot.view_id.clone();
+        let source = slot
+            .transformer
+            .as_ref()
+            .is_some_and(|t| t.wants_byte_source())
+            .then(|| slot.read_handle());
         if let Some(transformer) = slot.transformer.as_deref_mut() {
-            transformer.transform_bounded(
+            transformer.transform_bounded_with_source(
                 &slice.bytes,
                 eff_cols,
                 eff_rows,
@@ -869,6 +905,7 @@ impl FileEngine {
                 cursor_offset,
                 &slot.grep_state.matches,
                 slot.grep_state.active_match_index,
+                source.as_ref(),
             )?;
             return Ok((
                 view_id,

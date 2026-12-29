@@ -2795,7 +2795,7 @@ mod tests {
 
     #[test]
     fn test_plugin_tui_view_and_select_view_lifecycle() {
-        use crate::abi::{FFIMatchRange, FFIPluginManifest, FFIPluginVTable, FFISlice, HEXING_ABI_VERSION};
+        use crate::abi::{FFIByteSource, FFIMatchRange, FFIPluginManifest, FFIPluginVTable, FFISlice, HEXING_ABI_VERSION};
         use crate::plugin::PluginDescriptor;
         use std::ffi::c_void;
 
@@ -2809,11 +2809,11 @@ mod tests {
             unsafe { *r = rel / cols.max(1); *c = rel % cols.max(1); }
             FFIStatus::OK
         }
-        unsafe extern "C" fn ok_transform(_: *mut c_void, _: *const u8, _: u64, _: u64, _: u64, _: u64, _: *const FFIMatchRange, _: u64, _: i64) -> FFIStatus { FFIStatus::OK }
+        unsafe extern "C" fn ok_transform(_: *mut c_void, _: *const u8, _: u64, _: u64, _: u64, _: u64, _: *const FFIMatchRange, _: u64, _: i64, _: *const FFIByteSource) -> FFIStatus { FFIStatus::OK }
         unsafe extern "C" fn ok_lines(_: *const c_void, out: *mut u64) -> FFIStatus { unsafe { *out = 0; }; FFIStatus::OK }
         unsafe extern "C" fn ok_pane(_: *const c_void, _: u64, _: u64, _: *mut FFISlice) -> FFIStatus { FFIStatus::OK }
         unsafe extern "C" fn ok_agent(_: *const c_void, _: *mut FFISlice) -> FFIStatus { FFIStatus::OK }
-        unsafe extern "C" fn ok_tool(_: *mut c_void, _: *const u8, _: u64, _: u64, _: FFISlice, _: FFISlice, _: *mut FFISlice) -> FFIStatus { FFIStatus::OK }
+        unsafe extern "C" fn ok_tool(_: *mut c_void, _: *const u8, _: u64, _: u64, _: FFISlice, _: FFISlice, _: *mut FFISlice, _: *const FFIByteSource) -> FFIStatus { FFIStatus::OK }
         unsafe extern "C" fn ok_free(_: *mut FFISlice) {}
 
         let vtable = FFIPluginVTable {

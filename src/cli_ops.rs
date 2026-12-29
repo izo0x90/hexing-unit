@@ -51,6 +51,7 @@ struct SearchSummary {
 
 struct SearchRunSpec<'a> {
     matcher: &'a CompiledSearchMatcher,
+    hex_mode: bool,
     offset: u64,
     max_len: Option<u64>,
     max_matches: usize,
@@ -60,10 +61,16 @@ struct SearchRunSpec<'a> {
     backing_config: &'a BackingConfig,
 }
 
-fn sanitize_human_preview(raw: &str) -> String {
+fn sanitize_match_preview(raw: &str, hex_mode: bool) -> String {
     raw.chars()
         .map(|ch| {
-            if ch.is_control() || is_bidi_or_zero_width(ch) {
+            if hex_mode {
+                if ch.is_ascii_graphic() || ch == ' ' {
+                    ch
+                } else {
+                    '.'
+                }
+            } else if ch == '\u{FFFD}' || ch.is_control() || is_bidi_or_zero_width(ch) {
                 '.'
             } else {
                 ch
@@ -79,9 +86,10 @@ fn write_human_hit(
     offset: u64,
     len: usize,
     preview: &str,
+    hex_mode: bool,
     ctx: Option<(u64, &[u8])>,
 ) -> Result<(), CliError> {
-    let safe_preview = sanitize_human_preview(preview);
+    let safe_preview = sanitize_match_preview(preview, hex_mode);
     if multi_file {
         writeln!(out, "{}:0x{:x} ({}B): {}", display_file, offset, len, safe_preview)?;
     } else {
@@ -179,6 +187,7 @@ fn buffer_structured_hit(
     handle: &BackingReadHandle,
     display_file: &str,
     m: &crate::buffered_file::GrepMatch,
+    hex_mode: bool,
     context_bytes: usize,
     ctx_scratch: &mut Vec<u8>,
     summary: &mut SearchSummary,
@@ -210,7 +219,7 @@ fn buffer_structured_hit(
         file: display_file.to_string(),
         offset: m.start,
         len: m.end.saturating_sub(m.start) as usize,
-        preview: m.preview.clone(),
+        preview: sanitize_match_preview(&m.preview, hex_mode),
         ctx_start,
         ctx_hex,
         ctx_ascii,
@@ -230,7 +239,7 @@ fn process_search_batch(
     summary: &mut SearchSummary,
     out: &mut impl Write,
 ) -> Result<bool, CliError> {
-    for m in matches {
+    for (idx, m) in matches.iter().enumerate() {
         if spec.format == OutputFormat::Human {
             let ctx = if spec.context_bytes > 0 {
                 Some(extract_match_context_from_handle(
@@ -250,6 +259,7 @@ fn process_search_batch(
                 m.start,
                 m.end.saturating_sub(m.start) as usize,
                 &m.preview,
+                spec.hex_mode,
                 ctx.as_ref().map(|c| (c.ctx_start, c.bytes.as_slice())),
             )?;
             summary.match_count = summary.match_count.saturating_add(1);
@@ -257,6 +267,7 @@ fn process_search_batch(
             handle,
             display_file,
             m,
+            spec.hex_mode,
             spec.context_bytes,
             ctx_scratch,
             summary,
@@ -265,7 +276,7 @@ fn process_search_batch(
         }
 
         if spec.max_matches > 0 && summary.match_count >= spec.max_matches {
-            summary.truncated = !done;
+            summary.truncated = !done || idx.saturating_add(1) < matches.len();
             return Ok(true);
         }
     }
@@ -407,6 +418,7 @@ pub fn run_search_command(
     let matcher = compile_cli_search_matcher(args)?;
     let spec = SearchRunSpec {
         matcher: &matcher,
+        hex_mode: args.hex,
         offset,
         max_len,
         max_matches: args.max_matches,

@@ -1,7 +1,13 @@
 //! Canonical C-ABI FFI boundary types, VTable definitions, and RAII slice guards
 //! shared by the `hexing_unit` host and all dynamic C-ABI plugins.
 
-pub const HEXING_ABI_VERSION: u32 = 2;
+use std::fmt;
+
+pub const HEXING_ABI_VERSION: u32 = 3;
+
+/// Bitflag on [`FFIByteSource::flags`] indicating the caller explicitly requested
+/// a bounded `--length` / `length` scan window rather than full-file streaming.
+pub const BYTE_SOURCE_FLAG_EXPLICIT_RANGE: u64 = 1 << 0;
 
 #[repr(transparent)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -13,11 +19,65 @@ impl FFIStatus {
     pub const PANIC: Self = Self(1);
     pub const ERROR: Self = Self(2);
     pub const INVALID_ARG: Self = Self(3);
+    pub const BUDGET_EXCEEDED: Self = Self(4);
 
     pub const Ok: Self = Self::OK;
     pub const Panic: Self = Self::PANIC;
     pub const Error: Self = Self::ERROR;
     pub const InvalidArg: Self = Self::INVALID_ARG;
+    pub const BudgetExceeded: Self = Self::BUDGET_EXCEEDED;
+}
+
+/// Host-supplied positional read callback passed across C-ABI v3 via [`FFIByteSource`].
+///
+/// Writes up to `out_len` bytes starting at `file_offset` into `out_ptr`, stores the
+/// actual byte count read in `*out_read`, and returns [`FFIStatus::OK`],
+/// [`FFIStatus::BUDGET_EXCEEDED`], [`FFIStatus::INVALID_ARG`], [`FFIStatus::ERROR`],
+/// or [`FFIStatus::PANIC`].
+pub type FFIReadAtFn = unsafe extern "C" fn(
+    ctx: *const std::ffi::c_void,
+    file_offset: u64,
+    out_ptr: *mut u8,
+    out_len: u64,
+    out_read: *mut u64,
+) -> FFIStatus;
+
+/// Stack-scoped random-access byte source provided by the host during a single FFI call.
+///
+/// Intentionally `!Send` and `!Sync`: valid strictly for the duration of the enclosing
+/// `transform` or `invoke_tool` call.
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct FFIByteSource {
+    pub ctx: *const std::ffi::c_void,
+    pub total_len: u64,
+    pub read_at: Option<FFIReadAtFn>,
+    pub flags: u64,
+}
+
+impl FFIByteSource {
+    pub const fn empty() -> Self {
+        Self {
+            ctx: std::ptr::null(),
+            total_len: 0,
+            read_at: None,
+            flags: 0,
+        }
+    }
+
+    pub const fn is_available(&self) -> bool {
+        self.read_at.is_some() && !self.ctx.is_null()
+    }
+}
+
+impl fmt::Debug for FFIByteSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FFIByteSource")
+            .field("available", &self.is_available())
+            .field("total_len", &self.total_len)
+            .field("flags", &self.flags)
+            .finish()
+    }
 }
 
 #[repr(C)]
@@ -61,7 +121,7 @@ impl FFISlice {
         }
     }
 
-        pub const fn from_static_str(s: &'static str) -> Self {
+    pub const fn from_static_str(s: &'static str) -> Self {
         Self::from_static_bytes(s.as_bytes())
     }
 
@@ -246,6 +306,7 @@ pub struct FFIPluginVTable {
         matches_ptr: *const FFIMatchRange,
         matches_len: u64,
         active_match_idx: i64,
+        source: *const FFIByteSource,
     ) -> FFIStatus,
     pub line_count:
         unsafe extern "C" fn(inst: *const std::ffi::c_void, out_count: *mut u64) -> FFIStatus,
@@ -265,6 +326,7 @@ pub struct FFIPluginVTable {
         tool_name: FFISlice,
         args_json: FFISlice,
         out: *mut FFISlice,
+        source: *const FFIByteSource,
     ) -> FFIStatus,
     pub free_slice: unsafe extern "C" fn(slice: *mut FFISlice),
     pub destroy: unsafe extern "C" fn(inst: *mut std::ffi::c_void) -> FFIStatus,
@@ -280,9 +342,19 @@ mod tests {
 
     #[test]
     fn test_abi_struct_layouts_and_field_offsets() {
+        assert_eq!(HEXING_ABI_VERSION, 3);
         assert_eq!(size_of::<FFIStatus>(), 4);
         assert_eq!(align_of::<FFIStatus>(), 4);
+        assert_eq!(FFIStatus::BUDGET_EXCEEDED.0, 4);
+        assert_eq!(FFIStatus::BudgetExceeded, FFIStatus::BUDGET_EXCEEDED);
         assert_eq!(size_of::<FFIPaneWidthKind>(), 1);
+
+        assert_eq!(size_of::<FFIByteSource>(), 32);
+        assert_eq!(align_of::<FFIByteSource>(), 8);
+        assert_eq!(offset_of!(FFIByteSource, ctx), 0);
+        assert_eq!(offset_of!(FFIByteSource, total_len), 8);
+        assert_eq!(offset_of!(FFIByteSource, read_at), 16);
+        assert_eq!(offset_of!(FFIByteSource, flags), 24);
 
         assert_eq!(size_of::<FFISlice>(), 16);
         assert_eq!(align_of::<FFISlice>(), 8);

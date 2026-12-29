@@ -1,14 +1,15 @@
 //! 3-pane TUI / MCP viewport renderer (`Category | Location | Detail`) with full-slice
 //! content-hash caching, O(1) cursor-driven TUI row scrolling, and Pure-TOON agent representation.
 
-use hexing_plugin_sdk::TransformContext;
+use hexing_plugin_sdk::{ByteSource, TransformContext};
 use hexing_plugin_sdk::abi::FFIPaneMetadata;
 use hexing_plugin_sdk::text::{encode_toon_scalar, sanitize_single_line_text};
 
-use crate::container::{ContainerInfo, ContainerKind, ParseOptions, parse_container_with_options};
+use crate::container::{ContainerInfo, ContainerKind, ParseOptions};
+use crate::container_source::parse_container_from_source;
 use crate::entropy::{DEFAULT_ANOMALY_THRESHOLD, DEFAULT_ENTROPY_WINDOW, analyze_entropy};
 use crate::magic::detect_magic;
-use crate::strings::{StringEncoding, extract_strings};
+use crate::strings::StringEncoding;
 
 pub const VIEW_COLS: usize = 1024;
 const PANE_WIDTH_CATEGORY: u64 = 12;
@@ -27,6 +28,7 @@ const VIEW_MAX_ARCHIVE_MEMBERS: usize = 12;
 const HASH_WORD_BYTES: usize = 8;
 const HASH_ROTATE_BITS: u32 = 5;
 const FXHASH_K: u64 = 0x517c_c1b7_2722_0a95;
+const SOURCE_HEAD_HASH_LEN: usize = 64;
 
 pub static FILE_INSPECTOR_PANES: &[FFIPaneMetadata] = &[
     FFIPaneMetadata::fixed("category", "Category", PANE_WIDTH_CATEGORY, true),
@@ -39,6 +41,9 @@ struct CacheKey {
     start_offset: u64,
     len: usize,
     content_hash: u64,
+    source_available: bool,
+    source_total_len: u64,
+    source_head_hash: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -58,18 +63,27 @@ pub struct InspectorViewportState {
 
 impl InspectorViewportState {
     pub fn transform(&mut self, ctx: TransformContext<'_>) {
+        let source_head_hash = compute_source_head_hash(ctx.source);
+        let file_size = if ctx.source.is_available() {
+            ctx.source.total_len()
+        } else {
+            ctx.bytes.len() as u64
+        };
         let key = CacheKey {
             start_offset: ctx.start_offset,
             len: ctx.bytes.len(),
             content_hash: full_slice_hash(ctx.bytes),
+            source_available: ctx.source.is_available(),
+            source_total_len: ctx.source.total_len(),
+            source_head_hash,
         };
         if self.cache_key != Some(key) {
             let rows = if ctx.start_offset == 0 {
-                build_full_triage_rows(ctx.bytes)
+                build_full_triage_rows(ctx.bytes, ctx.source, file_size)
             } else {
-                build_window_triage_rows(ctx.bytes, ctx.start_offset)
+                build_window_triage_rows(ctx.bytes, ctx.start_offset, ctx.source)
             };
-            self.agent_rep = format_agent_toon(&rows, ctx.start_offset, ctx.bytes.len());
+            self.agent_rep = format_agent_toon(&rows, ctx.start_offset, ctx.bytes.len(), file_size);
             self.all_rows = rows;
             self.cache_key = Some(key);
         }
@@ -137,25 +151,38 @@ fn push_row(rows: &mut Vec<TriageRow>, cat: &str, loc: String, detail: String) {
     });
 }
 
-fn build_full_triage_rows(bytes: &[u8]) -> Vec<TriageRow> {
+fn compute_source_head_hash(source: ByteSource<'_>) -> u64 {
+    if !source.is_available() {
+        return 0;
+    }
+    let mut buf = [0u8; SOURCE_HEAD_HASH_LEN];
+    let n = source.read_at(0, &mut buf).unwrap_or(0);
+    full_slice_hash(&buf[..n])
+}
+
+fn build_full_triage_rows(bytes: &[u8], source: ByteSource<'_>, file_size: u64) -> Vec<TriageRow> {
     let mut rows = Vec::new();
     let magic = detect_magic(bytes);
     push_row(
         &mut rows,
         "Format",
-        format!("0x0+{}B", bytes.len()),
+        format!("0x0+{}B", file_size),
         format!("{} ({})", magic.format, magic.mime),
     );
 
-    let container = parse_container_with_options(bytes, ParseOptions::FULL);
+    let container = parse_container_from_source(source, bytes, 0, ParseOptions::VIEWPORT);
     append_container_rows(&mut rows, &container);
     append_entropy_and_crypto_rows(&mut rows, bytes, 0);
     append_section_and_segment_rows(&mut rows, &container);
-    append_string_rows(&mut rows, bytes, 0, &container);
+    append_string_rows(&mut rows, bytes, 0, &container, 0);
     rows
 }
 
-fn build_window_triage_rows(bytes: &[u8], start_offset: u64) -> Vec<TriageRow> {
+fn build_window_triage_rows(
+    bytes: &[u8],
+    start_offset: u64,
+    source: ByteSource<'_>,
+) -> Vec<TriageRow> {
     let mut rows = Vec::new();
     let magic = detect_magic(bytes);
     push_row(
@@ -164,9 +191,13 @@ fn build_window_triage_rows(bytes: &[u8], start_offset: u64) -> Vec<TriageRow> {
         format!("0x{:x}+{}B", start_offset, bytes.len()),
         format!("Carved sniff: {} ({})", magic.format, magic.mime),
     );
-    let empty_container = ContainerInfo::none();
+    let (container, container_base) = if source.is_available() {
+        (parse_container_from_source(source, &[], start_offset, ParseOptions::LAYOUT_ONLY), 0)
+    } else {
+        (ContainerInfo::none(), start_offset)
+    };
     append_entropy_and_crypto_rows(&mut rows, bytes, start_offset);
-    append_string_rows(&mut rows, bytes, start_offset, &empty_container);
+    append_string_rows(&mut rows, bytes, start_offset, &container, container_base);
     rows
 }
 
@@ -193,6 +224,18 @@ fn append_container_rows(rows: &mut Vec<TriageRow>, c: &ContainerInfo) {
     }
     if let Some(interp) = &c.interpreter {
         push_row(rows, "Interp", "loader".to_string(), interp.clone());
+    }
+    if !c.imports.is_empty() || !c.exports.is_empty() {
+        push_row(
+            rows,
+            "Symbols",
+            format!("{} imp / {} exp", c.imports.len(), c.exports.len()),
+            format!(
+                "sections={} segments={} (call `sections` for full symbol list)",
+                c.sections.len(),
+                c.segments.len()
+            ),
+        );
     }
     if let Some(warn) = &c.parse_warning {
         push_row(rows, "Notice", "truncated".to_string(), warn.clone());
@@ -321,11 +364,14 @@ fn append_string_rows(
     bytes: &[u8],
     base_offset: u64,
     container: &ContainerInfo,
+    container_base_offset: u64,
 ) {
-    let report = extract_strings(
+    let report = crate::strings::extract_strings_with_container_base(
         bytes,
         base_offset,
+        bytes.len() as u64,
         container,
+        container_base_offset,
         StringEncoding::All,
         VIEW_MIN_STRING_LEN,
         VIEW_MAX_STRINGS,
@@ -346,12 +392,18 @@ fn append_string_rows(
     }
 }
 
-fn format_agent_toon(rows: &[TriageRow], start_offset: u64, byte_len: usize) -> String {
+fn format_agent_toon(
+    rows: &[TriageRow],
+    start_offset: u64,
+    byte_len: usize,
+    file_size: u64,
+) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "slice_offset: 0x{:x}\nslice_bytes: {}\nrows[{}\t]{{category\tlocation\tdetail}}:\n",
+        "slice_offset: 0x{:x}\nslice_bytes: {}\nfile_size: {}\nrows[{}\t]{{category\tlocation\tdetail}}:\n",
         start_offset,
         byte_len,
+        file_size,
         rows.len()
     ));
     for row in rows {

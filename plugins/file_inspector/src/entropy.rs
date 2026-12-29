@@ -1,11 +1,15 @@
 //! Gap-free O(N) sliding-window Shannon entropy analysis and XOR-masked crypto constant scanner.
 
+use hexing_plugin_sdk::ByteSource;
 use serde::Serialize;
 
 pub const DEFAULT_ENTROPY_WINDOW: usize = 1024;
 pub const MIN_ENTROPY_WINDOW: usize = 64;
 pub const MAX_ENTROPY_WINDOW: usize = 65536;
-pub const DEFAULT_MAX_WINDOWS: usize = 128;
+pub const DEFAULT_MAX_WINDOWS: usize = 32;
+const ENTROPY_STREAM_TARGET_CHUNK: usize = 65536;
+const ENTROPY_STREAM_CAP_BYTES: u64 = 16 * 1024 * 1024;
+const CRYPTO_MAX_SIG_LEN: usize = 20;
 pub const MAX_ENTROPY_WINDOWS: usize = 512;
 pub const DEFAULT_ANOMALY_THRESHOLD: f64 = 7.2;
 pub const MAX_ENTROPY_VALUE: f64 = 8.0;
@@ -148,6 +152,7 @@ pub struct CryptoHit {
 pub struct EntropyReport {
     pub slice_offset: String,
     pub slice_bytes: usize,
+    pub file_size: u64,
     pub overall_entropy: f64,
     pub classification: &'static str,
     pub window_size: usize,
@@ -170,6 +175,10 @@ pub fn shannon_entropy(bytes: &[u8]) -> f64 {
         counts[b as usize] += 1;
     }
     entropy_from_histogram(&counts, bytes.len())
+}
+
+pub(crate) fn entropy_from_histogram_raw(counts: &[u64; BYTE_HISTOGRAM_LEN], byte_len: usize) -> f64 {
+    entropy_from_histogram(counts, byte_len)
 }
 
 fn entropy_from_histogram(counts: &[u64; BYTE_HISTOGRAM_LEN], byte_len: usize) -> f64 {
@@ -282,6 +291,7 @@ pub fn analyze_entropy(
     EntropyReport {
         slice_offset: format!("0x{:x}", base_offset),
         slice_bytes: bytes.len(),
+        file_size: bytes.len() as u64,
         overall_entropy: overall,
         classification,
         window_size: win_size,
@@ -304,6 +314,7 @@ fn empty_entropy_report(
     EntropyReport {
         slice_offset: format!("0x{:x}", base_offset),
         slice_bytes: 0,
+        file_size: 0,
         overall_entropy: 0.0,
         classification: "empty",
         window_size: win_size,
@@ -406,6 +417,319 @@ fn build_anchor_bitmask_table() -> [u16; BYTE_HISTOGRAM_LEN] {
         }
     }
     table
+}
+
+/// Streaming gap-free Shannon entropy & cross-chunk crypto constant scan over [`ByteSource`].
+pub fn analyze_entropy_from_source(
+    source: ByteSource<'_>,
+    fallback_bytes: &[u8],
+    base_offset: u64,
+    window_size: usize,
+    max_windows: usize,
+    anomaly_threshold: f64,
+) -> EntropyReport {
+    let file_size = if source.is_available() {
+        source.total_len()
+    } else {
+        fallback_bytes.len() as u64
+    };
+    if !source.is_available() || source.is_explicit_range() {
+        let mut rep = analyze_entropy(
+            fallback_bytes,
+            base_offset,
+            window_size,
+            max_windows,
+            anomaly_threshold,
+        );
+        rep.file_size = file_size;
+        return rep;
+    }
+    stream_entropy_source(
+        source,
+        file_size,
+        base_offset,
+        window_size,
+        max_windows,
+        anomaly_threshold,
+        ENTROPY_STREAM_CAP_BYTES,
+    )
+}
+
+pub fn analyze_entropy_from_source_capped(
+    source: ByteSource<'_>,
+    fallback_bytes: &[u8],
+    base_offset: u64,
+    window_size: usize,
+    max_windows: usize,
+    anomaly_threshold: f64,
+    scan_cap_bytes: u64,
+) -> EntropyReport {
+    let file_size = if source.is_available() {
+        source.total_len()
+    } else {
+        fallback_bytes.len() as u64
+    };
+    if !source.is_available() || source.is_explicit_range() {
+        let mut rep = analyze_entropy(
+            fallback_bytes,
+            base_offset,
+            window_size,
+            max_windows,
+            anomaly_threshold,
+        );
+        rep.file_size = file_size;
+        return rep;
+    }
+    stream_entropy_source(
+        source,
+        file_size,
+        base_offset,
+        window_size,
+        max_windows,
+        anomaly_threshold,
+        scan_cap_bytes,
+    )
+}
+
+struct StreamEntropyCtx {
+    win_size: usize,
+    blocks_per_bucket: usize,
+    threshold: f64,
+    anchor_masks: [u16; BYTE_HISTOGRAM_LEN],
+    state: EntropyScanState,
+    windows: Vec<EntropyWindow>,
+    cur_bucket_idx: usize,
+    cur_bucket_best: Option<(u64, usize, f64)>,
+    total_blocks_seen: usize,
+    bytes_scanned: usize,
+    crypto_hits: Vec<CryptoHit>,
+    crypto_truncated: bool,
+    last_match_end_abs: u64,
+    crypto_carry: Vec<u8>,
+}
+
+impl StreamEntropyCtx {
+    fn feed_block(&mut self, abs_start: u64, slice: &[u8]) {
+        let blk_idx = self.total_blocks_seen;
+        self.total_blocks_seen = self.total_blocks_seen.saturating_add(1);
+        self.bytes_scanned = self.bytes_scanned.saturating_add(slice.len());
+        let h = block_entropy_and_accumulate(slice, &mut self.state.overall_counts);
+        let abs_end = abs_start.saturating_add(slice.len() as u64);
+        if h >= self.threshold {
+            self.state.high_blocks = self.state.high_blocks.saturating_add(1);
+            extend_or_open_anomaly(&mut self.state.open_anomaly, abs_start, abs_end, h);
+        } else {
+            flush_open_anomaly(&mut self.state);
+        }
+        let bucket = blk_idx / self.blocks_per_bucket;
+        if bucket != self.cur_bucket_idx {
+            self.flush_bucket();
+            self.cur_bucket_idx = bucket;
+        }
+        if self.cur_bucket_best.is_none_or(|(_, _, prev_h)| h > prev_h) {
+            self.cur_bucket_best = Some((abs_start, slice.len(), h));
+        }
+    }
+
+    fn flush_bucket(&mut self) {
+        if let Some((off, len, h)) = self.cur_bucket_best.take() {
+            self.windows.push(EntropyWindow {
+                offset: format!("0x{:x}", off),
+                len,
+                entropy: h,
+                flag: if h >= self.threshold { "high" } else { "normal" },
+            });
+        }
+    }
+
+    fn feed_crypto_chunk(&mut self, chunk_abs_start: u64, data: &[u8], is_final: bool) {
+        let carry_len = self.crypto_carry.len();
+        let buf_abs_start = chunk_abs_start.saturating_sub(carry_len as u64);
+        self.crypto_carry.extend_from_slice(data);
+        let holdback = if is_final { 0 } else { CRYPTO_MAX_SIG_LEN.saturating_sub(1) };
+        let scan_end = self.crypto_carry.len().saturating_sub(holdback);
+        scan_crypto_window(
+            &self.crypto_carry,
+            buf_abs_start,
+            scan_end,
+            &self.anchor_masks,
+            &mut self.last_match_end_abs,
+            &mut self.crypto_hits,
+            &mut self.crypto_truncated,
+        );
+        if is_final {
+            self.crypto_carry.clear();
+        } else if self.crypto_carry.len() > holdback {
+            let drain_to = self.crypto_carry.len().saturating_sub(holdback);
+            self.crypto_carry.drain(..drain_to);
+        }
+    }
+}
+
+fn scan_crypto_window(
+    buf: &[u8],
+    buf_abs_start: u64,
+    max_start_exclusive: usize,
+    anchor_masks: &[u16; BYTE_HISTOGRAM_LEN],
+    last_match_end_abs: &mut u64,
+    hits: &mut Vec<CryptoHit>,
+    truncated: &mut bool,
+) {
+    let mut i = 0usize;
+    while i < buf.len() {
+        let sig_mask = anchor_masks[buf[i] as usize];
+        if sig_mask == 0 {
+            i += 1;
+            continue;
+        }
+        let min_local = usize::try_from(last_match_end_abs.saturating_sub(buf_abs_start))
+            .unwrap_or(usize::MAX);
+        if let Some((name, kind, start, len)) = match_signature_mask_at(buf, i, sig_mask, min_local)
+        {
+            if start >= max_start_exclusive {
+                break;
+            }
+            let hit_abs = buf_abs_start.saturating_add(start as u64);
+            if hits.len() >= MAX_CRYPTO_HITS {
+                *truncated = true;
+                break;
+            }
+            hits.push(CryptoHit {
+                name,
+                kind,
+                offset: format!("0x{:x}", hit_abs),
+                matched_len: len,
+            });
+            *last_match_end_abs = hit_abs.saturating_add(len as u64);
+            i = start.saturating_add(len);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+impl StreamEntropyCtx {
+    fn new(
+        win_size: usize,
+        blocks_per_bucket: usize,
+        threshold: f64,
+        win_cap: usize,
+        chunk_len: usize,
+    ) -> Self {
+        Self {
+            win_size,
+            blocks_per_bucket,
+            threshold,
+            anchor_masks: build_anchor_bitmask_table(),
+            state: EntropyScanState::new(),
+            windows: Vec::with_capacity(win_cap),
+            cur_bucket_idx: 0,
+            cur_bucket_best: None,
+            total_blocks_seen: 0,
+            bytes_scanned: 0,
+            crypto_hits: Vec::new(),
+            crypto_truncated: false,
+            last_match_end_abs: 0,
+            crypto_carry: Vec::with_capacity(chunk_len.saturating_add(CRYPTO_MAX_SIG_LEN)),
+        }
+    }
+
+    fn into_report(mut self, base_offset: u64, file_size: u64, end_pos: u64) -> EntropyReport {
+        if !self.crypto_carry.is_empty() {
+            self.feed_crypto_chunk(end_pos, &[], true);
+        }
+        self.flush_bucket();
+        flush_open_anomaly(&mut self.state);
+        let overall = entropy_from_histogram(&self.state.overall_counts, self.bytes_scanned);
+        let classification = classify_entropy(overall, self.bytes_scanned);
+        EntropyReport {
+            slice_offset: format!("0x{:x}", base_offset),
+            slice_bytes: self.bytes_scanned,
+            file_size,
+            overall_entropy: overall,
+            classification,
+            window_size: self.win_size,
+            total_blocks_scanned: self.total_blocks_seen,
+            high_entropy_blocks: self.state.high_blocks,
+            anomalies_truncated: self.state.anomalies_truncated,
+            crypto_hits_truncated: self.crypto_truncated,
+            anomalies: self.state.anomalies,
+            windows: self.windows,
+            crypto_constants: self.crypto_hits,
+        }
+    }
+}
+
+fn read_up_to_entropy(source: ByteSource<'_>, mut offset: u64, dst: &mut [u8]) -> usize {
+    let mut filled = 0usize;
+    while filled < dst.len() {
+        match source.read_at(offset, &mut dst[filled..]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                filled = filled.saturating_add(n);
+                offset = offset.saturating_add(n as u64);
+            }
+        }
+    }
+    filled
+}
+
+fn stream_entropy_source(
+    source: ByteSource<'_>,
+    file_size: u64,
+    base_offset: u64,
+    window_size: usize,
+    max_windows: usize,
+    anomaly_threshold: f64,
+    scan_cap_bytes: u64,
+) -> EntropyReport {
+    let win_size = window_size.clamp(MIN_ENTROPY_WINDOW, MAX_ENTROPY_WINDOW);
+    let max_win = max_windows.clamp(1, MAX_ENTROPY_WINDOWS);
+    let threshold = if anomaly_threshold.is_finite() {
+        anomaly_threshold.clamp(0.0, MAX_ENTROPY_VALUE)
+    } else {
+        DEFAULT_ANOMALY_THRESHOLD
+    };
+    let planned_len = file_size
+        .saturating_sub(base_offset)
+        .min(scan_cap_bytes.min(ENTROPY_STREAM_CAP_BYTES));
+    if planned_len == 0 {
+        let mut rep = empty_entropy_report(base_offset, win_size, Vec::new(), false);
+        rep.file_size = file_size;
+        return rep;
+    }
+    let planned_blocks = usize::try_from(planned_len.div_ceil(win_size as u64)).unwrap_or(usize::MAX);
+    let blocks_per_bucket = planned_blocks.div_ceil(max_win).max(1);
+    let chunk_len = (ENTROPY_STREAM_TARGET_CHUNK / win_size).max(1) * win_size;
+    let mut buf = vec![0u8; chunk_len];
+    let mut ctx = StreamEntropyCtx::new(
+        win_size,
+        blocks_per_bucket,
+        threshold,
+        planned_blocks.min(max_win),
+        chunk_len,
+    );
+    let mut pos = base_offset;
+    let end_limit = base_offset.saturating_add(planned_len);
+    while pos < end_limit {
+        let want = usize::try_from(end_limit.saturating_sub(pos))
+            .unwrap_or(chunk_len)
+            .min(chunk_len);
+        let n = read_up_to_entropy(source, pos, &mut buf[..want]);
+        if n == 0 {
+            break;
+        }
+        let is_final = pos.saturating_add(n as u64) >= end_limit;
+        ctx.feed_crypto_chunk(pos, &buf[..n], is_final);
+        let mut rel = 0usize;
+        while rel < n {
+            let blk_end = rel.saturating_add(ctx.win_size).min(n);
+            ctx.feed_block(pos.saturating_add(rel as u64), &buf[rel..blk_end]);
+            rel = blk_end;
+        }
+        pos = pos.saturating_add(n as u64);
+    }
+    ctx.into_report(base_offset, file_size, pos)
 }
 
 /// O(N) bitmask-filtered anchor scan for known cryptographic tables and IV constants.

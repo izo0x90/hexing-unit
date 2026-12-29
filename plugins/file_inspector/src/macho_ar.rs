@@ -480,7 +480,7 @@ fn populate_macho_symbols(macho: &MachO<'_>, info: &mut ContainerInfo) {
     }
 }
 
-fn macho_cpu_name(cpu: u32) -> &'static str {
+pub(crate) fn macho_cpu_name(cpu: u32) -> &'static str {
     match cpu {
         cputype::CPU_TYPE_X86 => "x86",
         cputype::CPU_TYPE_X86_64 => "x86_64",
@@ -492,7 +492,7 @@ fn macho_cpu_name(cpu: u32) -> &'static str {
     }
 }
 
-fn macho_filetype_name(ft: u32) -> &'static str {
+pub(crate) fn macho_filetype_name(ft: u32) -> &'static str {
     match ft {
         mach_hdr::MH_OBJECT => "MH_OBJECT",
         mach_hdr::MH_EXECUTE => "MH_EXECUTE",
@@ -503,7 +503,7 @@ fn macho_filetype_name(ft: u32) -> &'static str {
     }
 }
 
-fn macho_perms(prot: u32) -> String {
+pub(crate) fn macho_perms(prot: u32) -> String {
     let mut s = String::with_capacity(PERMS_LEN);
     s.push(if (prot & MACHO_VM_PROT_READ) != 0 { 'R' } else { '-' });
     s.push(if (prot & MACHO_VM_PROT_WRITE) != 0 { 'W' } else { '-' });

@@ -229,15 +229,15 @@ pub struct PluginToolArgs {
     #[arg(value_name = "TOOL")]
     pub tool: String,
 
-    /// Target file to read bytes from
+    /// Target file to read bytes from (optional for stateless tools with slice_policy='none')
     #[arg(value_name = "FILE")]
-    pub file: PathBuf,
+    pub file: Option<PathBuf>,
 
     /// Starting byte offset (supports decimal, 0xHEX, KiB/MiB/KB/MB)
-    #[arg(short = 'o', long = "offset", value_name = "OFFSET", default_value = "0")]
-    pub offset: String,
+    #[arg(short = 'o', long = "offset", value_name = "OFFSET")]
+    pub offset: Option<String>,
 
-    /// Number of bytes to pass to the plugin (defaults to 1 MiB, capped at max_read_bytes)
+    /// Number of bytes to pass to the plugin (defaults to policy pre-read with ByteSource random access; capped at max_read_bytes)
     #[arg(short = 'l', long = "length", value_name = "SIZE")]
     pub length: Option<String>,
 
@@ -699,7 +699,16 @@ fn run_dump_plugin_view(
     };
 
     let data = read_bounded_slice(handle, offset, slice_len)?;
-    transformer.transform(&data, args.width.max(1), offset, offset, &[], None)?;
+    transformer.transform_bounded_with_source(
+        &data,
+        args.width.max(1),
+        usize::MAX,
+        offset,
+        offset,
+        &[],
+        None,
+        Some(handle),
+    )?;
     let rendered = transformer.get_agent_representation();
     write_structured_view_output(
         &args.file,
@@ -946,7 +955,7 @@ fn parse_cli_tool_args(
     Ok(ToolArgsMap::from_map(map))
 }
 
-/// Invokes a loaded C-ABI plugin tool on a bounded slice of `args.file`.
+/// Invokes a loaded C-ABI plugin tool on a bounded slice (or statelessly when `slice_policy == None`).
 pub fn run_plugin_tool_command(
     args: &PluginToolArgs,
     backing_config: &BackingConfig,
@@ -954,17 +963,66 @@ pub fn run_plugin_tool_command(
     configured_max_read_bytes: usize,
     out: &mut impl Write,
 ) -> Result<u8, CliError> {
-    let offset = parse_cli_offset("--offset", &args.offset)?;
-    let matched_spec = plugin_manager.all_plugin_tool_specs().into_iter().find(|sp| {
+    let Some(matched_spec) = plugin_manager.all_plugin_tool_specs().into_iter().find(|sp| {
         (sp.plugin_id == args.plugin_or_view || sp.view_id == args.plugin_or_view)
             && sp.tool_name == args.tool
-    });
-    let policy = matched_spec
-        .as_ref()
-        .map(|sp| sp.slice_policy)
-        .unwrap_or(crate::plugin_tools::PluginSlicePolicy::FileHead);
+    }) else {
+        return Err(CliError::usage(format!(
+            "plugin or view '{}' does not export tool '{}'",
+            args.plugin_or_view, args.tool
+        )));
+    };
+    let policy = matched_spec.slice_policy;
+    let tool_args = parse_cli_tool_args(args, Some(&matched_spec))?;
+
+    let result = if policy == crate::plugin_tools::PluginSlicePolicy::None {
+        if args.file.is_some() || args.offset.is_some() || args.length.is_some() {
+            return Err(CliError::usage(format!(
+                "stateless plugin tool '{}.{}' does not accept <FILE>, --offset, or --length",
+                args.plugin_or_view, args.tool
+            )));
+        }
+        plugin_manager
+            .invoke_plugin_tool_for_view_on_slice_with_source(
+                &args.plugin_or_view,
+                &args.tool,
+                &[],
+                0,
+                &tool_args,
+                None,
+                false,
+            )
+            .map_err(CliError::runtime)?
+    } else {
+        run_plugin_tool_on_file(args, policy, backing_config, plugin_manager, configured_max_read_bytes, &tool_args)?
+    };
+
+    write_plugin_tool_output(&result, args.format, out)?;
+    out.flush()?;
+    Ok(0)
+}
+
+fn run_plugin_tool_on_file(
+    args: &PluginToolArgs,
+    policy: crate::plugin_tools::PluginSlicePolicy,
+    backing_config: &BackingConfig,
+    plugin_manager: &PluginManager,
+    configured_max_read_bytes: usize,
+    tool_args: &ToolArgsMap,
+) -> Result<String, CliError> {
+    let Some(file_path) = args.file.as_deref() else {
+        return Err(CliError::usage(format!(
+            "plugin tool '{}.{}' requires a target <FILE> argument",
+            args.plugin_or_view, args.tool
+        )));
+    };
+    let offset = match args.offset.as_deref() {
+        Some(raw) => parse_cli_offset("--offset", raw)?,
+        None => 0,
+    };
     let (default_len, ceiling) =
         crate::plugin_tools::resolve_plugin_slice_bounds(configured_max_read_bytes, policy);
+    let explicit_range = args.length.is_some();
     let requested_len = match args.length.as_deref() {
         Some(raw) => {
             let parsed = parse_cli_offset("--length", raw)?;
@@ -976,10 +1034,14 @@ pub fn run_plugin_tool_command(
             }
             parsed as usize
         }
+        None if policy == crate::plugin_tools::PluginSlicePolicy::FileHead
+            && args.offset.is_none() =>
+        {
+            crate::plugin_tools::DEFAULT_SOURCE_FILE_HEAD_PRE_READ_BYTES.min(default_len)
+        }
         None => default_len,
     };
-    let tool_args = parse_cli_tool_args(args, matched_spec.as_ref())?;
-    let backing = FileBacking::open(&args.file, backing_config)?;
+    let backing = FileBacking::open(file_path, backing_config)?;
     let handle = backing.read_handle();
     let slice_len = handle
         .file_size()
@@ -987,19 +1049,17 @@ pub fn run_plugin_tool_command(
         .min(requested_len as u64) as usize;
     let data = read_bounded_slice(&handle, offset, slice_len)?;
 
-    let result = plugin_manager
-        .invoke_plugin_tool_for_view_on_slice(
+    plugin_manager
+        .invoke_plugin_tool_for_view_on_slice_with_source(
             &args.plugin_or_view,
             &args.tool,
             &data,
             offset,
-            &tool_args,
+            tool_args,
+            Some(&handle),
+            explicit_range,
         )
-        .map_err(CliError::runtime)?;
-
-    write_plugin_tool_output(&result, args.format, out)?;
-    out.flush()?;
-    Ok(0)
+        .map_err(CliError::runtime)
 }
 
 fn write_plugin_tool_output(

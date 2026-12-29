@@ -1,4 +1,5 @@
-//! Counted bytes/padding, ASCII/UTF-8, C-string, and UTF-16LE/BE field evaluators.
+//! Counted bytes/padding, ASCII/UTF-8, C-string, and UTF-16LE/BE field evaluators
+//! unified over `EvalCtx::read_window` (`ByteSource`-capable).
 
 use crate::eval::{EvalCtx, check_str_expect, emit_truncated, resolve_dynamic_count};
 use crate::format::{
@@ -29,17 +30,18 @@ pub(crate) fn eval_counted_bytes_field(
             return;
         }
     };
-    let avail = ctx.bytes.len().saturating_sub(start);
-    let truncated_tail = declared > avail;
-    let actual_span = declared.min(avail);
-    let end = start.saturating_add(actual_span);
+    let avail_u64 = ctx.avail_from(start);
+    let declared_u64 = declared as u64;
+    let truncated_tail = declared_u64 > avail_u64;
+    let actual_span = usize::try_from(declared_u64.min(avail_u64)).unwrap_or(usize::MAX);
+    let end = start.saturating_add(actual_span as u64);
 
     if ty == BaseType::Padding {
         ctx.cursor = end;
         if !truncated_tail {
-            ctx.advance_high_water(end);
+            ctx.advance_high_water(start, end);
         }
-        emit_padding_row(ctx, field, path, start, actual_span, declared, avail, truncated_tail);
+        emit_padding_row(ctx, field, path, start, actual_span, declared, avail_u64, truncated_tail);
         return;
     }
 
@@ -48,11 +50,35 @@ pub(crate) fn eval_counted_bytes_field(
     if !ctx.account_decoded(inspect_len) {
         return;
     }
+    let window = match ctx.read_window(start, inspect_len) {
+        Ok(buf) => buf,
+        Err(reason) => {
+            ctx.emit_error_row(path, start, &field.field_type, reason);
+            return;
+        }
+    };
+    let slice = window.as_ref();
     ctx.cursor = end;
     if !truncated_tail {
-        ctx.advance_high_water(end);
+        ctx.advance_high_water(start, end);
     }
-    let slice = &ctx.bytes[start..start + inspect_len];
+    emit_counted_data_row(ctx, field, ty, path, start, slice, actual_span, declared, avail_u64, capped, truncated_tail);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_counted_data_row(
+    ctx: &mut EvalCtx<'_>,
+    field: &FieldSpec,
+    ty: BaseType,
+    path: &str,
+    start: u64,
+    slice: &[u8],
+    actual_span: usize,
+    declared: usize,
+    avail_u64: u64,
+    capped: bool,
+    truncated_tail: bool,
+) {
     let value = match ty {
         BaseType::Bytes => format_bytes_value(slice, actual_span, field.display, field.trim_nul),
         BaseType::Ascii => format_ascii_str(slice, field.trim_nul),
@@ -60,7 +86,7 @@ pub(crate) fn eval_counted_bytes_field(
         _ => String::new(),
     };
     let (status, note) =
-        finalize_bytes_status(ctx, ty, slice, declared, avail, capped, truncated_tail, field);
+        finalize_bytes_status(ctx, ty, slice, declared, avail_u64, capped, truncated_tail, field);
     ctx.push_row(
         path.to_string(),
         start,
@@ -79,7 +105,7 @@ fn finalize_bytes_status(
     ty: BaseType,
     slice: &[u8],
     declared: usize,
-    avail: usize,
+    avail: u64,
     capped: bool,
     truncated_tail: bool,
     field: &FieldSpec,
@@ -170,10 +196,10 @@ fn emit_padding_row(
     ctx: &mut EvalCtx<'_>,
     field: &FieldSpec,
     path: &str,
-    start: usize,
+    start: u64,
     actual_span: usize,
     declared: usize,
-    avail: usize,
+    avail: u64,
     truncated_tail: bool,
 ) {
     let status = if truncated_tail { FieldStatus::Truncated } else { FieldStatus::Ok };
@@ -202,22 +228,34 @@ pub(crate) fn eval_cstr_field(ctx: &mut EvalCtx<'_>, field: &FieldSpec, path: &s
     }
     let start = ctx.cursor;
     let max_scan = field.max_len.unwrap_or(DEFAULT_CSTR_LEN).clamp(1, MAX_CSTR_LEN);
-    let avail = ctx.bytes.len().saturating_sub(start);
-    let scan_len = avail.min(max_scan);
-    let window = &ctx.bytes[start..start + scan_len];
+    let avail_u64 = ctx.avail_from(start);
+    let budget_cap = ctx.remaining_decode_budget().saturating_add(1);
+    let scan_len = usize::try_from(avail_u64)
+        .unwrap_or(max_scan)
+        .min(max_scan)
+        .min(budget_cap);
+    let window_cow = match ctx.read_window(start, scan_len) {
+        Ok(buf) => buf,
+        Err(reason) => {
+            ctx.emit_error_row(path, start, &field.field_type, reason);
+            return;
+        }
+    };
+    let window = window_cow.as_ref();
     let (str_bytes, consumed, terminated) = match window.iter().position(|&b| b == 0) {
         Some(pos) => (&window[..pos], pos + 1, true),
-        None => (window, scan_len, false),
+        None => (window, window.len(), false),
     };
     if !ctx.account_decoded(consumed) {
         return;
     }
-    ctx.cursor = start + consumed;
-    ctx.advance_high_water(ctx.cursor);
+    let end = start.saturating_add(consumed as u64);
+    ctx.cursor = end;
+    ctx.advance_high_water(start, end);
     let raw_val = String::from_utf8_lossy(str_bytes);
     let display_val = format_utf8_str(str_bytes, false);
     let (status, note) = if !terminated {
-        (FieldStatus::Unterminated, format!("no NUL within {}B", scan_len))
+        (FieldStatus::Unterminated, format!("no NUL within {}B", window.len()))
     } else {
         check_str_expect(ctx, raw_val.as_ref(), field.expect.as_deref())
     };
@@ -226,7 +264,7 @@ pub(crate) fn eval_cstr_field(ctx: &mut EvalCtx<'_>, field: &FieldSpec, path: &s
         start,
         consumed,
         &field.field_type,
-        format_hex_preview(&ctx.bytes[start..start + consumed], consumed),
+        format_hex_preview(&window[..consumed], consumed),
         display_val,
         status,
         note,
@@ -239,9 +277,9 @@ pub(crate) fn eval_utf16_field(ctx: &mut EvalCtx<'_>, field: &FieldSpec, ty: Bas
     }
     let start = ctx.cursor;
     let le = ty == BaseType::Utf16Le;
-    let avail = ctx.bytes.len().saturating_sub(start);
+    let avail_u64 = ctx.avail_from(start);
     if field.null_terminated {
-        eval_utf16_null_terminated(ctx, field, path, start, le, avail);
+        eval_utf16_null_terminated(ctx, field, path, start, le, avail_u64);
         return;
     }
     let declared_units = match resolve_dynamic_count(ctx, field) {
@@ -255,7 +293,7 @@ pub(crate) fn eval_utf16_field(ctx: &mut EvalCtx<'_>, field: &FieldSpec, ty: Bas
         emit_truncated(ctx, path, start, 0, &field.field_type, "utf16 byte length overflow");
         return;
     };
-    eval_utf16_counted_body(ctx, field, path, start, le, avail, declared_units, declared_bytes);
+    eval_utf16_counted_body(ctx, field, path, start, le, avail_u64, declared_units, declared_bytes);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -263,24 +301,32 @@ fn eval_utf16_counted_body(
     ctx: &mut EvalCtx<'_>,
     field: &FieldSpec,
     path: &str,
-    start: usize,
+    start: u64,
     le: bool,
-    avail: usize,
+    avail_u64: u64,
     declared_units: usize,
     declared_bytes: usize,
 ) {
     let capped = declared_units > MAX_UTF16_UNITS;
-    let truncated_tail = declared_bytes > avail;
-    let actual_span = declared_bytes.min(avail);
+    let truncated_tail = (declared_bytes as u64) > avail_u64;
+    let actual_span = usize::try_from((declared_bytes as u64).min(avail_u64)).unwrap_or(usize::MAX);
     let inspect_bytes = actual_span.min(MAX_UTF16_UNITS * UTF16_UNIT_BYTES);
     if !ctx.account_decoded(inspect_bytes) {
         return;
     }
-    ctx.cursor = start + actual_span;
+    let window = match ctx.read_window(start, inspect_bytes) {
+        Ok(buf) => buf,
+        Err(reason) => {
+            ctx.emit_error_row(path, start, &field.field_type, reason);
+            return;
+        }
+    };
+    let slice = window.as_ref();
+    let end = start.saturating_add(actual_span as u64);
+    ctx.cursor = end;
     if !truncated_tail {
-        ctx.advance_high_water(ctx.cursor);
+        ctx.advance_high_water(start, end);
     }
-    let slice = &ctx.bytes[start..start + inspect_bytes];
     let raw_str = decode_utf16_raw(slice, le, field.trim_nul);
     let display_str = clamp_display_text(&raw_str);
     let (status, note) = if truncated_tail {
@@ -290,7 +336,7 @@ fn eval_utf16_counted_body(
             FieldStatus::Truncated,
             format!(
                 "declared {} UTF-16 units ({}B), only {}B available",
-                declared_units, declared_bytes, avail
+                declared_units, declared_bytes, avail_u64
             ),
         )
     } else if capped {
@@ -323,42 +369,86 @@ fn eval_utf16_null_terminated(
     ctx: &mut EvalCtx<'_>,
     field: &FieldSpec,
     path: &str,
-    start: usize,
+    start: u64,
     le: bool,
-    avail: usize,
+    avail_u64: u64,
 ) {
     let max_units = field
         .max_len
         .unwrap_or(DEFAULT_UTF16_CSTR_UNITS)
         .clamp(1, MAX_UTF16_CSTR_UNITS);
-    let scan_units = (avail / UTF16_UNIT_BYTES).min(max_units);
+    let max_bytes = max_units.saturating_mul(UTF16_UNIT_BYTES);
+    let budget_cap = ctx.remaining_decode_budget().saturating_add(UTF16_UNIT_BYTES);
+    let probe_len = usize::try_from(avail_u64)
+        .unwrap_or(max_bytes)
+        .min(max_bytes)
+        .min(budget_cap);
+    let window_cow = match ctx.read_window(start, probe_len) {
+        Ok(buf) => buf,
+        Err(reason) => {
+            ctx.emit_error_row(path, start, &field.field_type, reason);
+            return;
+        }
+    };
+    let window = window_cow.as_ref();
+    let scan_units = (window.len() / UTF16_UNIT_BYTES).min(max_units);
     let nul_pos = (0..scan_units).find(|&i| {
-        let off = start + i * UTF16_UNIT_BYTES;
-        ctx.bytes[off] == 0 && ctx.bytes[off + 1] == 0
+        let off = i * UTF16_UNIT_BYTES;
+        window[off] == 0 && window[off + 1] == 0
     });
     let has_dangling_odd = nul_pos.is_none()
-        && avail < max_units * UTF16_UNIT_BYTES
-        && !avail.is_multiple_of(UTF16_UNIT_BYTES);
+        && window.len() < max_bytes
+        && !window.len().is_multiple_of(UTF16_UNIT_BYTES);
     let (text_len, consumed, terminated) = match nul_pos {
         Some(pos) => (pos * UTF16_UNIT_BYTES, (pos + 1) * UTF16_UNIT_BYTES, true),
-        None if has_dangling_odd => (avail, avail, false),
+        None if has_dangling_odd => (window.len(), window.len(), false),
         None => (scan_units * UTF16_UNIT_BYTES, scan_units * UTF16_UNIT_BYTES, false),
     };
     if !ctx.account_decoded(consumed) {
         return;
     }
-    ctx.cursor = start + consumed;
+    let end = start.saturating_add(consumed as u64);
+    ctx.cursor = end;
     if !has_dangling_odd {
-        ctx.advance_high_water(ctx.cursor);
+        ctx.advance_high_water(start, end);
     }
-    let raw_str = decode_utf16_raw(&ctx.bytes[start..start + text_len], le, false);
+    emit_utf16_nul_row(
+        ctx,
+        field,
+        path,
+        start,
+        window,
+        text_len,
+        consumed,
+        le,
+        has_dangling_odd,
+        terminated,
+        scan_units,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_utf16_nul_row(
+    ctx: &mut EvalCtx<'_>,
+    field: &FieldSpec,
+    path: &str,
+    start: u64,
+    window: &[u8],
+    text_len: usize,
+    consumed: usize,
+    le: bool,
+    has_dangling_odd: bool,
+    terminated: bool,
+    scan_units: usize,
+) {
+    let raw_str = decode_utf16_raw(&window[..text_len], le, false);
     let display_str = clamp_display_text(&raw_str);
     let (status, note) = if has_dangling_odd {
         ctx.truncated = true;
         ctx.parse_errors += 1;
         (
             FieldStatus::Truncated,
-            format!("no UTF-16 NUL and truncated odd trailing byte ({}B)", avail),
+            format!("no UTF-16 NUL and truncated odd trailing byte ({}B)", window.len()),
         )
     } else if !terminated {
         (FieldStatus::Unterminated, format!("no UTF-16 NUL within {} units", scan_units))
@@ -370,7 +460,7 @@ fn eval_utf16_null_terminated(
         start,
         consumed,
         &field.field_type,
-        format_hex_preview(&ctx.bytes[start..start + consumed], consumed),
+        format_hex_preview(&window[..consumed], consumed),
         display_str,
         status,
         note,

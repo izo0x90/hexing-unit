@@ -133,7 +133,8 @@ fn test_real_so_loading_five_pane_widths_and_schema_validation() {
         assert!(spec.mcp_input_schema.get("human_hint").is_none());
         assert!(spec.mcp_input_schema.get("agent_hint").is_none());
         let expected_policy = match spec.tool_name.as_str() {
-            "list_templates" | "validate_schema" => PluginSlicePolicy::Viewport,
+            "list_templates" => PluginSlicePolicy::Viewport,
+            "validate_schema" => PluginSlicePolicy::None,
             "apply_schema" => PluginSlicePolicy::CursorSlice,
             other => panic!("unexpected tool {}", other),
         };
@@ -194,8 +195,8 @@ fn test_cli_templates_inline_toml_and_dump_view() {
     let cli_args = CliPluginToolArgs {
         plugin_or_view: "plugin.struct_lens".to_string(),
         tool: "apply_schema".to_string(),
-        file: db_path.clone(),
-        offset: "0".to_string(),
+        file: Some(db_path.clone()),
+        offset: Some("0".to_string()),
         length: None,
         args: vec!["template=sqlite_header".to_string()],
         args_json: None,
@@ -235,8 +236,8 @@ fn test_cli_templates_inline_toml_and_dump_view() {
     let toml_args = CliPluginToolArgs {
         plugin_or_view: "plugin.struct_lens".to_string(),
         tool: "apply_schema".to_string(),
-        file: work_dir.join("sample.db"),
-        offset: "0x10".to_string(),
+        file: Some(work_dir.join("sample.db")),
+        offset: Some("0x10".to_string()),
         length: Some("8".to_string()),
         args: vec![],
         args_json: Some(

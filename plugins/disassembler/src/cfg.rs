@@ -25,8 +25,8 @@ use crate::decode::{DecodedInsn, InsnKind, MAX_DISASM_SLICE_BYTES, disassemble_w
 pub const DEFAULT_PROLOGUE_LIMIT: usize = 64;
 pub const MAX_PROLOGUE_LIMIT: usize = 256;
 pub const MAX_PROLOGUE_SCAN_BYTES: usize = 1024 * 1024;
-const MAX_PROLOGUE_VERIFY_ATTEMPTS: usize = 4096;
-const PROLOGUE_PREVIEW_BYTES: usize = 32;
+pub(crate) const MAX_PROLOGUE_VERIFY_ATTEMPTS: usize = 4096;
+pub(crate) const PROLOGUE_PREVIEW_BYTES: usize = 32;
 const PROLOGUE_PREVIEW_INSNS: usize = 2;
 
 pub const DEFAULT_CFG_BLOCKS: usize = 32;
@@ -34,7 +34,7 @@ pub const MAX_CFG_BLOCKS: usize = 64;
 const MAX_CFG_INSNS_PER_BLOCK: usize = 64;
 const MAX_CFG_TOTAL_INSNS: usize = 512;
 const HALFWORD_BYTES: usize = 2;
-const WORD_BYTES: usize = 4;
+pub(crate) const WORD_BYTES: usize = 4;
 
 /// Flat Pure-TOON serializable prologue hit.
 #[derive(Debug, Clone, Serialize)]
@@ -237,19 +237,21 @@ fn build_scan_ranges(
         });
         return ScanPlan { ranges: out, clipped, warning };
     }
+    let resolved_va =
+        base_va_override.or_else(|| detected.map_file_offset_to_va(slice_offset));
     ScanPlan {
         ranges: vec![ScanRange {
             name: "raw".to_string(),
             slice_start: 0,
             slice_end: capped_bytes.len(),
-            base_va: base_va_override,
+            base_va: resolved_va,
         }],
         clipped: false,
         warning: None,
     }
 }
 
-fn verify_prologue_preview(cs: &Capstone, window: &[u8], va: u64) -> Option<String> {
+pub(crate) fn verify_prologue_preview(cs: &Capstone, window: &[u8], va: u64) -> Option<String> {
     let insns = cs.disasm_count(window, va, PROLOGUE_PREVIEW_INSNS).ok()?;
     if insns.is_empty() {
         return None;
@@ -279,7 +281,7 @@ fn read_u32_endian(s: &[u8], le: bool) -> Option<u32> {
     Some(if le { u32::from_le_bytes(arr) } else { u32::from_be_bytes(arr) })
 }
 
-fn match_prologue_pattern(arch: ArchKind, slice: &[u8]) -> Option<(&'static str, bool)> {
+pub(crate) fn match_prologue_pattern(arch: ArchKind, slice: &[u8]) -> Option<(&'static str, bool)> {
     match arch {
         ArchKind::X86_64 => match_x86_64_prologue(slice),
         ArchKind::X86 | ArchKind::X86_16 => match_x86_32_prologue(slice),
@@ -953,7 +955,7 @@ fn format_insn_summary(insn: &DecodedInsn) -> String {
     }
 }
 
-fn append_cfg_warn(dst: &mut Option<String>, msg: &str) {
+pub(crate) fn append_cfg_warn(dst: &mut Option<String>, msg: &str) {
     match dst {
         Some(existing) if !existing.contains(msg) => {
             existing.push_str("; ");

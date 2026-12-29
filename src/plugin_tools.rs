@@ -14,7 +14,12 @@ use crate::config::{
     PaneMetadata, PaneWidth,
 };
 
+
+/// Lightweight initial slice pre-read for `FileHead` tools when C-ABI v3 `FFIByteSource`
+/// is attached and the caller did not specify an explicit `offset` or `length`.
 const VTABLE_FN_SLOT_COUNT: usize = 12;
+
+pub const DEFAULT_SOURCE_FILE_HEAD_PRE_READ_BYTES: usize = 64 * 1024;
 
 /// Strongly-typed JSON object argument map passed to C-ABI plugin tool invocations.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -81,6 +86,8 @@ pub enum PluginSlicePolicy {
     /// (`slice.offset == cursor_offset`), preventing viewport-start misalignment on
     /// instruction or struct decoders.
     CursorSlice,
+    /// Stateless tool requiring no open file or byte slice (e.g. schema validator / template list).
+    None,
 }
 
 impl PluginSlicePolicy {
@@ -89,6 +96,7 @@ impl PluginSlicePolicy {
             "viewport" => Some(Self::Viewport),
             "file_head" => Some(Self::FileHead),
             "cursor_slice" => Some(Self::CursorSlice),
+            "none" => Some(Self::None),
             _ => None,
         }
     }
@@ -137,7 +145,10 @@ fn strip_hint_fields(schema: &mut serde_json::Value) {
     }
 }
 
-fn build_mcp_input_schema(plugin_schema: &serde_json::Value) -> serde_json::Value {
+fn build_mcp_input_schema(
+    plugin_schema: &serde_json::Value,
+    policy: PluginSlicePolicy,
+) -> serde_json::Value {
     let mut merged = if plugin_schema.is_object() {
         plugin_schema.clone()
     } else {
@@ -151,7 +162,9 @@ fn build_mcp_input_schema(plugin_schema: &serde_json::Value) -> serde_json::Valu
     let props = obj
         .entry("properties".to_string())
         .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-    if let Some(props_obj) = props.as_object_mut() {
+    if policy != PluginSlicePolicy::None
+        && let Some(props_obj) = props.as_object_mut()
+    {
         props_obj.entry("slot_id".to_string()).or_insert_with(|| {
             serde_json::json!({
                 "type": ["string", "integer"],
@@ -220,7 +233,7 @@ fn parse_single_tool_spec(
         })
         .unwrap_or_default();
 
-    let mcp_input_schema = build_mcp_input_schema(&plugin_input_schema);
+    let mcp_input_schema = build_mcp_input_schema(&plugin_input_schema, slice_policy);
     Some(PluginToolSpec {
         plugin_id: plugin_id.to_string(),
         view_id: view_id.to_string(),
@@ -407,7 +420,16 @@ pub fn validate_plugin_tool_args(
             .map(|p| p.contains_key(routing_key))
             .unwrap_or(false);
         if !declared {
-            clean_map.remove(routing_key);
+            if spec.slice_policy == PluginSlicePolicy::None {
+                if clean_map.contains_key(routing_key) {
+                    return Err(format!(
+                        "stateless tool '{}' does not accept host routing argument '{}'",
+                        spec.tool_name, routing_key
+                    ));
+                }
+            } else {
+                clean_map.remove(routing_key);
+            }
         }
     }
 
@@ -477,7 +499,7 @@ pub fn validate_mcp_tool_schema(raw_schema: &str) -> crate::Result<()> {
                 .is_some();
             if !valid_policy {
                 return Err(crate::Error::InvalidOperation(format!(
-                    "Invalid plugin tool slice_policy {}: expected 'viewport', 'file_head', or 'cursor_slice'",
+                    "Invalid plugin tool slice_policy {}: expected 'viewport', 'file_head', 'cursor_slice', or 'none'",
                     policy_val
                 )));
             }
@@ -504,6 +526,7 @@ pub fn resolve_plugin_slice_bounds(
 ) -> (usize, usize) {
     let clamped_cfg = configured_max_read_bytes.clamp(1, HARD_MAX_MCP_READ_BYTES);
     match policy {
+        PluginSlicePolicy::None => (0, 0),
         PluginSlicePolicy::Viewport => (clamped_cfg, clamped_cfg),
         PluginSlicePolicy::CursorSlice => (DEFAULT_MCP_MAX_READ_BYTES.min(clamped_cfg), clamped_cfg),
         PluginSlicePolicy::FileHead => {
@@ -618,13 +641,27 @@ pub(crate) unsafe fn validate_and_read_vtable(raw_ptr: *const FFIPluginVTable) -
             HEXING_ABI_VERSION, abi_version
         )));
     }
-    let fn_words = raw_ptr.cast::<usize>();
-    for slot_idx in 1..=VTABLE_FN_SLOT_COUNT {
-        let word = unsafe { *fn_words.add(slot_idx) };
-        if word == 0 {
+    let fn_ptrs: [(*const usize, &str); VTABLE_FN_SLOT_COUNT] = unsafe {
+        [
+            (std::ptr::addr_of!((*raw_ptr).manifest).cast(), "manifest"),
+            (std::ptr::addr_of!((*raw_ptr).create).cast(), "create"),
+            (std::ptr::addr_of!((*raw_ptr).destroy).cast(), "destroy"),
+            (std::ptr::addr_of!((*raw_ptr).calculate_cols).cast(), "calculate_cols"),
+            (std::ptr::addr_of!((*raw_ptr).align_to_row_start).cast(), "align_to_row_start"),
+            (std::ptr::addr_of!((*raw_ptr).offset_to_local_coords).cast(), "offset_to_local_coords"),
+            (std::ptr::addr_of!((*raw_ptr).transform).cast(), "transform"),
+            (std::ptr::addr_of!((*raw_ptr).line_count).cast(), "line_count"),
+            (std::ptr::addr_of!((*raw_ptr).get_pane_line).cast(), "get_pane_line"),
+            (std::ptr::addr_of!((*raw_ptr).get_agent_representation).cast(), "get_agent_representation"),
+            (std::ptr::addr_of!((*raw_ptr).invoke_tool).cast(), "invoke_tool"),
+            (std::ptr::addr_of!((*raw_ptr).free_slice).cast(), "free_slice"),
+        ]
+    };
+    for (slot_ptr, name) in fn_ptrs {
+        if unsafe { slot_ptr.read() } == 0 {
             return Err(crate::Error::InvalidOperation(format!(
-                "VTable function pointer slot {} is NULL",
-                slot_idx
+                "VTable function pointer '{}' is NULL",
+                name
             )));
         }
     }
@@ -700,3 +737,55 @@ pub(crate) unsafe fn ffi_pane_to_pane_metadata(p: &FFIPaneMetadata) -> Option<Pa
         worst_case_chars_per_row: |cols| cols * crate::config::layout_consts::WORST_CASE_CHARS_PER_ROW_MULT,
     })
 }
+
+pub fn load_plugin_manifest(
+    path: &std::path::Path,
+) -> crate::Result<(crate::plugin::PluginDescriptor, crate::abi::FFIPluginVTable, std::sync::Arc<libloading::Library>)> {
+    let lib_raw = unsafe { libloading::Library::new(path) }.map_err(|e| {
+        crate::Error::InvalidOperation(format!("Failed to load library {:?}: {}", path, e))
+    })?;
+    let lib = std::sync::Arc::new(lib_raw);
+
+    let vtable_symbol: libloading::Symbol<*const crate::abi::FFIPluginVTable> = unsafe {
+        lib.get(b"HEXING_PLUGIN_VTABLE\0").map_err(|e| {
+            crate::Error::InvalidOperation(format!("VTable symbol not found in {:?}: {}", path, e))
+        })?
+    };
+
+    let vtable = unsafe { validate_and_read_vtable(*vtable_symbol) }?;
+
+    let mut manifest = crate::abi::FFIPluginManifest {
+        plugin_id: crate::abi::FFISlice::empty(),
+        plugin_name: crate::abi::FFISlice::empty(),
+        plugin_description: crate::abi::FFISlice::empty(),
+        panes_ptr: std::ptr::null(),
+        panes_len: 0,
+        mcp_tool_json_schema: crate::abi::FFISlice::empty(),
+    };
+
+    let status = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (vtable.manifest)(&mut manifest) }))
+        .unwrap_or(crate::abi::FFIStatus::PANIC);
+
+    if status != crate::abi::FFIStatus::OK {
+        return Err(crate::Error::InvalidOperation(format!(
+            "Manifest function failed with status {:?}",
+            status
+        )));
+    }
+
+    let (id, name, description, schema) = unsafe { extract_manifest_metadata(&manifest) }?;
+    let panes = unsafe { extract_manifest_panes(&manifest) }?;
+
+    let descriptor = crate::plugin::PluginDescriptor {
+        id,
+        name,
+        description,
+        file_path: path.to_path_buf(),
+        mcp_tool_json_schema: schema,
+        panes,
+        is_builtin: false,
+    };
+
+    Ok((descriptor, vtable, lib))
+}
+

@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use hexing_unit::abi::{
-    FFIMatchRange, FFIPluginManifest, FFIPluginVTable, FFISlice, FFIStatus, HEXING_ABI_VERSION,
+    FFIByteSource, FFIMatchRange, FFIPluginManifest, FFIPluginVTable, FFISlice, FFIStatus, HEXING_ABI_VERSION,
 };
 use hexing_unit::buffered_file::GrepMatch;
 use hexing_unit::config::{PaneKind, PaneMetadata, PaneWidth, Theme};
@@ -118,7 +118,16 @@ fn make_mock_plugin_transformer() -> (PluginTransformer, Box<u32>) {
         _: *const FFIMatchRange,
         _: u64,
         _: i64,
+        source: *const FFIByteSource,
     ) -> FFIStatus {
+        if !source.is_null() {
+            let src = unsafe { &*source };
+            if let Some(read_at) = src.read_at {
+                let mut stack_buf = [0u8; 64];
+                let mut out_read = 0u64;
+                let _ = unsafe { read_at(src.ctx, 0, stack_buf.as_mut_ptr(), 64, &mut out_read) };
+            }
+        }
         FFIStatus::OK
     }
     unsafe extern "C" fn mock_line_count(_: *const c_void, out: *mut u64) -> FFIStatus {
@@ -157,6 +166,7 @@ fn make_mock_plugin_transformer() -> (PluginTransformer, Box<u32>) {
         _: FFISlice,
         _: FFISlice,
         _: *mut FFISlice,
+        _: *const FFIByteSource,
     ) -> FFIStatus {
         FFIStatus::OK
     }
@@ -259,14 +269,18 @@ fn test_steady_state_zero_allocations_dynamic() {
         &sample_matches,
         Some(0),
     );
-    let _ = ViewTransformer::transform(
+    let backing_handle =
+        hexing_unit::backing::BackingReadHandle::from_shared_bytes(Arc::new(max_payload.clone()));
+    let _ = ViewTransformer::transform_bounded_with_source(
         &mut plugin_transformer,
         &max_payload,
+        64,
         64,
         0,
         100,
         &sample_matches,
         Some(0),
+        Some(&backing_handle),
     );
 
     // Pre-allocate caller scratch vector buffer to worst-case capacity
@@ -360,15 +374,17 @@ fn test_steady_state_zero_allocations_dynamic() {
                 }
             }
 
-            // Dynamic transformation + span extraction pass for C-ABI PluginTransformer
-            let _ = ViewTransformer::transform(
+            // Dynamic transformation + span extraction pass for C-ABI PluginTransformer (with real ByteSource!)
+            let _ = ViewTransformer::transform_bounded_with_source(
                 &mut plugin_transformer,
                 &max_payload[0..1024],
                 cols,
+                64,
                 offset,
                 cursor,
                 active_matches,
                 active_match,
+                Some(&backing_handle),
             );
             let _ = plugin_transformer.id();
             let _ = plugin_transformer.get_agent_representation();

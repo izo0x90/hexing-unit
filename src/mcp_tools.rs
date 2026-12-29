@@ -440,37 +440,38 @@ impl McpServer {
             .find(|s| canonical_mcp_plugin_tool_name(s) == tool_name)
             .ok_or_else(|| McpError::UnknownTool(tool_name.to_string()))?;
 
-        let slot_id = parse_optional_slot_id(&args)?;
-        let explicit_offset = if crate::plugin_tools::plugin_declares_property(&spec, "offset") {
-            None
-        } else {
-            parse_optional_offset_or_size(&args, "offset")?
-        };
-        let explicit_len = if crate::plugin_tools::plugin_declares_property(&spec, "length") {
-            None
-        } else {
-            parse_optional_offset_or_size(&args, "length")?
-        };
+        let (slot_id, explicit_offset, explicit_len) =
+            parse_host_plugin_routing_args(&spec, &args)?;
         let raw_tool_args =
             PluginToolArgs::from_json_value(&args).map_err(McpError::InvalidArgs)?;
         let validated_args = crate::plugin_tools::validate_plugin_tool_args(&spec, &raw_tool_args)
             .map_err(McpError::InvalidArgs)?;
 
-        let (bytes_owned, effective_offset) = self.read_bytes_for_plugin_tool(
-            slot_id,
-            explicit_offset,
-            explicit_len,
-            spec.slice_policy,
-        )?;
+        let (bytes_owned, effective_offset, source, explicit_range) =
+            if spec.slice_policy == PluginSlicePolicy::None {
+                (Vec::new(), 0, None, false)
+            } else {
+                let (bytes, off) = self.read_bytes_for_plugin_tool(
+                    slot_id,
+                    explicit_offset,
+                    explicit_len,
+                    spec.slice_policy,
+                    true,
+                )?;
+                let source = self.resolve_plugin_read_handle(slot_id)?;
+                (bytes, off, source, explicit_len.is_some())
+            };
 
         let output = self
             .plugin_manager
-            .invoke_plugin_tool_for_view_on_slice(
+            .invoke_plugin_tool_for_view_on_slice_with_source(
                 &spec.plugin_id,
                 &spec.tool_name,
                 &bytes_owned,
                 effective_offset,
                 &validated_args,
+                source.as_ref(),
+                explicit_range,
             )
             .map_err(McpError::ExecutionFailed)?;
 
@@ -526,12 +527,28 @@ impl McpServer {
         Ok((slice.bytes, slice.offset))
     }
 
+    fn resolve_plugin_read_handle(
+        &self,
+        slot_id: Option<crate::slots::SlotId>,
+    ) -> Result<Option<crate::backing::BackingReadHandle>, McpError> {
+        if let Some(sid) = slot_id {
+            let slot = self
+                .engine
+                .slots
+                .resolve_target(Some(sid))
+                .map_err(|e| McpError::ExecutionFailed(e.to_string()))?;
+            return Ok(Some(slot.read_handle()));
+        }
+        Ok(self.engine.slots.focus_slot_ref().map(|s| s.read_handle()))
+    }
+
     fn read_bytes_for_plugin_tool(
         &mut self,
         slot_id: Option<crate::slots::SlotId>,
         explicit_offset: Option<u64>,
         explicit_len: Option<u64>,
         policy: PluginSlicePolicy,
+        has_source: bool,
     ) -> Result<(Vec<u8>, u64), McpError> {
         let (policy_default_len, ceiling) =
             crate::plugin_tools::resolve_plugin_slice_bounds(self.mcp_config.max_read_bytes, policy);
@@ -555,36 +572,76 @@ impl McpServer {
             let offset = explicit_offset.unwrap_or(0);
             let default_len = match policy {
                 PluginSlicePolicy::Viewport => self.mcp_config.default_read_bytes.min(ceiling),
-                PluginSlicePolicy::FileHead | PluginSlicePolicy::CursorSlice => policy_default_len,
+                PluginSlicePolicy::FileHead
+                | PluginSlicePolicy::CursorSlice
+                | PluginSlicePolicy::None => policy_default_len,
             };
             return self.read_bounded_plugin_slice(slot_id, offset, explicit_len, default_len, ceiling);
         }
 
         if policy == PluginSlicePolicy::FileHead {
-            return self.read_file_head_for_plugin_tool(slot_id, policy_default_len, ceiling);
+            let head_len = if has_source {
+                crate::plugin_tools::DEFAULT_SOURCE_FILE_HEAD_PRE_READ_BYTES.min(policy_default_len)
+            } else {
+                policy_default_len
+            };
+            return self.read_file_head_for_plugin_tool(slot_id, head_len, ceiling);
         }
 
+        self.read_viewport_for_plugin_tool(slot_id)
+    }
+
+    fn read_viewport_for_plugin_tool(
+        &mut self,
+        slot_id: Option<crate::slots::SlotId>,
+    ) -> Result<(Vec<u8>, u64), McpError> {
         let cols = self.mcp_config.default_viewport_cols.max(1);
         let rows = self.mcp_config.default_viewport_rows.max(1);
         self.engine
             .prepare_slot_for_plugin_read(slot_id, cols, rows)
             .map_err(|e| McpError::ExecutionFailed(e.to_string()))?;
-        if let Some(sid) = slot_id {
-            let slot = self
-                .engine
+        let slot = if let Some(sid) = slot_id {
+            self.engine
                 .slots
                 .resolve_target(Some(sid))
-                .map_err(|e| McpError::ExecutionFailed(e.to_string()))?;
-            return Ok((slot.active_viewport_bytes().to_vec(), slot.cursor_offset));
-        }
-        let bytes = self
-            .engine
-            .slots
-            .focus_slot_ref()
-            .map(|s| s.active_viewport_bytes().to_vec())
-            .unwrap_or_default();
-        Ok((bytes, self.engine.cursor_offset))
+                .map_err(|e| McpError::ExecutionFailed(e.to_string()))?
+        } else {
+            let Some(focus) = self.engine.slots.focus_slot_ref() else {
+                return Ok((Vec::new(), 0));
+            };
+            focus
+        };
+        Ok((
+            slot.active_viewport_bytes().to_vec(),
+            slot.view.viewport_start_offset(),
+        ))
     }
+}
+
+type HostPluginRoutingArgs = (Option<crate::slots::SlotId>, Option<u64>, Option<u64>);
+
+fn parse_host_plugin_routing_args(
+    spec: &crate::plugin_tools::PluginToolSpec,
+    args: &serde_json::Value,
+) -> Result<HostPluginRoutingArgs, McpError> {
+    let slot_id = if spec.slice_policy == PluginSlicePolicy::None
+        || crate::plugin_tools::plugin_declares_property(spec, "slot_id")
+    {
+        None
+    } else {
+        parse_optional_slot_id(args)?
+    };
+    let explicit_offset = if crate::plugin_tools::plugin_declares_property(spec, "offset") {
+        None
+    } else {
+        parse_optional_offset_or_size(args, "offset")?
+    };
+    let explicit_len = if crate::plugin_tools::plugin_declares_property(spec, "length") {
+        None
+    } else {
+        parse_optional_offset_or_size(args, "length")?
+    };
+    Ok((slot_id, explicit_offset, explicit_len))
 }
 
 fn history_entry_to_dto(e: crate::search_context::SearchHistoryEntry) -> SearchHistoryRowDto {

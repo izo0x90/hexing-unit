@@ -146,22 +146,42 @@ impl<'de> Deserialize<'de> for IntLit {
     }
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+
+fn is_default_display(v: &DisplayFormat) -> bool {
+    *v == DisplayFormat::Auto
+}
+
+fn is_default_offset_base(v: &OffsetBase) -> bool {
+    *v == OffsetBase::SliceStart
+}
+
 /// Top-level declarative binary struct schema.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct StructSchema {
     pub name: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(default)]
     pub endian: Endian,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub magic: Option<MagicSpec>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub enums: BTreeMap<String, BTreeMap<String, String>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub bitflags: BTreeMap<String, BTreeMap<String, String>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub structs: BTreeMap<String, Vec<FieldSpec>>,
     pub fields: Vec<FieldSpec>,
 }
@@ -170,7 +190,7 @@ pub struct StructSchema {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MagicSpec {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub offset: u64,
     pub hex: String,
 }
@@ -192,6 +212,7 @@ pub enum OffsetBase {
     SliceStart,
     StructStart,
     Here,
+    FileStart,
 }
 
 /// Structured dynamic offset jump object.
@@ -199,9 +220,9 @@ pub enum OffsetBase {
 #[serde(deny_unknown_fields)]
 pub struct OffsetFromField {
     pub from_field: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub add: i64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default_offset_base")]
     pub base: OffsetBase,
 }
 
@@ -482,51 +503,51 @@ impl BaseType {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct FieldSpec {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
     #[serde(rename = "type")]
     pub field_type: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endian: Option<Endian>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endian_switch: Option<EndianSwitch>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub count: Option<usize>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub count_field: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub repeat_until_eof: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_len: Option<usize>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub null_terminated: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub trim_nul: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub struct_ref: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fields: Option<Vec<FieldSpec>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub element: Option<Box<FieldSpec>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub element_type: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offset: Option<OffsetSpec>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub restore_cursor: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when: Option<WhenSpec>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enum_ref: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enum_values: Option<BTreeMap<String, String>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flags_ref: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flag_bits: Option<BTreeMap<String, String>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default_display")]
     pub display: DisplayFormat,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expect: Option<String>,
 }
 

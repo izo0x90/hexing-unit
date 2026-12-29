@@ -218,8 +218,8 @@ fn test_cli_rejects_routing_args_and_dump_honors_max_read_bytes() {
     let bad_cli_args = CliPluginToolArgs {
         plugin_or_view: "plugin.disassembler".to_string(),
         tool: "disasm_at".to_string(),
-        file: pe_path.clone(),
-        offset: "0".to_string(),
+        file: Some(pe_path.clone()),
+        offset: Some("0".to_string()),
         length: None,
         args: vec!["offset=0x203".to_string()],
         args_json: None,
