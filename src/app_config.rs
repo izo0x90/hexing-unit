@@ -343,6 +343,39 @@ impl AppConfig {
         dirs
     }
 
+    /// Resolves bundled plugin directories relative to the executable path:
+    /// 1. `<exe_dir>/plugins` (unpacked release tarball or portable bundle)
+    /// 2. `<prefix>/lib/hexing-unit/plugins` (FHS/Homebrew prefix layout where `<exe_dir>` is `<prefix>/bin`)
+    pub fn exe_relative_plugin_dirs(exe_path: Option<&Path>) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        let Some(exe_dir) = exe_path.and_then(Path::parent) else {
+            return dirs;
+        };
+        if exe_dir.as_os_str().is_empty() {
+            return dirs;
+        }
+        dirs.push(exe_dir.join("plugins"));
+        if let Some(prefix) = exe_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+            dirs.push(prefix.join("lib").join("hexing-unit").join("plugins"));
+        }
+        dirs
+    }
+
+    /// Resolves all auto-discovered plugin directories in precedence order:
+    /// user XDG dirs first, followed by executable-relative bundled dirs.
+    pub fn default_plugin_dirs_with_env_and_exe(
+        env_fn: &impl Fn(&str) -> Option<String>,
+        exe_path: Option<&Path>,
+    ) -> Vec<PathBuf> {
+        let mut dirs = Self::default_plugin_dirs_with_env(env_fn);
+        for dir in Self::exe_relative_plugin_dirs(exe_path) {
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+        dirs
+    }
+
     /// Loads effective `AppConfig` by layering:
     /// `embedded default_config.toml < XDG/explicit config file < CLI overrides`.
     ///
@@ -353,9 +386,20 @@ impl AppConfig {
         overrides: &CliConfigOverrides,
         env_fn: impl Fn(&str) -> Option<String>,
     ) -> Result<(Self, Option<PathBuf>), ConfigError> {
+        Self::load_with_env_and_exe(explicit_path, overrides, env_fn, None)
+    }
+
+    /// Loads effective `AppConfig` with injected environment lookup and executable path
+    /// (for deterministic testing of exe-relative bundled plugin discovery).
+    pub fn load_with_env_and_exe(
+        explicit_path: Option<&Path>,
+        overrides: &CliConfigOverrides,
+        env_fn: impl Fn(&str) -> Option<String>,
+        exe_path: Option<&Path>,
+    ) -> Result<(Self, Option<PathBuf>), ConfigError> {
         let mut cfg = Self::from_default_toml()?;
         let source_path = cfg.apply_file_overlay(explicit_path, &env_fn)?;
-        cfg.apply_cli_overrides(overrides, &env_fn);
+        cfg.apply_cli_overrides(overrides, &env_fn, exe_path);
         cfg.validate_bounds()?;
         cfg.validate_assets()?;
         Ok((cfg, source_path))
@@ -394,6 +438,7 @@ impl AppConfig {
         &mut self,
         overrides: &CliConfigOverrides,
         env_fn: &impl Fn(&str) -> Option<String>,
+        exe_path: Option<&Path>,
     ) {
         if let Some(ref p) = overrides.theme_path {
             self.theme_path = Some(p.clone());
@@ -419,39 +464,55 @@ impl AppConfig {
         if let Some(gitignore) = overrides.respect_gitignore {
             self.workspace.respect_gitignore = gitignore;
         }
-        self.apply_plugin_overrides(overrides, env_fn);
+        self.apply_plugin_overrides(overrides, env_fn, exe_path);
     }
 
     fn apply_plugin_overrides(
         &mut self,
         overrides: &CliConfigOverrides,
         env_fn: &impl Fn(&str) -> Option<String>,
+        exe_path: Option<&Path>,
     ) {
         if overrides.no_plugins {
             self.plugins.auto_discover = false;
             self.plugins.plugin_dirs.clear();
             return;
         }
+        let existing_dirs = std::mem::take(&mut self.plugins.plugin_dirs);
+        let mut merged = Vec::new();
+        for dir in &overrides.extra_plugin_dirs {
+            if !merged.contains(dir) {
+                merged.push(dir.clone());
+            }
+        }
+        for dir in existing_dirs {
+            if !merged.contains(&dir) {
+                merged.push(dir);
+            }
+        }
         if self.plugins.auto_discover {
-            for dir in Self::default_plugin_dirs_with_env(env_fn) {
-                if !self.plugins.plugin_dirs.contains(&dir) {
-                    self.plugins.plugin_dirs.push(dir);
+            for dir in Self::default_plugin_dirs_with_env_and_exe(env_fn, exe_path) {
+                if !merged.contains(&dir) {
+                    merged.push(dir);
                 }
             }
         }
-        for dir in &overrides.extra_plugin_dirs {
-            if !self.plugins.plugin_dirs.contains(dir) {
-                self.plugins.plugin_dirs.push(dir.clone());
-            }
-        }
+        self.plugins.plugin_dirs = merged;
     }
 
-    /// Top-level convenience wrapper using `std::env::var` at the `main.rs` boundary only.
+    /// Top-level convenience wrapper using `std::env::var` and `std::env::current_exe`
+    /// at the `main.rs` boundary only.
     pub fn load(
         explicit_path: Option<&Path>,
         overrides: &CliConfigOverrides,
     ) -> Result<(Self, Option<PathBuf>), ConfigError> {
-        Self::load_with_env(explicit_path, overrides, |k| std::env::var(k).ok())
+        let exe_path = std::env::current_exe().ok();
+        Self::load_with_env_and_exe(
+            explicit_path,
+            overrides,
+            |k| std::env::var(k).ok(),
+            exe_path.as_deref(),
+        )
     }
 
     pub fn load_theme(&self) -> Result<Theme, ConfigError> {
@@ -864,5 +925,69 @@ mod tests {
         assert_eq!(cfg.mcp.max_list_files, 42);
         assert_eq!(src.as_deref(), Some(cfg_file.as_path()));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exe_relative_plugin_dirs_resolves_portable_and_prefix_layouts() {
+        assert!(AppConfig::exe_relative_plugin_dirs(None).is_empty());
+
+        let prefix_dirs =
+            AppConfig::exe_relative_plugin_dirs(Some(Path::new("/usr/local/bin/hexing-unit")));
+        assert_eq!(
+            prefix_dirs,
+            vec![
+                PathBuf::from("/usr/local/bin/plugins"),
+                PathBuf::from("/usr/local/lib/hexing-unit/plugins"),
+            ]
+        );
+
+        let portable_dirs =
+            AppConfig::exe_relative_plugin_dirs(Some(Path::new("./hexing-unit")));
+        assert_eq!(portable_dirs, vec![PathBuf::from("./plugins")]);
+    }
+
+    #[test]
+    fn plugin_dir_precedence_prefers_cli_then_xdg_then_exe_relative() {
+        let cli_dir = PathBuf::from("/custom/cli/plugins");
+        let overrides = CliConfigOverrides {
+            extra_plugin_dirs: vec![cli_dir.clone()],
+            ..CliConfigOverrides::default()
+        };
+        let (cfg, _) = AppConfig::load_with_env_and_exe(
+            None,
+            &overrides,
+            |k| match k {
+                "XDG_CONFIG_HOME" => Some("/home/tester/.config".to_string()),
+                "XDG_DATA_HOME" => Some("/home/tester/.local/share".to_string()),
+                _ => None,
+            },
+            Some(Path::new("/opt/hexing/bin/hexing-unit")),
+        )
+        .expect("load with env and exe");
+
+        assert_eq!(
+            cfg.plugins.plugin_dirs,
+            vec![
+                cli_dir,
+                PathBuf::from("/home/tester/.config/hexing-unit/plugins"),
+                PathBuf::from("/home/tester/.local/share/hexing-unit/plugins"),
+                PathBuf::from("/opt/hexing/bin/plugins"),
+                PathBuf::from("/opt/hexing/lib/hexing-unit/plugins"),
+            ]
+        );
+
+        let no_plugins = CliConfigOverrides {
+            no_plugins: true,
+            ..overrides
+        };
+        let (disabled_cfg, _) = AppConfig::load_with_env_and_exe(
+            None,
+            &no_plugins,
+            |_| Some("/home/tester".to_string()),
+            Some(Path::new("/opt/hexing/bin/hexing-unit")),
+        )
+        .expect("load with no_plugins");
+        assert!(!disabled_cfg.plugins.auto_discover);
+        assert!(disabled_cfg.plugins.plugin_dirs.is_empty());
     }
 }

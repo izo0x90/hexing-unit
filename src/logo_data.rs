@@ -3427,8 +3427,8 @@ pub static LOGO_CELLS: [[LogoCell; LOGO_WIDTH]; LOGO_HEIGHT] = [
             bg: None,
         },
         LogoCell {
-            symbol: "▀",
-            fg: Some((108, 127, 152)),
+            symbol: " ",
+            fg: None,
             bg: None,
         },
         LogoCell {
@@ -3909,9 +3909,9 @@ pub static LOGO_CELLS: [[LogoCell; LOGO_WIDTH]; LOGO_HEIGHT] = [
             bg: None,
         },
         LogoCell {
-            symbol: "▀",
-            fg: Some((89, 104, 125)),
-            bg: Some((72, 88, 110)),
+            symbol: " ",
+            fg: None,
+            bg: None,
         },
         LogoCell {
             symbol: "▀",
@@ -4391,9 +4391,9 @@ pub static LOGO_CELLS: [[LogoCell; LOGO_WIDTH]; LOGO_HEIGHT] = [
             bg: None,
         },
         LogoCell {
-            symbol: "▀",
-            fg: Some((63, 81, 105)),
-            bg: Some((58, 77, 102)),
+            symbol: " ",
+            fg: None,
+            bg: None,
         },
         LogoCell {
             symbol: "▀",
@@ -4873,9 +4873,9 @@ pub static LOGO_CELLS: [[LogoCell; LOGO_WIDTH]; LOGO_HEIGHT] = [
             bg: None,
         },
         LogoCell {
-            symbol: "▀",
-            fg: Some((55, 74, 103)),
-            bg: Some((51, 73, 102)),
+            symbol: " ",
+            fg: None,
+            bg: None,
         },
         LogoCell {
             symbol: "▀",
@@ -5355,9 +5355,9 @@ pub static LOGO_CELLS: [[LogoCell; LOGO_WIDTH]; LOGO_HEIGHT] = [
             bg: None,
         },
         LogoCell {
-            symbol: "▀",
-            fg: Some((46, 69, 99)),
-            bg: Some((42, 66, 97)),
+            symbol: " ",
+            fg: None,
+            bg: None,
         },
         LogoCell {
             symbol: "▀",
@@ -5837,9 +5837,9 @@ pub static LOGO_CELLS: [[LogoCell; LOGO_WIDTH]; LOGO_HEIGHT] = [
             bg: None,
         },
         LogoCell {
-            symbol: "▀",
-            fg: Some((40, 66, 98)),
-            bg: Some((36, 62, 95)),
+            symbol: " ",
+            fg: None,
+            bg: None,
         },
         LogoCell {
             symbol: "▀",
@@ -6319,9 +6319,9 @@ pub static LOGO_CELLS: [[LogoCell; LOGO_WIDTH]; LOGO_HEIGHT] = [
             bg: None,
         },
         LogoCell {
-            symbol: "▀",
-            fg: Some((32, 60, 94)),
-            bg: Some((30, 58, 95)),
+            symbol: " ",
+            fg: None,
+            bg: None,
         },
         LogoCell {
             symbol: "▀",
@@ -6801,9 +6801,9 @@ pub static LOGO_CELLS: [[LogoCell; LOGO_WIDTH]; LOGO_HEIGHT] = [
             bg: None,
         },
         LogoCell {
-            symbol: "▀",
-            fg: Some((26, 56, 93)),
-            bg: Some((23, 54, 93)),
+            symbol: " ",
+            fg: None,
+            bg: None,
         },
         LogoCell {
             symbol: "▀",
@@ -7283,9 +7283,9 @@ pub static LOGO_CELLS: [[LogoCell; LOGO_WIDTH]; LOGO_HEIGHT] = [
             bg: None,
         },
         LogoCell {
-            symbol: "▀",
-            fg: Some((21, 52, 94)),
-            bg: Some((18, 50, 92)),
+            symbol: " ",
+            fg: None,
+            bg: None,
         },
         LogoCell {
             symbol: "▀",
@@ -7765,9 +7765,9 @@ pub static LOGO_CELLS: [[LogoCell; LOGO_WIDTH]; LOGO_HEIGHT] = [
             bg: None,
         },
         LogoCell {
-            symbol: "▀",
-            fg: Some((16, 49, 91)),
-            bg: Some((14, 48, 92)),
+            symbol: " ",
+            fg: None,
+            bg: None,
         },
         LogoCell {
             symbol: "▀",
@@ -8247,9 +8247,9 @@ pub static LOGO_CELLS: [[LogoCell; LOGO_WIDTH]; LOGO_HEIGHT] = [
             bg: None,
         },
         LogoCell {
-            symbol: "▀",
-            fg: Some((11, 46, 91)),
-            bg: Some((9, 44, 90)),
+            symbol: " ",
+            fg: None,
+            bg: None,
         },
         LogoCell {
             symbol: "▀",
@@ -8729,9 +8729,9 @@ pub static LOGO_CELLS: [[LogoCell; LOGO_WIDTH]; LOGO_HEIGHT] = [
             bg: None,
         },
         LogoCell {
-            symbol: "▀",
-            fg: Some((7, 43, 89)),
-            bg: Some((5, 42, 90)),
+            symbol: " ",
+            fg: None,
+            bg: None,
         },
         LogoCell {
             symbol: "▀",
@@ -9211,9 +9211,9 @@ pub static LOGO_CELLS: [[LogoCell; LOGO_WIDTH]; LOGO_HEIGHT] = [
             bg: None,
         },
         LogoCell {
-            symbol: "▀",
-            fg: Some((5, 42, 90)),
-            bg: Some((5, 43, 93)),
+            symbol: " ",
+            fg: None,
+            bg: None,
         },
         LogoCell {
             symbol: "▀",
@@ -9693,8 +9693,8 @@ pub static LOGO_CELLS: [[LogoCell; LOGO_WIDTH]; LOGO_HEIGHT] = [
             bg: None,
         },
         LogoCell {
-            symbol: "▀",
-            fg: Some((0, 35, 81)),
+            symbol: " ",
+            fg: None,
             bg: None,
         },
         LogoCell {

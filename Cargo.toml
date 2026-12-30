@@ -3,10 +3,24 @@ resolver = "3"
 members = [".", "crates/hexing-plugin-sdk", "plugins/file_inspector", "plugins/disassembler", "plugins/struct_lens"]
 default-members = ["."]
 
-[package]
-name = "hexing_unit"
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/izo0x90/hexing-unit"
+authors = ["Hristo I. Gueorguiev"]
+
+[package]
+name = "hexing_unit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "README.md"
+description = "Three-modality (TUI, CLI, Pure-TOON MCP) reverse-engineering hex editor and binary workbench with C-ABI v3 dynamic plugins."
+keywords = ["hex-editor", "reverse-engineering", "tui", "mcp", "disassembler"]
+categories = ["command-line-utilities", "development-tools::debugging"]
 
 [[bin]]
 name = "hexing-unit"

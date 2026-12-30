@@ -454,6 +454,7 @@ fn run_default_mode(
 
 fn run_app(args: Args) -> Result<u8, CliError> {
     let env_fn = |k: &str| std::env::var(k).ok();
+    let exe_path = std::env::current_exe().ok();
     if let Some(Command::Config {
         command: sub @ (ConfigSubcommand::Init { .. } | ConfigSubcommand::Path),
     }) = &args.command
@@ -465,6 +466,7 @@ fn run_app(args: Args) -> Result<u8, CliError> {
             args.config.as_deref(),
             &CliConfigOverrides::default(),
             env_fn,
+            exe_path.as_deref(),
             &mut writer,
         );
     }
@@ -476,11 +478,22 @@ fn run_app(args: Args) -> Result<u8, CliError> {
     {
         let stdout = std::io::stdout();
         let mut writer = BufWriter::new(stdout.lock());
-        return run_config_command(sub, args.config.as_deref(), &overrides, env_fn, &mut writer);
+        return run_config_command(
+            sub,
+            args.config.as_deref(),
+            &overrides,
+            env_fn,
+            exe_path.as_deref(),
+            &mut writer,
+        );
     }
 
-    let (app_config, _source_path) =
-        AppConfig::load_with_env(args.config.as_deref(), &overrides, env_fn)?;
+    let (app_config, _source_path) = AppConfig::load_with_env_and_exe(
+        args.config.as_deref(),
+        &overrides,
+        env_fn,
+        exe_path.as_deref(),
+    )?;
     let (plugin_manager, plugin_warnings) = PluginManager::from_config(&app_config.plugins);
     if args.agent_help {
         print!("{}", render_agent_help(&plugin_manager.all_plugin_tool_specs()));

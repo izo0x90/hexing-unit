@@ -1103,6 +1103,7 @@ pub fn run_config_command(
     explicit_config: Option<&Path>,
     overrides: &CliConfigOverrides,
     env_fn: impl Fn(&str) -> Option<String>,
+    exe_path: Option<&Path>,
     out: &mut impl Write,
 ) -> Result<u8, CliError> {
     match sub {
@@ -1135,7 +1136,7 @@ pub fn run_config_command(
             Ok(0)
         }
         ConfigSubcommand::Show => {
-            let (cfg, source) = AppConfig::load_with_env(explicit_config, overrides, env_fn)?;
+            let (cfg, source) = AppConfig::load_with_env_and_exe(explicit_config, overrides, env_fn, exe_path)?;
             let rendered = render_effective_config_toml(&cfg, source.as_deref())?;
             out.write_all(rendered.as_bytes())?;
             out.flush()?;
