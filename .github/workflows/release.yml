@@ -19,38 +19,37 @@ env:
 
 jobs:
   build:
-    name: Build (${{ matrix.target }})
+    name: Build (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
+          - name: x86_64-unknown-linux-gnu
+            targets: x86_64-unknown-linux-gnu
+            smoke_target: x86_64-unknown-linux-gnu
             os: ubuntu-22.04
             lib_ext: so
-            native_smoke: true
-          - target: aarch64-unknown-linux-gnu
+          - name: aarch64-unknown-linux-gnu
+            targets: aarch64-unknown-linux-gnu
+            smoke_target: aarch64-unknown-linux-gnu
             os: ubuntu-22.04-arm
             lib_ext: so
-            native_smoke: true
-          - target: aarch64-apple-darwin
+          - name: apple-darwin
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
+            smoke_target: aarch64-apple-darwin
             os: macos-latest
             lib_ext: dylib
-            native_smoke: true
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            lib_ext: dylib
-            native_smoke: false
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.targets }}
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.target }}
+          key: release-${{ matrix.name }}
 
       - name: Determine release tag
         id: meta
@@ -68,41 +67,51 @@ jobs:
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: |
-          cargo build --release --workspace --target "${{ matrix.target }}"
+          set -euo pipefail
+          IFS=',' read -ra TARGETS <<< "${{ matrix.targets }}"
+          for TARGET in "${TARGETS[@]}"; do
+            echo "::group::cargo build --release --workspace --target ${TARGET}"
+            cargo build --release --workspace --target "${TARGET}"
+            echo "::endgroup::"
+          done
 
       - name: Package release archive
         shell: bash
         run: |
           set -euo pipefail
           TAG="${{ steps.meta.outputs.tag }}"
-          TARGET="${{ matrix.target }}"
           EXT="${{ matrix.lib_ext }}"
-          PKG="hexing-unit-${TAG}-${TARGET}"
-          OUT_DIR="target/${TARGET}/release"
+          SMOKE_TARGET="${{ matrix.smoke_target }}"
 
-          rm -rf "dist/${PKG}"
-          mkdir -p "dist/${PKG}/plugins"
+          IFS=',' read -ra TARGETS <<< "${{ matrix.targets }}"
+          for TARGET in "${TARGETS[@]}"; do
+            PKG="hexing-unit-${TAG}-${TARGET}"
+            OUT_DIR="target/${TARGET}/release"
 
-          cp "${OUT_DIR}/hexing-unit" "dist/${PKG}/"
-          chmod +x "dist/${PKG}/hexing-unit"
-          cp "${OUT_DIR}/libhexing_plugin_file_inspector.${EXT}" "dist/${PKG}/plugins/"
-          cp "${OUT_DIR}/libhexing_plugin_disassembler.${EXT}" "dist/${PKG}/plugins/"
-          cp "${OUT_DIR}/libhexing_plugin_struct_lens.${EXT}" "dist/${PKG}/plugins/"
-          cp LICENSE-MIT LICENSE-APACHE README.md "dist/${PKG}/"
+            rm -rf "dist/${PKG}"
+            mkdir -p "dist/${PKG}/plugins"
 
-          if [ "${{ matrix.native_smoke }}" = "true" ]; then
-            SMOKE_OUT="$(HOME="dist/empty_home" XDG_CONFIG_HOME="" XDG_DATA_HOME="" "dist/${PKG}/hexing-unit" plugins)"
-            echo "$SMOKE_OUT"
-            echo "$SMOKE_OUT" | grep -q "file_inspector"
-            echo "$SMOKE_OUT" | grep -q "disassembler"
-            echo "$SMOKE_OUT" | grep -q "struct_lens"
-          fi
+            cp "${OUT_DIR}/hexing-unit" "dist/${PKG}/"
+            chmod +x "dist/${PKG}/hexing-unit"
+            cp "${OUT_DIR}/libhexing_plugin_file_inspector.${EXT}" "dist/${PKG}/plugins/"
+            cp "${OUT_DIR}/libhexing_plugin_disassembler.${EXT}" "dist/${PKG}/plugins/"
+            cp "${OUT_DIR}/libhexing_plugin_struct_lens.${EXT}" "dist/${PKG}/plugins/"
+            cp LICENSE-MIT LICENSE-APACHE README.md "dist/${PKG}/"
 
-          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+            if [ "${TARGET}" = "${SMOKE_TARGET}" ]; then
+              SMOKE_OUT="$(HOME="dist/empty_home" XDG_CONFIG_HOME="" XDG_DATA_HOME="" "dist/${PKG}/hexing-unit" plugins)"
+              echo "$SMOKE_OUT"
+              echo "$SMOKE_OUT" | grep -q "file_inspector"
+              echo "$SMOKE_OUT" | grep -q "disassembler"
+              echo "$SMOKE_OUT" | grep -q "struct_lens"
+            fi
+
+            tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          done
 
       - uses: actions/upload-artifact@v4
         with:
-          name: release-${{ matrix.target }}
+          name: release-${{ matrix.name }}
           path: dist/hexing-unit-*.tar.gz
           if-no-files-found: error
 
