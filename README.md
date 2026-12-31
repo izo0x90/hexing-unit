@@ -14,6 +14,12 @@ Open gigabyte binaries without turning your laptop into a space heater, hand an 
 
 ---
 
+
+
+https://github.com/user-attachments/assets/3eea5bc0-3674-486e-88cb-2af68bf8a857
+
+
+
 ## Install
 
 ### Linux & macOS (binary + bundled plugins)
