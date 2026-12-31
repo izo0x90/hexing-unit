@@ -47,7 +47,7 @@ The binary lands at `target/release/hexing-unit` and the plugins at `target/rele
 Most agents trying to reverse a binary end up piping `xxd` into shell loops and burning half their context window on hex dumps and JSON wrappers. `hexing-unit` gives them a real stateful workbench over stdio MCP (or one-shot `-f toon` CLI calls):
 
 - **Pure-TOON v4.4 output** — compact tabular wire format instead of repetitive JSON, so context goes to reversing binaries rather than parsing punctuation.
-- **Stateful multi-slot sessions** — agents open multiple binaries at once, diff them, search with masked hex (`48 8b ?? 4? c3`), carve & decode obfuscated payloads into live `derived://` buffers (`xor`, `zlib`, `gzip`, `base64`, `rot`, etc.), and run any loaded plugin tool on any slot without switching views.
+- **Stateful multi-slot sessions & `derived://` slots** — open multiple binaries at once, diff them, search with masked hex (`48 8b ?? 4? c3`), or carve and decode an embedded payload (`xor`, `zlib`, `gzip`, `base64`, `rot`, etc.) straight into an in-memory `derived://` virtual slot (no temp files on disk). Every built-in tool and every loaded plugin treats a `derived://` slot like a real file.
 - **Workspace sandboxing** — `--workspace <DIR>` confines file access to the target directory by default.
 
 Add it to Claude Code, Cursor, Codex, or any MCP client:
@@ -81,7 +81,7 @@ hexing-unit --agent-help
 2. **CLI** — callable directly via `hexing-unit plugin <id> <tool> <file>`
 3. **MCP** — every plugin tool shows up automatically in `tools/list` for AI agents
 
-And plugins don't get stuck behind some arbitrary 1 MiB slice cap: the host passes a random-access `ByteSource` (`read_at`) straight across the FFI boundary, so a plugin can inspect headers, strings, or code anywhere inside a 1 GiB file without pulling the file into RAM.
+Plugins work identically on disk files and in-memory `derived://` carved buffers (for example: carve an XOR+zlib payload out of firmware, mount it as `derived://`, and immediately run `file_inspector`, `disassembler`, or `struct_lens` on it). And plugins don't get stuck behind a 1 MiB slice cap: the host passes a random-access `ByteSource` (`read_at`) across FFI, so a plugin can read headers, strings, or code anywhere inside a 1 GiB file without pulling it into RAM.
 
 ### Bundled plugins
 

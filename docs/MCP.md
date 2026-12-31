@@ -45,7 +45,7 @@ This prints a compact Pure-TOON reference covering every built-in MCP tool, CLI 
 | **Workspace & slots** | `list_workspace_files`, `open_file`, `close_slot`, `list_slots`, `slot_info`, `file_info`, `switch_slot` |
 | **Reading & navigation** | `read_bytes`, `read_context`, `read_viewport`, `navigate_offset`, `pin_region`, `unpin_region` |
 | **Search & diff** | `search` (regex / literal / masked hex, single or `all_slots`, optional `context_bytes`), `search_history`, `compare_slots` |
-| **Carving & transforms** | `derive_slot` (creates live `derived://` slots searchable, diffable, and inspectable by plugins) |
+| **Carving & transforms** | `derive_slot` (carves/decodes bytes into in-memory `derived://` virtual slots — searchable, diffable, and inspectable by every plugin with zero temp files) |
 | **Views & plugins** | `list_available_views`, `switch_view`, plus every loaded plugin tool exposed directly as `<plugin_id>__<tool_name>` |
 
 ---

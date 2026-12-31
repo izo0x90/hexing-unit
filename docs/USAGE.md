@@ -61,9 +61,9 @@ hexing-unit plugin plugin.file_inspector inspect target.bin -f toon
 hexing-unit plugin plugin.disassembler disasm_at target.bin -o 0x1000 --arg count=32
 ```
 
-### `derived://` transform steps
+### `derived://` virtual slots & transform steps
 
-Supported in TUI (`g t`), CLI (`derive -s ...`), and MCP (`derive_slot`):
+Carving and decoding a byte range mounts the output in memory as a virtual `derived://` slot (no temp files on disk) that supports search, diff, the data inspector, and every loaded C-ABI plugin. Supported in TUI (`g t`), CLI (`derive -s ...`), and MCP (`derive_slot`):
 
 | Step | Example | What it does |
 | --- | --- | --- |
