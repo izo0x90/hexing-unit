@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Test & Clippy (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-14]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Run AST governance gate
+        run: cargo test --test ast_governance
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build release binary and bundled plugins
+        run: cargo build --release --workspace
+
+      - name: Verify portable plugin auto-discovery
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE="$(mktemp -d)"
+          trap 'rm -rf "$STAGE"' EXIT
+          mkdir -p "$STAGE/plugins"
+          cp target/release/hexing-unit "$STAGE/"
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            EXT="dylib"
+          else
+            EXT="so"
+          fi
+          cp "target/release/libhexing_plugin_file_inspector.$EXT" "$STAGE/plugins/"
+          cp "target/release/libhexing_plugin_disassembler.$EXT" "$STAGE/plugins/"
+          cp "target/release/libhexing_plugin_struct_lens.$EXT" "$STAGE/plugins/"
+          OUT="$(HOME="$STAGE/empty_home" XDG_CONFIG_HOME="" XDG_DATA_HOME="" "$STAGE/hexing-unit" plugins)"
+          echo "$OUT"
+          echo "$OUT" | grep -q "file_inspector"
+          echo "$OUT" | grep -q "disassembler"
+          echo "$OUT" | grep -q "struct_lens"
