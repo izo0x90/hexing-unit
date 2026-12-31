@@ -740,22 +740,67 @@ mod tests {
         buf
     }
 
+    fn synthetic_elf64_bytes() -> Vec<u8> {
+        let mut buf = vec![0u8; 0x2000];
+        buf[0..4].copy_from_slice(b"\x7FELF");
+        buf[4] = 2; // ELFCLASS64
+        buf[5] = 1; // ELFDATA2LSB
+        buf[6] = 1; // EV_CURRENT
+        buf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        buf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+        buf[24..32].copy_from_slice(&0x401000u64.to_le_bytes()); // e_entry
+        buf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        buf[40..48].copy_from_slice(&0x1800u64.to_le_bytes()); // e_shoff (> 4096)
+        buf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        buf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        buf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+        buf[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+        buf[60..62].copy_from_slice(&3u16.to_le_bytes()); // e_shnum
+        buf[62..64].copy_from_slice(&2u16.to_le_bytes()); // e_shstrndx
+        let ph = 64;
+        buf[ph..ph + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        buf[ph + 4..ph + 8].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+        buf[ph + 8..ph + 16].copy_from_slice(&0u64.to_le_bytes()); // p_offset
+        buf[ph + 16..ph + 24].copy_from_slice(&0x400000u64.to_le_bytes()); // p_vaddr
+        buf[ph + 24..ph + 32].copy_from_slice(&0x400000u64.to_le_bytes()); // p_paddr
+        buf[ph + 32..ph + 40].copy_from_slice(&0x1400u64.to_le_bytes()); // p_filesz
+        buf[ph + 40..ph + 48].copy_from_slice(&0x1400u64.to_le_bytes()); // p_memsz
+        buf[ph + 48..ph + 56].copy_from_slice(&0x1000u64.to_le_bytes()); // p_align
+        buf[0x1000..0x1004].copy_from_slice(&[0x90, 0x90, 0x90, 0xC3]);
+        let shstr = b"\0.text\0.shstrtab\0";
+        buf[0x1400..0x1400 + shstr.len()].copy_from_slice(shstr);
+        let s1 = 0x1840;
+        buf[s1..s1 + 4].copy_from_slice(&1u32.to_le_bytes());
+        buf[s1 + 4..s1 + 8].copy_from_slice(&1u32.to_le_bytes()); // SHT_PROGBITS
+        buf[s1 + 8..s1 + 16].copy_from_slice(&6u64.to_le_bytes()); // SHF_ALLOC | SHF_EXECINSTR
+        buf[s1 + 16..s1 + 24].copy_from_slice(&0x401000u64.to_le_bytes());
+        buf[s1 + 24..s1 + 32].copy_from_slice(&0x1000u64.to_le_bytes());
+        buf[s1 + 32..s1 + 40].copy_from_slice(&0x10u64.to_le_bytes());
+        buf[s1 + 48..s1 + 56].copy_from_slice(&16u64.to_le_bytes());
+        let s2 = 0x1880;
+        buf[s2..s2 + 4].copy_from_slice(&7u32.to_le_bytes());
+        buf[s2 + 4..s2 + 8].copy_from_slice(&3u32.to_le_bytes()); // SHT_STRTAB
+        buf[s2 + 24..s2 + 32].copy_from_slice(&0x1400u64.to_le_bytes());
+        buf[s2 + 32..s2 + 40].copy_from_slice(&(shstr.len() as u64).to_le_bytes());
+        buf[s2 + 48..s2 + 56].copy_from_slice(&1u64.to_le_bytes());
+        buf
+    }
+
     #[test]
     fn test_real_elf_full_and_truncated_prefix_inspection() {
-        let exe_path = std::env::current_exe().unwrap();
-        let bytes = std::fs::read(&exe_path).unwrap();
         let plugin = FileInspectorPlugin::default();
 
-        let small_elf = std::fs::read("/bin/true")
-            .or_else(|_| std::fs::read("/usr/bin/true"))
-            .unwrap_or_else(|_| bytes[..bytes.len().min(1024 * 1024)].to_vec());
-        let inspect_json = call_tool(&plugin, &small_elf, 0, "inspect", "{}").unwrap();
+        // Cross-platform ELF64 full + truncated-prefix inspection (runs on Linux, macOS, Windows)
+        let elf = synthetic_elf64_bytes();
+        let inspect_json = call_tool(&plugin, &elf, 0, "inspect", "{}").unwrap();
         let v: Value = serde_json::from_str(&inspect_json).unwrap();
         assert_eq!(v["format"], "ELF");
         assert_eq!(v["container"]["kind"], "elf");
         assert_eq!(v["container"]["bits"], 64);
+        assert!(v["container"]["parse_warning"].is_null());
 
-        let prefix = &bytes[..bytes.len().min(4096)];
+        let prefix = &elf[..4096];
         let trunc_json = call_tool(&plugin, prefix, 0, "inspect", "{}").unwrap();
         let tv: Value = serde_json::from_str(&trunc_json).unwrap();
         assert_eq!(tv["container"]["kind"], "elf");
@@ -772,15 +817,38 @@ mod tests {
             .unwrap()["va"]
             .as_str()
             .unwrap();
-        let map_json = call_tool(&plugin, 
-                prefix,
-                0,
-                "va_to_offset",
-                &format!(r#"{{"va":"{}"}}"#, first_load_va),
-            )
-            .unwrap();
+        let map_json = call_tool(
+            &plugin,
+            prefix,
+            0,
+            "va_to_offset",
+            &format!(r#"{{"va":"{}"}}"#, first_load_va),
+        )
+        .unwrap();
         let mv: Value = serde_json::from_str(&map_json).unwrap();
         assert_eq!(mv["found"], true);
+
+        // Also inspect the real host executable for platform-native container coverage
+        let exe_bytes = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        let host_prefix = &exe_bytes[..exe_bytes.len().min(4096)];
+        let host_json = call_tool(&plugin, host_prefix, 0, "inspect", "{}").unwrap();
+        let hv: Value = serde_json::from_str(&host_json).unwrap();
+        assert!(hv["format"].is_string());
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(hv["format"], "ELF");
+            assert_eq!(hv["container"]["kind"], "elf");
+            assert!(hv["container"]["segment_count"].as_u64().unwrap() >= 1);
+            assert!(hv["container"]["parse_warning"].as_str().is_some());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(hv["container"]["kind"], "macho");
+        }
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(hv["container"]["kind"], "pe");
+        }
     }
 
     #[test]
