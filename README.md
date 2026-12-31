@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/banner.webp" alt="hexing-unit — Digital eyes for you and your agents" width="100%" />
+  <img src="assets/banner.webp" alt="hexing-unit — Rust binary workbench for humans and AI agents" width="100%" />
 </p>
 
 <p align="center">
