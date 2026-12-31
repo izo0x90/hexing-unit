@@ -34,11 +34,11 @@ jobs:
             lib_ext: so
             native_smoke: true
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-latest
             lib_ext: dylib
             native_smoke: true
           - target: x86_64-apple-darwin
-            os: macos-14
+            os: macos-latest
             lib_ext: dylib
             native_smoke: false
     steps:
